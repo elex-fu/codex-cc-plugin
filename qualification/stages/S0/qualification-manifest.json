@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "stage_id": "S0",
+  "stage_version": 1,
+  "required_checks": [
+    {"id": "V-S0-01", "evidence_required": true, "fixture_required": true, "evidence_keys": ["result_hash"]},
+    {"id": "V-S0-02", "evidence_required": true, "fixture_required": true, "evidence_keys": ["error_code"]},
+    {"id": "V-S0-03", "evidence_required": true, "fixture_required": true, "evidence_keys": ["residual_processes"]},
+    {"id": "V-S0-04", "evidence_required": true, "fixture_required": true, "evidence_keys": ["leak_count"]},
+    {"id": "V-S0-05", "evidence_required": true, "fixture_required": true, "evidence_keys": ["protocol_violation_detected"]},
+    {"id": "V-S0-06", "evidence_required": true, "fixture_required": true, "evidence_keys": ["error_registry_hash"]}
+  ],
+  "optional_checks": [],
+  "dependencies": [],
+  "required_bindings": ["source_tree_hash", "lockfile_hash"],
+  "optional_bindings": [],
+  "policy": {
+    "max_age_ms": 604800000,
+    "clock_skew_ms": 300000,
+    "allowed_os": ["darwin"],
+    "allowed_arch": ["arm64", "x64"],
+    "allowed_hosts": ["local", "codex_cli", "codex_desktop"],
+    "allowed_runtime_profiles": ["stateless-r1"]
+  }
+}

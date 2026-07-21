@@ -1,0 +1,54 @@
+{
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "api_error_status": null,
+  "duration_ms": 1059,
+  "duration_api_ms": 1051,
+  "ttft_ms": 1037,
+  "ttft_stream_ms": 957,
+  "time_to_request_ms": 12,
+  "num_turns": 2,
+  "result": "{\"status\":\"completed\",\"nonce\":\"x7k9m2p4q8r1t6w3\"}",
+  "stop_reason": "tool_use",
+  "session_id": "b2fc139c-0504-4a4f-8b33-434ea43d6d58",
+  "total_cost_usd": 0.00306,
+  "usage": {
+    "input_tokens": 232,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 76,
+    "server_tool_use": {
+      "web_search_requests": 0,
+      "web_fetch_requests": 0
+    },
+    "service_tier": "standard",
+    "cache_creation": {
+      "ephemeral_1h_input_tokens": 0,
+      "ephemeral_5m_input_tokens": 0
+    },
+    "inference_geo": "not_available",
+    "iterations": [],
+    "speed": "standard"
+  },
+  "modelUsage": {
+    "kimi-for-coding-highspeed": {
+      "inputTokens": 232,
+      "outputTokens": 76,
+      "cacheReadInputTokens": 0,
+      "cacheCreationInputTokens": 0,
+      "webSearchRequests": 0,
+      "costUSD": 0.00306,
+      "contextWindow": 200000,
+      "maxOutputTokens": 32000
+    }
+  },
+  "permission_denials": [],
+  "structured_output": {
+    "status": "completed",
+    "nonce": "x7k9m2p4q8r1t6w3"
+  },
+  "terminal_reason": "completed",
+  "fast_mode_state": "off",
+  "uuid": "f7e95b6c-33b0-42f6-9269-08a9eec6fdbd"
+}

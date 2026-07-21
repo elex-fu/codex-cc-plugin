@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "stage_id": "S1",
+  "stage_version": 1,
+  "required_checks": [
+    {"id": "V-S1-01", "evidence_required": true, "fixture_required": true, "evidence_keys": ["capability_observations_hash"]},
+    {"id": "V-S1-02", "evidence_required": true, "fixture_required": true, "evidence_keys": ["scenario_matrix_hash"]},
+    {"id": "V-S1-03", "evidence_required": true, "fixture_required": true, "evidence_keys": ["leak_count"]},
+    {"id": "V-S1-04", "evidence_required": true, "fixture_required": true, "evidence_keys": ["identity_change_detected"]},
+    {"id": "V-S1-05", "evidence_required": true, "fixture_required": true, "evidence_keys": ["one_shot_preserved"]},
+    {"id": "V-S1-06", "evidence_required": true, "fixture_required": true, "evidence_keys": ["limits_enforced"]},
+    {"id": "V-S1-07", "evidence_required": true, "fixture_required": true, "evidence_keys": ["protocol_epoch_hash"]}
+  ],
+  "optional_checks": [],
+  "dependencies": [{"stage_id": "S0", "required_status": "qualified"}],
+  "required_bindings": ["source_tree_hash", "lockfile_hash", "claude_executable_hash", "claude_surface_hash"],
+  "optional_bindings": [],
+  "policy": {
+    "max_age_ms": 86400000,
+    "clock_skew_ms": 300000,
+    "allowed_os": ["darwin"],
+    "allowed_arch": ["arm64", "x64"],
+    "allowed_hosts": ["local", "codex_cli", "codex_desktop"],
+    "allowed_runtime_profiles": ["stateless-r1"]
+  }
+}

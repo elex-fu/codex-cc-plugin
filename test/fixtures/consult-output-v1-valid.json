@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "status": "completed",
+  "summary": "Bounded review completed.",
+  "findings": [
+    {
+      "severity": "critical",
+      "confidence": "high",
+      "title": "Unsafe state transition",
+      "detail": "The transition can commit twice.",
+      "evidence": [
+        {"source_id": "coordinator", "line_start": 10, "line_end": 14}
+      ],
+      "unsupported": false
+    }
+  ],
+  "uncertainties": [],
+  "recommended_actions": ["Add a compare-and-swap test."]
+}

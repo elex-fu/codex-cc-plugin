@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "stage_id": "S2",
+  "stage_version": 1,
+  "required_checks": [
+    {"id": "V-S2-01", "evidence_required": true, "fixture_required": true, "evidence_keys": ["source_ids_hash"]},
+    {"id": "V-S2-02", "evidence_required": true, "fixture_required": true, "evidence_keys": ["leak_count"]},
+    {"id": "V-S2-03", "evidence_required": true, "fixture_required": true, "evidence_keys": ["boundary_matrix_hash"]},
+    {"id": "V-S2-04", "evidence_required": true, "fixture_required": true, "evidence_keys": ["residual_resources"]},
+    {"id": "V-S2-05", "evidence_required": true, "fixture_required": true, "evidence_keys": ["workspace_manifest_hash"]},
+    {"id": "V-S2-06", "evidence_required": true, "fixture_required": true, "evidence_keys": ["result_hash"]},
+    {"id": "V-S2-07", "evidence_required": true, "fixture_required": true, "evidence_keys": ["capsule_policy_hash"]}
+  ],
+  "optional_checks": [],
+  "dependencies": [{"stage_id": "S1", "required_status": "qualified"}],
+  "required_bindings": ["server_artifact_hash", "capsule_schema_hash", "source_policy_hash"],
+  "optional_bindings": [],
+  "policy": {
+    "max_age_ms": 86400000,
+    "clock_skew_ms": 300000,
+    "allowed_os": ["darwin"],
+    "allowed_arch": ["arm64", "x64"],
+    "allowed_hosts": ["local", "codex_cli", "codex_desktop"],
+    "allowed_runtime_profiles": ["stateless-r1"]
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "stage_id": "S3",
+  "stage_version": 1,
+  "required_checks": [
+    {"id": "V-S3-01", "evidence_required": true, "fixture_required": true, "evidence_keys": ["installed_artifact_hash", "setup_status", "consult_status"]},
+    {"id": "V-S3-02", "evidence_required": true, "fixture_required": true, "evidence_keys": ["trigger_trace_hash", "non_trigger_trace_hash"]},
+    {"id": "V-S3-03", "evidence_required": true, "fixture_required": true, "evidence_keys": ["path_matrix_hash"]},
+    {"id": "V-S3-04", "evidence_required": true, "fixture_required": true, "evidence_keys": ["lifecycle_trace_hash", "residual_processes"]},
+    {"id": "V-S3-05", "evidence_required": true, "fixture_required": true, "evidence_keys": ["host_matrix_hash"]},
+    {"id": "V-S3-06", "evidence_required": true, "fixture_required": true, "evidence_keys": ["cache_artifact_hash", "restart_trace_hash"]}
+  ],
+  "optional_checks": [],
+  "dependencies": [{"stage_id": "S2", "required_status": "qualified"}],
+  "required_bindings": ["plugin_artifact_hash", "marketplace_manifest_hash", "host_identity_hash", "lifecycle_trace_hash"],
+  "optional_bindings": [],
+  "policy": {
+    "max_age_ms": 86400000,
+    "clock_skew_ms": 300000,
+    "allowed_os": ["darwin"],
+    "allowed_arch": ["arm64", "x64"],
+    "allowed_hosts": ["codex_cli", "codex_desktop"],
+    "allowed_runtime_profiles": ["stateless-r1"]
+  }
+}

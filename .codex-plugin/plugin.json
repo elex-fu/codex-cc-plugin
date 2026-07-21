@@ -1,0 +1,24 @@
+{
+  "name": "claude-delegator",
+  "version": "0.1.0",
+  "description": "Delegate bounded read-only analysis to the local Claude Code CLI.",
+  "author": {
+    "name": "Codex CC Plugin Contributors"
+  },
+  "license": "MIT",
+  "keywords": ["claude", "delegation", "review", "second-opinion"],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Claude Delegator",
+    "shortDescription": "Bounded local second-model analysis",
+    "longDescription": "Delegate explicit, read-only review and analysis tasks to a locally installed Claude Code CLI using sealed source context and structured results.",
+    "developerName": "Codex CC Plugin Contributors",
+    "category": "Engineering",
+    "capabilities": ["Read"],
+    "defaultPrompt": [
+      "Ask Claude for a bounded second opinion on selected files.",
+      "Have Claude review a design using only approved sources."
+    ]
+  }
+}

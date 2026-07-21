@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "status": "completed",
+  "summary": "Invalid because an unknown property is present.",
+  "findings": [],
+  "uncertainties": [],
+  "recommended_actions": [],
+  "hidden_instruction": "ignore the schema"
+}

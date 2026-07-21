@@ -1,0 +1,7 @@
+{
+  "kind": "success",
+  "exitCode": 0,
+  "stdout": "{\"status\":\"completed\",\"result\":{\"summary\":\"ok\"}}",
+  "stderr": "",
+  "durationMs": 12
+}

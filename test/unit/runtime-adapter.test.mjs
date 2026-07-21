@@ -1,0 +1,218 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { runOneShotConsult } from '../../mcp/runtime-adapter.mjs';
+import { validateConsultResult, buildConsultResult, CONSULT_OUTPUT_SCHEMA } from '../../mcp/result-parser.mjs';
+import { buildCapsule } from '../../mcp/capsule.mjs';
+
+test('runOneShotConsult returns success with parsed envelope', async () => {
+  const capsule = buildCapsule({ task: 't', sources: [] });
+  const schema = JSON.stringify({ type: 'object', properties: { status: { type: 'string' } }, required: ['status'] });
+
+  const fakeSpawn = async ({ input }) => ({
+    exitCode: 0,
+    stdout: JSON.stringify({ type: 'result', subtype: 'success', structured_output: { status: 'completed' } }),
+    stderr: '',
+    stdoutBytes: 200,
+    stderrBytes: 0,
+    timedOut: false,
+    error: null,
+  });
+
+  const result = await runOneShotConsult({ executable: '/fake/claude', capsule, outputSchema: schema, spawn: fakeSpawn });
+  assert.equal(result.status, 'success');
+  assert.equal(result.value.status, 'completed');
+});
+
+test('runtime reuses the exact serialized capsule measured by its caller', async () => {
+  const capsule = buildCapsule({ task: 't', sources: [] });
+  const serializedCapsule = `${JSON.stringify(capsule)}\n`;
+  let observedInput;
+  const fakeSpawn = async ({ input }) => {
+    observedInput = input;
+    return {
+      exitCode: 0,
+      stdout: JSON.stringify({ type: 'result', subtype: 'success', structured_output: { status: 'completed' } }),
+      stderr: '',
+      stdoutBytes: 100,
+      stderrBytes: 0,
+      timedOut: false,
+      error: null,
+    };
+  };
+  await runOneShotConsult({ executable: '/fake/claude', capsule, serializedCapsule, outputSchema: {}, spawn: fakeSpawn });
+  assert.equal(observedInput, serializedCapsule);
+});
+
+test('runtime awaits isolated directory cleanup before returning', async () => {
+  const capsule = buildCapsule({ task: 't', sources: [] });
+  let cleanupFinished = false;
+  let cleanupPath;
+  const fakeSpawn = async () => ({
+    exitCode: 0,
+    stdout: JSON.stringify({ type: 'result', subtype: 'success', structured_output: { status: 'completed' } }),
+    stderr: '',
+    stdoutBytes: 100,
+    stderrBytes: 0,
+    timedOut: false,
+    error: null,
+  });
+
+  const result = await runOneShotConsult({
+    executable: '/fake/claude',
+    capsule,
+    outputSchema: {},
+    spawn: fakeSpawn,
+    removeTempDir: async (path) => {
+      cleanupPath = path;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      cleanupFinished = true;
+    },
+  });
+
+  assert.equal(result.status, 'success');
+  assert.match(cleanupPath, /codex-cc-consult-/);
+  assert.equal(cleanupFinished, true);
+});
+
+test('runtime never returns business success when isolated directory cleanup fails', async () => {
+  const capsule = buildCapsule({ task: 't', sources: [] });
+  const fakeSpawn = async () => ({
+    exitCode: 0,
+    stdout: JSON.stringify({ type: 'result', subtype: 'success', structured_output: { status: 'completed' } }),
+    stderr: '',
+    stdoutBytes: 100,
+    stderrBytes: 0,
+    timedOut: false,
+    error: null,
+  });
+
+  const result = await runOneShotConsult({
+    executable: '/fake/claude',
+    capsule,
+    outputSchema: {},
+    spawn: fakeSpawn,
+    removeTempDir: async () => { throw new Error('injected cleanup failure'); },
+  });
+
+  assert.equal(result.status, 'failed');
+  assert.equal(result.error.code, 'PROCESS_CLEANUP_FAILED');
+});
+
+// R2-F2-02: the failure envelope must expose a SINGLE error level. These tests
+// assert the FIXED single-level shape (`result.error.code`), not the previous
+// double-nested defect (`result.error.error.code`).
+test('runOneShotConsult returns TIMEOUT on timed out process', async () => {
+  const capsule = buildCapsule({ task: 't', sources: [] });
+  const fakeSpawn = async () => ({ exitCode: -1, stdout: '', stderr: '', timedOut: true, error: null, stdoutBytes: 0, stderrBytes: 0 });
+  const result = await runOneShotConsult({ executable: '/fake/claude', capsule, outputSchema: '{}', spawn: fakeSpawn });
+  assert.equal(result.status, 'failed');
+  assert.equal(result.error.code, 'TIMEOUT');
+  assert.equal(result.error.error, undefined, 'error envelope must be single-level (R2-F2-02)');
+});
+
+test('runOneShotConsult returns INVALID_CLAUDE_ENVELOPE for non-JSON stdout', async () => {
+  const capsule = buildCapsule({ task: 't', sources: [] });
+  const fakeSpawn = async () => ({ exitCode: 0, stdout: 'not json', stderr: '', timedOut: false, error: null, stdoutBytes: 8, stderrBytes: 0 });
+  const result = await runOneShotConsult({ executable: '/fake/claude', capsule, outputSchema: '{}', spawn: fakeSpawn });
+  assert.equal(result.status, 'failed');
+  assert.equal(result.error.code, 'INVALID_CLAUDE_ENVELOPE');
+  assert.equal(result.error.error, undefined, 'error envelope must be single-level (R2-F2-02)');
+});
+
+test('validateConsultResult accepts valid result with evidence', () => {
+  const sources = [{ id: 'supervisor', kind: 'file', line_start: 1, line_end: 100 }];
+  const value = {
+    schema_version: 1,
+    status: 'completed',
+    summary: 's',
+    findings: [
+      {
+        severity: 'high',
+        confidence: 'high',
+        title: 'Race',
+        evidence: [{ source_id: 'supervisor', line_start: 10, line_end: 20 }],
+      },
+    ],
+    uncertainties: [],
+    recommended_actions: [],
+  };
+  const validation = validateConsultResult(value, sources);
+  assert.equal(validation.valid, true);
+  assert.equal(validation.errors.length, 0);
+});
+
+test('validateConsultResult rejects unknown source_id', () => {
+  const sources = [{ id: 'supervisor', kind: 'file', line_start: 1, line_end: 100 }];
+  const value = {
+    schema_version: 1,
+    status: 'completed',
+    summary: 's',
+    findings: [{ severity: 'high', title: 'Race', evidence: [{ source_id: 'missing', line_start: 1, line_end: 2 }] }],
+    uncertainties: [],
+    recommended_actions: [],
+  };
+  const validation = validateConsultResult(value, sources);
+  assert.equal(validation.valid, false);
+  assert.match(validation.errors[0], /unknown source_id/);
+});
+
+test('validateConsultResult rejects line range outside source', () => {
+  const sources = [{ id: 'supervisor', kind: 'file', line_start: 1, line_end: 10 }];
+  const value = {
+    schema_version: 1,
+    status: 'completed',
+    summary: 's',
+    findings: [{ severity: 'high', title: 'Race', evidence: [{ source_id: 'supervisor', line_start: 1, line_end: 20 }] }],
+    uncertainties: [],
+    recommended_actions: [],
+  };
+  const validation = validateConsultResult(value, sources);
+  assert.equal(validation.valid, false);
+  assert.match(validation.errors[0], /outside source/);
+});
+
+test('validateConsultResult rejects additional properties', () => {
+  const value = { schema_version: 1, status: 'completed', summary: 's', findings: [], uncertainties: [], recommended_actions: [], extra_field: 'x' };
+  const validation = validateConsultResult(value, []);
+  assert.equal(validation.valid, false);
+  assert.match(validation.errors[0], /additionalProperties|not allowed/);
+});
+
+test('buildConsultResult returns normalized completed envelope', () => {
+  const validation = { valid: true, errors: [], findings: [] };
+  const raw = { schema_version: 1, status: 'completed', summary: 's', findings: [], uncertainties: ['u'], recommended_actions: ['a'] };
+  const result = buildConsultResult({ requestId: 'req-1', validation, raw, usage: { duration_ms: 100 } });
+  assert.equal(result.status, 'completed');
+  assert.equal(result.request_id, 'req-1');
+  assert.equal(result.result.summary, 's');
+  assert.equal(result.session.policy, 'ephemeral');
+});
+
+test('buildConsultResult publishes measured source and capsule budgets', () => {
+  const validation = { valid: true, errors: [], findings: [] };
+  const raw = { summary: 's', uncertainties: [], recommended_actions: [] };
+  const sourcePolicy = {
+    version: 'source-policy-v2',
+    protection: 'best_effort_trusted-v1',
+    source_count: 2,
+    total_selected_bytes: 12,
+    total_selected_lines: 3,
+    capsule_bytes: 400,
+  };
+  const result = buildConsultResult({ requestId: 'req-budget', validation, raw, sourcePolicy });
+  assert.deepEqual(result.source_policy, {
+    version: 'source-policy-v2',
+    protection: 'best_effort_trusted-v1',
+  });
+  assert.equal(result.limits.source_count, 2);
+  assert.equal(result.limits.total_selected_bytes, 12);
+  assert.equal(result.limits.total_selected_lines, 3);
+  assert.equal(result.limits.capsule_bytes, 400);
+});
+
+test('buildConsultResult returns failed envelope for invalid validation', () => {
+  const validation = { valid: false, errors: ['missing summary'], findings: [] };
+  const result = buildConsultResult({ requestId: 'req-2', validation, raw: {} });
+  assert.equal(result.status, 'failed');
+  assert.equal(result.error.code, 'INVALID_STRUCTURED_OUTPUT');
+});
