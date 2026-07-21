@@ -1,0 +1,569 @@
+/** Bounded stdio MCP 2025-06-18 server for sealed Claude consultation. */
+
+import { lstatSync, realpathSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { resolveSources, SOURCE_POLICY_V2 } from './sources.mjs';
+import { buildCapsule, serializeCapsule } from './capsule.mjs';
+import { runOneShotConsult } from './runtime-adapter.mjs';
+import { validateConsultResult, buildConsultResult, CONSULT_OUTPUT_SCHEMA } from './result-parser.mjs';
+import { scanForSecrets } from './secret-canary.mjs';
+import { CONSULT_INPUT_SCHEMA, LIMITS, validateConsultInput } from './schema/consult-schema.mjs';
+import { evaluateCapability } from './capability-gate.mjs';
+import { assertValidFailureEnvelope, failureEnvelope } from './schema/error-envelope.mjs';
+import { isValidErrorCode } from './errors.mjs';
+import { createJsonlReader, createJsonlWriter } from './jsonl-transport.mjs';
+import { createMcpLifecycle } from './mcp-lifecycle.mjs';
+import { SchedulerError, createRequestScheduler } from './request-scheduler.mjs';
+import { projectToolResult, TOOL_RESULT_OUTPUT_SCHEMA } from './tool-result-projection.mjs';
+import { resolveRuntimeState } from './runtime-state.mjs';
+import { resolvePublishedReportsRoot } from './qualification-store.mjs';
+import { runQualification } from './qualification-runner.mjs';
+import { authorizeWorkspace, resolveWorkspacePolicy } from './workspace-policy.mjs';
+
+/** @typedef {import('./schema/consult-schema.mjs').ConsultInput} ConsultInput */
+/** @typedef {{code?:string,message?:string}} UnknownError */
+
+const CLAUDE_EXECUTABLE = process.env.CLAUDE_EXECUTABLE || 'claude';
+const WORKSPACE_POLICY = resolveWorkspacePolicy(process.env);
+const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const RUNTIME_STATE = resolveRuntimeState();
+const HOST_ID = process.env.CODEX_CC_HOST_ID || 'local';
+const RUNTIME_PROFILE = process.env.CODEX_CC_RUNTIME_PROFILE || 'stateless-r1';
+
+/** @param {string} name @param {number} fallback @param {number} minimum @param {number} maximum */
+function integerConfig(name, fallback, minimum, maximum) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return fallback;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < minimum || value > maximum) throw new Error(`invalid ${name}`);
+  return value;
+}
+
+const MAX_CONCURRENT = integerConfig('CODEX_CC_MAX_CONCURRENT', 1, 1, 4);
+const MAX_QUEUE = integerConfig('CODEX_CC_MAX_QUEUE', 8, 0, 64);
+const QUEUE_TIMEOUT_MS = integerConfig('CODEX_CC_QUEUE_TIMEOUT_MS', 30_000, 1, 300_000);
+const SHUTDOWN_TIMEOUT_MS = integerConfig('CODEX_CC_SHUTDOWN_TIMEOUT_MS', 15_000, 1_000, 120_000);
+const MAX_FRAME_BYTES = integerConfig('CODEX_CC_MAX_FRAME_BYTES', 33_554_432, 1_048_576, 67_108_864);
+
+const SERVER_INFO = Object.freeze({ name: 'claude-delegator', version: '0.1.0' });
+const SERVER_CAPABILITIES = Object.freeze({ tools: {} });
+
+const CLAUDE_SETUP_TOOL_SCHEMA = Object.freeze({
+  name: 'claude_setup',
+  description: 'Plan qualification without model use (dry_run=true), or run and atomically publish bounded S0-S2 qualification using at most two model calls (dry_run=false).',
+  inputSchema: {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      dry_run: { type: 'boolean', description: 'Plan the setup canary without invoking the model.', default: true },
+    },
+  },
+  outputSchema: TOOL_RESULT_OUTPUT_SCHEMA,
+});
+
+const BRIDGE_STATUS_TOOL_SCHEMA = Object.freeze({
+  name: 'claude_bridge_status',
+  description: 'Return non-sensitive bridge queue and lifecycle status.',
+  inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+  outputSchema: TOOL_RESULT_OUTPUT_SCHEMA,
+});
+
+const CONSULT_TOOL_SCHEMA = Object.freeze({
+  name: 'claude_consult',
+  description: 'Delegate a bounded, sealed-context analysis to the local Claude Code CLI.',
+  inputSchema: CONSULT_INPUT_SCHEMA,
+  outputSchema: TOOL_RESULT_OUTPUT_SCHEMA,
+});
+
+/** @param {AbortSignal} [signal] */
+async function consultCapability(signal) {
+  signal?.throwIfAborted();
+  let reportsRoot;
+  try {
+    let pointerExists = false;
+    try { lstatSync(resolve(RUNTIME_STATE.qualification_root, 'current.json')); pointerExists = true; }
+    catch (error) {
+      if ((/** @type {NodeJS.ErrnoException} */ (error)).code !== 'ENOENT') throw error;
+    }
+    if (RUNTIME_STATE.reports_mode === 'direct' && !pointerExists) {
+      reportsRoot = RUNTIME_STATE.qualification_root;
+    } else {
+      if (!pointerExists) {
+        return { available: false, reason_code: 'REPORT_MISSING', computed_status: 'failed', verified_stages: [], report_hash: null };
+      }
+      reportsRoot = resolvePublishedReportsRoot(RUNTIME_STATE.qualification_root);
+    }
+  } catch {
+    return { available: false, reason_code: 'REPORT_INVALID', computed_status: 'failed', verified_stages: [], report_hash: null };
+  }
+  try {
+    return await evaluateCapability({
+      reportsRoot,
+      pluginRoot: PLUGIN_ROOT,
+      hostId: HOST_ID,
+      runtimeProfile: RUNTIME_PROFILE,
+      claudeExecutable: CLAUDE_EXECUTABLE,
+      workspacePolicy: WORKSPACE_POLICY,
+      signal,
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    return {
+      available: false,
+      reason_code: 'BINDING_UNAVAILABLE',
+      computed_status: 'failed',
+      verified_stages: [],
+      report_hash: null,
+    };
+  }
+}
+
+/** @param {Record<string,unknown>} gate @param {string} requestId */
+function capabilityUnavailable(gate, requestId) {
+  return failureEnvelope(
+    'CAPABILITY_UNAVAILABLE',
+    'claude_consult is unavailable until claude_setup qualification succeeds',
+    {
+      request_id: requestId,
+      reason_code: gate.reason_code,
+      computed_status: gate.computed_status,
+      ...(typeof gate.report_hash === 'string' ? { report_hash: gate.report_hash } : {}),
+    },
+  );
+}
+
+/** @param {string} requestId @param {string} message */
+function cancelledBody(requestId, message = 'Claude consult was cancelled') {
+  return failureEnvelope('CANCELLED', message, { request_id: requestId, claude_started: false });
+}
+
+/**
+ * @param {Record<string,unknown>} input
+ * @param {{signal:AbortSignal}} context
+ * @returns {Promise<{body:Record<string,unknown>,isError:boolean}>}
+ */
+async function handleConsult(input, { signal }) {
+  const requestId = randomUUID();
+  if (signal.aborted) return { body: cancelledBody(requestId), isError: true };
+  const schemaProblems = validateConsultInput(input);
+  if (schemaProblems.length > 0) {
+    return { body: failureEnvelope('INVALID_INPUT', schemaProblems.join('; '), { request_id: requestId }), isError: true };
+  }
+
+  const {
+    task,
+    workspace_root,
+    profile = 'review',
+    context = {},
+    sources = [],
+    model = 'sonnet',
+    effort = 'medium',
+  } = /** @type {ConsultInput} */ (input);
+
+  const workspace = await authorizeWorkspace(workspace_root, WORKSPACE_POLICY);
+  if (!workspace.ok) {
+    return {
+      body: failureEnvelope(
+        workspace.code || 'WORKSPACE_NOT_ALLOWED',
+        workspace.message || 'workspace is not allowed',
+        { request_id: requestId },
+      ),
+      isError: true,
+    };
+  }
+  if (signal.aborted) return { body: cancelledBody(requestId), isError: true };
+
+  let sourceResolution;
+  try {
+    sourceResolution = await resolveSources(sources, {
+      workspaceRoot: /** @type {string} */ (workspace.canonical),
+      allowedRoots: workspace.allowed_roots,
+      policy: SOURCE_POLICY_V2,
+    });
+  } catch (error) {
+    const caught = /** @type {UnknownError} */ (error);
+    const code = isValidErrorCode(caught.code) ? caught.code : 'INTERNAL_ERROR';
+    return {
+      body: failureEnvelope(
+        code,
+        code === 'INTERNAL_ERROR' ? 'Source resolution failed' : 'Source request rejected',
+        { request_id: requestId },
+      ),
+      isError: true,
+    };
+  }
+  if (signal.aborted) return { body: cancelledBody(requestId), isError: true };
+  const resolvedSources = [...sourceResolution.sources];
+
+  const secretSourceIds = new Set();
+  for (const source of resolvedSources) {
+    if (scanForSecrets(source.content).length > 0) secretSourceIds.add(source.id);
+  }
+  if (secretSourceIds.size > 0) {
+    return {
+      body: failureEnvelope(
+        'SOURCE_DENIED',
+        `secret-like content detected in ${secretSourceIds.size} source(s)`,
+        { request_id: requestId },
+      ),
+      isError: true,
+    };
+  }
+
+  const capsule = buildCapsule({ task, context, sources: resolvedSources, profile, model });
+  const serializedCapsule = serializeCapsule(capsule);
+  const capsuleBytes = Buffer.byteLength(serializedCapsule, 'utf8');
+  if (capsuleBytes > LIMITS.CAPSULE_MAX_BYTES) {
+    return {
+      body: failureEnvelope(
+        'CONTEXT_TOO_LARGE',
+        `capsule_bytes exceeds ${LIMITS.CAPSULE_MAX_BYTES}`,
+        { request_id: requestId, claude_started: false },
+      ),
+      isError: true,
+    };
+  }
+
+  const adapterResult = await runOneShotConsult({
+    executable: CLAUDE_EXECUTABLE,
+    capsule: /** @type {import('./runtime-adapter.mjs').RuntimeCapsule} */ (capsule),
+    serializedCapsule,
+    outputSchema: CONSULT_OUTPUT_SCHEMA,
+    model,
+    effort,
+    signal,
+  });
+  if (adapterResult.status !== 'success') {
+    const failure = { ...adapterResult, request_id: requestId };
+    assertValidFailureEnvelope(failure);
+    return { body: failure, isError: true };
+  }
+
+  const validation = validateConsultResult(
+    adapterResult.value,
+    /** @type {Parameters<typeof validateConsultResult>[1]} */ (resolvedSources),
+  );
+  const result = buildConsultResult({
+    requestId,
+    validation,
+    raw: /** @type {Record<string,unknown>} */ (adapterResult.value),
+    usage: adapterResult.usage,
+    sourcePolicy: {
+      version: SOURCE_POLICY_V2.version,
+      protection: sourceResolution.source_protection,
+      source_count: sourceResolution.budget.source_count,
+      total_selected_bytes: sourceResolution.budget.total_selected_bytes,
+      total_selected_lines: sourceResolution.budget.total_selected_lines,
+      capsule_bytes: capsuleBytes,
+    },
+  });
+  return { body: result, isError: result.status === 'failed' };
+}
+
+/** @param {Record<string,unknown>} input @param {{signal:AbortSignal}} context */
+async function handleSetup(input, { signal }) {
+  const requestId = randomUUID();
+  if (Object.keys(input).some((key) => key !== 'dry_run') || (input.dry_run !== undefined && typeof input.dry_run !== 'boolean')) {
+    return { body: failureEnvelope('INVALID_INPUT', 'claude_setup input is invalid', { request_id: requestId }), isError: true };
+  }
+  try {
+    const qualification = await runQualification({
+      qualificationRoot: RUNTIME_STATE.qualification_root,
+      pluginRoot: PLUGIN_ROOT,
+      claudeExecutable: CLAUDE_EXECUTABLE,
+      workspacePolicy: WORKSPACE_POLICY,
+      hostId: HOST_ID,
+      runtimeProfile: RUNTIME_PROFILE,
+      dryRun: input.dry_run !== false,
+      signal,
+    });
+    const body = qualification.qualification_published
+      ? {
+          qualification_published: true,
+          model_invocations: qualification.model_invocations,
+          generation_id: qualification.generation_id,
+          generation_hash: qualification.generation_hash,
+          report_hashes: qualification.report_hashes,
+          request_id: requestId,
+        }
+      : {
+          qualification_published: false,
+          model_invocations: 0,
+          plan: qualification.plan,
+          request_id: requestId,
+        };
+    return { body, isError: false };
+  } catch (error) {
+    const caught = /** @type {UnknownError} */ (error);
+    const code = signal.aborted ? 'CANCELLED' : isValidErrorCode(caught.code) ? caught.code : 'CAPABILITY_PROBE_FAILED';
+    return { body: failureEnvelope(code, 'claude_setup failed', { request_id: requestId }), isError: true };
+  }
+}
+
+/** @param {Record<string,unknown>} params */
+function parseToolCall(params) {
+  const name = params.name;
+  const args = params.arguments ?? {};
+  if (typeof name !== 'string' || !args || typeof args !== 'object' || Array.isArray(args)) return null;
+  return { name, args: /** @type {Record<string,unknown>} */ (args) };
+}
+
+/** @param {string|number} id */
+function typedId(id) {
+  return typeof id === 'string' ? `s:${id}` : `n:${id}`;
+}
+
+function main() {
+  const scheduler = createRequestScheduler({
+    maxConcurrent: MAX_CONCURRENT,
+    maxQueue: MAX_QUEUE,
+    queueTimeoutMs: QUEUE_TIMEOUT_MS,
+  });
+  const lifecycle = createMcpLifecycle({ serverInfo: SERVER_INFO, capabilities: SERVER_CAPABILITIES });
+  const writer = createJsonlWriter(process.stdout);
+  const controlActive = new Set();
+  /** @type {Promise<void>|undefined} */
+  let shutdownPromise;
+  let exitCode = 0;
+
+  /** @param {Record<string,unknown>} response @param {string} [controlKey] */
+  function sendResponse(response, controlKey) {
+    const promise = writer.send(response);
+    promise
+      .catch(() => beginShutdown('writer_failure', 1))
+      .finally(() => { if (controlKey) controlActive.delete(controlKey); });
+    return promise;
+  }
+
+  /** @param {unknown} id @param {number} code @param {string} message */
+  function protocolError(id, code, message) {
+    return { jsonrpc: '2.0', id: typeof id === 'string' || Number.isSafeInteger(id) ? id : null, error: { code, message } };
+  }
+
+  function statusOutcome() {
+    return projectToolResult({
+      status: 'completed',
+      request_id: randomUUID(),
+      bridge: scheduler.snapshot(),
+    });
+  }
+
+  /** @param {Record<string,unknown>} message @param {AbortSignal} signal */
+  async function runData(message, signal) {
+    if (message.method === 'tools/list') {
+      const gate = await consultCapability(signal);
+      const tools = gate.available
+        ? [CLAUDE_SETUP_TOOL_SCHEMA, BRIDGE_STATUS_TOOL_SCHEMA, CONSULT_TOOL_SCHEMA]
+        : [CLAUDE_SETUP_TOOL_SCHEMA, BRIDGE_STATUS_TOOL_SCHEMA];
+      return { jsonrpc: '2.0', id: message.id, result: { tools } };
+    }
+    const params = /** @type {Record<string,unknown>} */ (message.params ?? {});
+    const call = parseToolCall(params);
+    if (!call) return protocolError(message.id, -32602, 'Invalid tool call params');
+    if (call.name === 'claude_setup') {
+      const outcome = await handleSetup(call.args, { signal });
+      return { jsonrpc: '2.0', id: message.id, result: projectToolResult(outcome.body, { isError: outcome.isError }) };
+    }
+    if (call.name === 'claude_consult') {
+      const gate = await consultCapability(signal);
+      if (!gate.available) {
+        const body = capabilityUnavailable(gate, randomUUID());
+        return { jsonrpc: '2.0', id: message.id, result: projectToolResult(body, { isError: true }) };
+      }
+      const outcome = await handleConsult(call.args, { signal });
+      return { jsonrpc: '2.0', id: message.id, result: projectToolResult(outcome.body, { isError: outcome.isError }) };
+    }
+    return protocolError(message.id, -32601, 'tool not found');
+  }
+
+  /** @param {Record<string,unknown>} message @param {SchedulerError|unknown} error */
+  function scheduledErrorResponse(message, error) {
+    const code = error instanceof SchedulerError ? error.code : 'INTERNAL_ERROR';
+    if (message.method === 'tools/call') {
+      const stableCode = code === 'QUEUE_FULL' || code === 'QUEUE_TIMEOUT' ? code : 'INTERNAL_ERROR';
+      const body = failureEnvelope(
+        stableCode,
+        stableCode === 'QUEUE_FULL' ? 'bridge request queue is full'
+          : stableCode === 'QUEUE_TIMEOUT' ? 'bridge request expired in queue'
+            : 'tool request failed',
+        { request_id: randomUUID(), claude_started: false },
+      );
+      return { jsonrpc: '2.0', id: message.id, result: projectToolResult(body, { isError: true }) };
+    }
+    return protocolError(message.id, code === 'QUEUE_FULL' || code === 'QUEUE_TIMEOUT' ? -32001 : -32603,
+      code === 'QUEUE_FULL' ? 'Server busy' : code === 'QUEUE_TIMEOUT' ? 'Request queue timeout' : 'Internal error');
+  }
+
+  /** @param {Record<string,unknown>} message */
+  function scheduleData(message) {
+    const id = /** @type {string|number} */ (message.id);
+    const key = typedId(id);
+    if (controlActive.has(key) || scheduler.hasActive(id)) {
+      void sendResponse(protocolError(id, -32600, 'Duplicate active request ID'));
+      return;
+    }
+    let ticket;
+    try {
+      ticket = scheduler.schedule({ requestId: id, run: (signal) => runData(message, signal) });
+    } catch (error) {
+      void sendResponse(scheduledErrorResponse(message, error));
+      return;
+    }
+
+    void (async () => {
+      let response;
+      try {
+        response = await ticket.result;
+      } catch (error) {
+        if (error instanceof SchedulerError && error.code === 'CANCELLED') {
+          await ticket.finishResponse();
+          return;
+        }
+        response = scheduledErrorResponse(message, error);
+      }
+      if (!ticket.commitResponse()) {
+        await ticket.finishResponse();
+        return;
+      }
+      try {
+        await writer.send(response);
+      } catch {
+        void beginShutdown('writer_failure', 1);
+      } finally {
+        await ticket.finishResponse();
+      }
+    })().catch(() => beginShutdown('dispatcher_failure', 1));
+  }
+
+  /** @param {Record<string,unknown>} message */
+  function handleDispatched(message) {
+    const method = message.method;
+    const hasId = Object.hasOwn(message, 'id');
+    if (!hasId) {
+      if (method === 'notifications/cancelled') {
+        const params = message.params;
+        if (params && typeof params === 'object' && !Array.isArray(params)) {
+          const requestId = /** @type {Record<string,unknown>} */ (params).requestId;
+          if (typeof requestId === 'string' || Number.isSafeInteger(requestId)) scheduler.cancel(/** @type {string|number} */ (requestId));
+        }
+      }
+      return;
+    }
+    const id = /** @type {string|number} */ (message.id);
+    const key = typedId(id);
+    if (method === 'ping') {
+      if (controlActive.has(key) || scheduler.hasActive(id)) {
+        void sendResponse(protocolError(id, -32600, 'Duplicate active request ID'));
+        return;
+      }
+      controlActive.add(key);
+      void sendResponse({ jsonrpc: '2.0', id, result: {} }, key);
+      return;
+    }
+    if (method === 'tools/call') {
+      const params = /** @type {Record<string,unknown>} */ (message.params ?? {});
+      const call = parseToolCall(params);
+      if (call?.name === 'claude_bridge_status') {
+        if (controlActive.has(key) || scheduler.hasActive(id)) {
+          void sendResponse(protocolError(id, -32600, 'Duplicate active request ID'));
+          return;
+        }
+        const valid = Object.keys(call.args).length === 0;
+        const result = valid
+          ? statusOutcome()
+          : projectToolResult(failureEnvelope('INVALID_INPUT', 'status input must be empty', { request_id: randomUUID() }), { isError: true });
+        controlActive.add(key);
+        void sendResponse({ jsonrpc: '2.0', id, result }, key);
+        return;
+      }
+      if (!call || !['claude_setup', 'claude_consult'].includes(call.name)) {
+        void sendResponse(protocolError(id, -32601, 'tool not found'));
+        return;
+      }
+      scheduleData(message);
+      return;
+    }
+    if (method === 'tools/list') {
+      scheduleData(message);
+      return;
+    }
+    void sendResponse(protocolError(id, -32601, 'method not found'));
+  }
+
+  /** @param {unknown} raw */
+  function onMessage(raw) {
+    const decision = lifecycle.accept(raw);
+    if (decision.kind === 'respond') {
+      void sendResponse(/** @type {Record<string,unknown>} */ (decision.response));
+    } else if (decision.kind === 'dispatch') {
+      handleDispatched(/** @type {Record<string,unknown>} */ (decision.message));
+    }
+  }
+
+  const reader = createJsonlReader({
+    maxFrameBytes: MAX_FRAME_BYTES,
+    onMessage,
+    onProtocolError: (error) => { void sendResponse(protocolError(null, error.code, error.message)); },
+  });
+
+  /** @param {string} cause @param {number} code */
+  function beginShutdown(cause, code = 0) {
+    if (shutdownPromise) return shutdownPromise;
+    exitCode = code;
+    lifecycle.beginDraining();
+    process.stdin.off('data', onData);
+    process.stdin.pause();
+    reader.end();
+    const deadline = setTimeout(() => {
+      process.stderr.write('[mcp-server] shutdown deadline exceeded\n');
+      process.exit(1);
+    }, SHUTDOWN_TIMEOUT_MS);
+    shutdownPromise = (async () => {
+      try {
+        await scheduler.beginShutdown();
+        await writer.flush();
+      } catch {
+        exitCode = 1;
+      } finally {
+        clearTimeout(deadline);
+        lifecycle.close();
+      }
+      process.exit(exitCode);
+    })();
+    return shutdownPromise;
+  }
+
+  /** @param {Buffer} chunk */
+  function onData(chunk) {
+    reader.push(chunk);
+  }
+
+  process.stdin.on('data', onData);
+  process.stdin.once('end', () => { void beginShutdown('stdin_eof', 0); });
+  process.stdin.once('error', () => { void beginShutdown('stdin_error', 1); });
+  process.once('SIGTERM', () => { void beginShutdown('sigterm', 0); });
+  process.once('SIGINT', () => { void beginShutdown('sigint', 0); });
+  process.once('uncaughtException', () => {
+    process.stderr.write('[mcp-server] fatal uncaught exception\n');
+    void beginShutdown('uncaught_exception', 1);
+  });
+  process.once('unhandledRejection', () => {
+    process.stderr.write('[mcp-server] fatal unhandled rejection\n');
+    void beginShutdown('unhandled_rejection', 1);
+  });
+  process.stdin.resume();
+}
+
+const invokedPath = process.argv[1] ? resolve(process.argv[1]) : '';
+let invokedDirectly = false;
+if (invokedPath) {
+  try {
+    invokedDirectly = realpathSync(invokedPath) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    invokedDirectly = invokedPath === fileURLToPath(import.meta.url);
+  }
+}
+if (invokedDirectly) main();
