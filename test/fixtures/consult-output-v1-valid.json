@@ -15,5 +15,6 @@
     }
   ],
   "uncertainties": [],
-  "recommended_actions": ["Add a compare-and-swap test."]
+  "recommended_actions": ["Add a compare-and-swap test."],
+  "result_hash": "sha256:49ba8acf9bc77e8258093cbb0a85da7824c5e4899c2ef07bbe95bcfa03227ad7"
 }

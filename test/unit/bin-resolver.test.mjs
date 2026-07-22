@@ -1,11 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { lookPath, effectivePath, resolveBinary } from '../../mcp/bin-resolver.mjs';
 
-const here = dirname(fileURLToPath(import.meta.url));
+const _here = dirname(fileURLToPath(import.meta.url));
 
 test('effectivePath falls back to a default when PATH is empty', () => {
   const p = effectivePath('');
@@ -39,7 +38,6 @@ test('resolveBinary honors explicit env override over PATH', async () => {
 test('resolveBinary honors envVar override', async () => {
   const realNode = lookPath('node');
   assert.ok(realNode);
-  const result = await resolveBinary({ name: 'node', envVar: 'NODE_BINARY_TEST_OVERRIDE' }, '');
   // Without setting the override env var, lookup uses fallback PATH.
   // Set it explicitly to verify precedence.
   process.env.NODE_BINARY_TEST_OVERRIDE = realNode;

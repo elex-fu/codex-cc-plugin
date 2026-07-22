@@ -6,6 +6,7 @@ import { join } from 'node:path';
 
 import { runQualification } from '../../mcp/qualification-runner.mjs';
 import { resolvePublishedReportsRoot } from '../../mcp/qualification-store.mjs';
+import { computeResultHash } from '../../mcp/result-parser.mjs';
 
 const HASH_A = `sha256:${'a'.repeat(64)}`;
 const HASH_B = `sha256:${'b'.repeat(64)}`;
@@ -39,16 +40,17 @@ function setupSuccess() {
 }
 
 function consultSuccess() {
+  const raw = {
+    schema_version: 1,
+    status: 'completed',
+    summary: 'Qualification source is bounded.',
+    findings: [{ severity: 'info', confidence: 'high', title: 'Bounded input', detail: 'One line.', evidence: [{ source_id: 'qualification-source', line_start: 1, line_end: 1 }] }],
+    uncertainties: [],
+    recommended_actions: [],
+  };
   return {
     status: 'success',
-    value: {
-      schema_version: 1,
-      status: 'completed',
-      summary: 'Qualification source is bounded.',
-      findings: [{ severity: 'info', confidence: 'high', title: 'Bounded input', detail: 'One line.', evidence: [{ source_id: 'qualification-source', line_start: 1, line_end: 1 }] }],
-      uncertainties: [],
-      recommended_actions: [],
-    },
+    value: { ...raw, result_hash: computeResultHash(raw) },
     usage: { duration_ms: 11, cost_usd: 0.001, input_tokens: 20, output_tokens: 30 },
   };
 }

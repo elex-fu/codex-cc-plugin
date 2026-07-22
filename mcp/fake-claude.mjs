@@ -13,10 +13,10 @@
  */
 
 import { fileURLToPath } from 'node:url';
-import { dirname } from 'node:path';
 import { spawn as spawnChild } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { CONSULT_OUTPUT_SCHEMA_VERSION } from './schema/consult-result.mjs';
+import { computeResultHash } from './result-parser.mjs';
 
 export const FAKE_MODES = Object.freeze([
   'success',
@@ -51,22 +51,24 @@ function buildSuccessEnvelope(task) {
     uncertainties: [],
     recommended_actions: [],
   };
+  const withHash = { ...structuredOutput, result_hash: computeResultHash(structuredOutput) };
   return JSON.stringify({
     type: 'result',
     subtype: 'success',
-    structured_output: structuredOutput,
+    structured_output: withHash,
   });
 }
 
 function buildSchemaErrorEnvelope() {
+  const structuredOutput = {
+    schema_version: CONSULT_OUTPUT_SCHEMA_VERSION,
+    status: 'completed',
+    unexpected_field: true,
+  };
   return JSON.stringify({
     type: 'result',
     subtype: 'success',
-    structured_output: {
-      schema_version: CONSULT_OUTPUT_SCHEMA_VERSION,
-      status: 'completed',
-      unexpected_field: true,
-    },
+    structured_output: structuredOutput,
   });
 }
 
@@ -253,7 +255,7 @@ async function main() {
   if (mode === 'overflow') {
     // Write continuously until killed.
     const chunk = 'x'.repeat(65_536);
-    while (true) {
+    for (;;) {
       process.stdout.write(chunk);
       await sleep(0);
     }
@@ -271,18 +273,23 @@ async function main() {
     case 'slow':
       process.stdout.write(buildSuccessEnvelope(task));
       process.exit(0);
+      // falls through
     case 'invalid-json':
       process.stdout.write('{ "status": "completed", broken ');
       process.exit(0);
+      // falls through
     case 'schema-error':
       process.stdout.write(buildSchemaErrorEnvelope());
       process.exit(0);
+      // falls through
     case 'auth-error':
       process.stderr.write('Claude Code is not authenticated.');
       process.exit(1);
+      // falls through
     case 'non-zero':
       process.stderr.write('simulated failure');
       process.exit(1);
+      // falls through
     default:
       process.stderr.write(`unhandled fake-claude mode: ${mode}\n`);
       process.exit(2);

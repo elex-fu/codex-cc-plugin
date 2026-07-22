@@ -48,6 +48,7 @@ async function main() {
     while ((idx = buf.indexOf('\n')) !== -1) {
       const line = buf.slice(0, idx);
       buf = buf.slice(idx + 1);
+      // eslint-disable-next-line no-console
       console.log(line);
       const response = JSON.parse(line);
       if (response.id === 1 && response.result && !consultSent) {

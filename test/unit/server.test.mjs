@@ -2,7 +2,7 @@ import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { resolve, dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { chmodSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
@@ -27,6 +27,7 @@ before(async () => {
   capsuleCapture = resolve(tmpRoot, 'capsule-capture.json');
   writeFileSync(claudeFixture, `#!/usr/bin/env node
 import { appendFileSync, writeFileSync } from 'node:fs';
+import { computeResultHash } from '${pathToFileURL(resolve(projectRoot, 'mcp', 'result-parser.mjs')).href}';
 const args = process.argv.slice(2);
 if (args.includes('--version')) { console.log('Claude Code 2.1.206'); process.exit(0); }
 if (args.includes('--help')) { console.log('--setting-sources --settings --disable-slash-commands --no-chrome --strict-mcp-config --mcp-config --system-prompt --tools --permission-mode --output-format --json-schema --model --effort --max-budget-usd --no-session-persistence --session-id --resume --bare'); process.exit(0); }
@@ -34,7 +35,9 @@ appendFileSync(${JSON.stringify(resolve(tmpRoot, 'claude-started.log'))}, 'start
 const chunks = [];
 for await (const chunk of process.stdin) chunks.push(chunk);
 writeFileSync(${JSON.stringify(resolve(tmpRoot, 'capsule-capture.json'))}, Buffer.concat(chunks));
-process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', structured_output: { schema_version: 1, status: 'completed', summary: 'ok', findings: [], uncertainties: [], recommended_actions: [] } }));
+const structuredOutput = { schema_version: 1, status: 'completed', summary: 'ok', findings: [], uncertainties: [], recommended_actions: [] };
+const resultHash = computeResultHash(structuredOutput);
+process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', structured_output: { ...structuredOutput, result_hash: resultHash } }));
 `, { mode: 0o755 });
   chmodSync(claudeFixture, 0o755);
   bindingsByStage = (await deriveCurrentBindings({
@@ -94,7 +97,6 @@ function send(proc, obj) {
 function readLine(proc, timeoutMs = 5000) {
   return new Promise((resolve, reject) => {
     let buf = '';
-    let timer;
     const onData = (chunk) => {
       buf += chunk;
       const idx = buf.indexOf('\n');
@@ -104,11 +106,11 @@ function readLine(proc, timeoutMs = 5000) {
         resolve(buf.slice(0, idx));
       }
     };
-    proc.stdout.on('data', onData);
-    timer = setTimeout(() => {
+    const timer = setTimeout(() => {
       proc.stdout.off('data', onData);
       reject(new Error('timeout waiting for server response'));
     }, timeoutMs);
+    proc.stdout.on('data', onData);
   });
 }
 

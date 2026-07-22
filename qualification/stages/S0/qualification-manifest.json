@@ -10,7 +10,9 @@
     {"id": "V-S0-05", "evidence_required": true, "fixture_required": true, "evidence_keys": ["protocol_violation_detected"]},
     {"id": "V-S0-06", "evidence_required": true, "fixture_required": true, "evidence_keys": ["error_registry_hash"]}
   ],
-  "optional_checks": [],
+  "optional_checks": [
+    {"id": "V-S0-07", "evidence_required": true, "fixture_required": true, "evidence_keys": ["transport_framing_receipt_hash"]}
+  ],
   "dependencies": [],
   "required_bindings": ["source_tree_hash", "lockfile_hash"],
   "optional_bindings": [],

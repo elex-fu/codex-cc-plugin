@@ -1,11 +1,14 @@
 /** Evaluator-owned S3 report builder for automation plus optional real Host trace. */
 
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { createReportWriter } from './stage-report.mjs';
 import {
   DOMAIN_QUALIFICATION_FIXTURE,
   DOMAIN_S3_AUTOMATION_EVIDENCE,
   hashDomain,
 } from './schema/canonical.mjs';
+import { computeReceiptHash } from './schema/probe-receipt.mjs';
 import { hostIdentityHash, validateHostQualificationTrace } from './host-qualification-trace.mjs';
 
 const HASH = /^sha256:[a-f0-9]{64}$/;
@@ -42,13 +45,42 @@ function validateAutomation(value) {
   return evidence;
 }
 
+/** Compute the entrypoint hash used by the default report runner for receipts. */
+function runnerEntrypointHash() {
+  const entrypoint = process.argv[1] || process.execPath;
+  const bytes = readFileSync(entrypoint);
+  return `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+}
+
+/**
+ * Build a probe receipt for a passed S3 check.
+ * @param {string} id
+ * @param {Record<string, unknown>} evidence
+ * @param {string} fixtureHash
+ */
+function makeReceipt(id, evidence, fixtureHash) {
+  const now = new Date().toISOString();
+  const body = {
+    probe_id: `S3-${id.toLowerCase().replace(/_/g, '-')}`,
+    runner_hash: runnerEntrypointHash(),
+    fixture_hash: fixtureHash,
+    start_time: now,
+    end_time: now,
+    outcome: 'passed',
+    sanitized_log: [],
+    evidence,
+  };
+  return { ...body, receipt_hash: computeReceiptHash(body) };
+}
+
 /** @param {any} writer @param {string} id @param {Record<string,unknown>} evidence */
 function passed(writer, id, evidence) {
+  const fixtureHash = hashDomain(DOMAIN_QUALIFICATION_FIXTURE, { stage: 'S3', id, schema_version: 1 });
   writer.addCheck({
     id,
     status: 'passed',
-    evidence,
-    fixtureHash: hashDomain(DOMAIN_QUALIFICATION_FIXTURE, { stage: 'S3', id, schema_version: 1 }),
+    receipt: makeReceipt(id, evidence, fixtureHash),
+    fixtureHash,
   });
 }
 

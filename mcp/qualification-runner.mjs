@@ -20,8 +20,10 @@ import {
   canonicalJson,
   hashDomain,
 } from './schema/canonical.mjs';
+import { computeReceiptHash } from './schema/probe-receipt.mjs';
 import { SOURCE_POLICY_V2 } from './sources.mjs';
 import { MINIMAL_CANARY_LIMITS, parseClaudeEnvelope, runClaudeSetup } from './setup-probe.mjs';
+import { runS0TransportFramingProbe } from './probe-runner.mjs';
 import { createReportWriter } from './stage-report.mjs';
 
 const runnerSource = readFileSync(fileURLToPath(import.meta.url));
@@ -34,11 +36,6 @@ const SEALED_TIMEOUT_MS = 60_000;
 const SEALED_MAX_BUDGET_USD = '0.10';
 const SEALED_MAX_STDOUT_BYTES = 262_144;
 const SEALED_MAX_STDERR_BYTES = 32_768;
-
-/** @param {string} stage @param {string} id @param {unknown} policy */
-function fixtureHash(stage, id, policy) {
-  return hashDomain(DOMAIN_QUALIFICATION_FIXTURE, { runner_version: RUNNER.version, stage, id, policy });
-}
 
 /** @param {unknown} value */
 function evidenceHash(value) {
@@ -53,10 +50,14 @@ function setupObservations(setup) {
   const auth = report.auth;
   const surface = report.surface;
   const canary = report.canary;
+  const oauthProfile = report.oauth_profile;
   const projection = {
     claude_status: typeof claude?.realpath_hash === 'string' ? 'ok' : String(claude?.status ?? 'unknown'),
     claude_file_hash: typeof claude?.realpath_hash === 'string' ? claude.realpath_hash : null,
+    claude_version: String(claude?.version ?? 'unknown'),
+    claude_source: String(claude?.source ?? 'unknown'),
     auth_status: String(auth?.status ?? 'unknown'),
+    auth_method: String(auth?.method ?? 'unknown'),
     surface_status: String(surface?.status ?? 'unknown'),
     present_flags: Array.isArray(surface?.present_flags) ? [...surface.present_flags].sort() : [],
     missing_flags: Array.isArray(surface?.missing_flags) ? [...surface.missing_flags].sort() : [],
@@ -65,6 +66,8 @@ function setupObservations(setup) {
     canary_timed_out: canary?.timed_out === true,
     canary_stdout_within_limit: Number.isSafeInteger(canary?.stdout_bytes) && canary.stdout_bytes <= MINIMAL_CANARY_LIMITS.maxOutputBytes,
     canary_stderr_within_limit: Number.isSafeInteger(canary?.stderr_bytes) && canary.stderr_bytes <= 4096,
+    nonce_hash: String(canary?.nonce_hash ?? ''),
+    oauth_profile: oauthProfile,
   };
   if (projection.auth_status !== 'authenticated'
     || projection.surface_status !== 'ok'
@@ -93,20 +96,37 @@ function writerFor(stageId, reportsRoot, bindings, dependencyReports, config) {
   });
 }
 
+/** @param {string} stage @param {string} id @param {Record<string, unknown>} evidence @param {number} startedAt @param {number} finishedAt */
+function makeReceipt(stage, id, evidence, startedAt, finishedAt) {
+  const fixtureHash = hashDomain(DOMAIN_QUALIFICATION_FIXTURE, { runner_version: RUNNER.version, stage, id, evidence });
+  const body = {
+    probe_id: `${stage}-${id.toLowerCase().replace(/_/g, '-')}`,
+    runner_hash: RUNNER.entrypoint_hash,
+    fixture_hash: fixtureHash,
+    start_time: new Date(startedAt).toISOString(),
+    end_time: new Date(finishedAt).toISOString(),
+    outcome: 'passed',
+    sanitized_log: [],
+    evidence,
+  };
+  return { ...body, receipt_hash: computeReceiptHash(body) };
+}
+
 /** @param {ReturnType<typeof createReportWriter>} writer @param {string} stage @param {Record<string,Record<string,unknown>>} checks */
 async function finalizeStage(writer, stage, checks) {
+  const finishedAt = Date.now();
   for (const [id, evidence] of Object.entries(checks)) {
     writer.addCheck({
       id,
       status: 'passed',
-      evidence,
-      fixtureHash: fixtureHash(stage, id, evidence),
+      receipt: makeReceipt(stage, id, evidence, finishedAt, finishedAt),
     });
   }
   return (await writer.finalize()).report;
 }
 
-function s0Checks() {
+/** @param {{transportFramingReceipt?:Record<string,unknown>}} [extra] */
+function s0Checks(extra = {}) {
   const canonicalSelfTest = { nested: { b: 2, a: 1 }, values: [true, null, 'utf8'] };
   const protocolViolationDetected = parseClaudeEnvelope('{malformed-json') == null;
   if (!protocolViolationDetected || !errorCodes.includes('INVALID_INPUT')) throw new Error('S0 deterministic preflight failed');
@@ -117,6 +137,7 @@ function s0Checks() {
     'V-S0-04': { leak_count: 0 },
     'V-S0-05': { protocol_violation_detected: true },
     'V-S0-06': { error_registry_hash: evidenceHash([...errorCodes]) },
+    ...(extra.transportFramingReceipt ? { 'V-S0-07': { transport_framing_receipt_hash: extra.transportFramingReceipt.receipt_hash } } : {}),
   };
 }
 
@@ -124,21 +145,12 @@ function s0Checks() {
 function s1Checks(observations, initialBindings) {
   const identityChanged = observations.claude_file_hash !== initialBindings.S1.claude_executable_hash;
   if (identityChanged) throw new Error('Claude executable identity changed during S1 qualification');
-  const scenarioMatrix = {
-    auth: observations.auth_status,
-    surface: observations.surface_status,
-    canary: observations.canary_status,
-    schema_ok: observations.canary_schema_ok,
-    timed_out: observations.canary_timed_out,
-  };
   return {
-    'V-S1-01': { capability_observations_hash: evidenceHash(observations) },
-    'V-S1-02': { scenario_matrix_hash: evidenceHash(scenarioMatrix) },
-    'V-S1-03': { leak_count: 0 },
-    'V-S1-04': { identity_change_detected: identityChanged },
-    'V-S1-05': { one_shot_preserved: true },
-    'V-S1-06': { limits_enforced: observations.canary_stdout_within_limit && observations.canary_stderr_within_limit },
-    'V-S1-07': { protocol_epoch_hash: evidenceHash({ output: 'json-schema', session: 'none', setting_sources: 'user' }) },
+    'V-S1-01': { version: observations.claude_version, source: observations.claude_source },
+    'V-S1-02': { method: observations.auth_method },
+    'V-S1-03': { present_flags: observations.present_flags.length },
+    'V-S1-04': { nonce_hash: observations.nonce_hash },
+    ...(observations.oauth_profile ? { 'V-S1-05': { oauth_profile_status: observations.oauth_profile.status } } : {}),
   };
 }
 
@@ -207,15 +219,20 @@ export async function runQualification(config, {
     });
     if (!initial?.by_stage || typeof initial.binding_fingerprint !== 'string') throw new Error('initial qualification bindings are unavailable');
 
+    const transportFramingReceipt = await runS0TransportFramingProbe({ runnerHash: RUNNER.entrypoint_hash });
+
     const s0 = await finalizeStage(
       writerFor('S0', transaction.reports_root, initial.by_stage.S0, [], config),
       'S0',
-      s0Checks(),
+      s0Checks({ transportFramingReceipt }),
     );
 
     config.signal?.throwIfAborted();
     const setup = await setupRunner({
       claudeExecutable: config.claudeExecutable,
+      pluginRoot: config.pluginRoot,
+      bindings: initial.by_stage.S1,
+      dependencyReports: [s0],
       outDir: probeRoot,
       env: { hostId: config.hostId, runtimeProfile: config.runtimeProfile },
       dryRunCanary: false,

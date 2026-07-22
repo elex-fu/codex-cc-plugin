@@ -55,6 +55,8 @@ export const DOMAIN_QUALIFICATION_FIXTURE = 'qualification-fixture';
 export const DOMAIN_HOST_QUALIFICATION_TRACE = 'host-qualification-trace';
 export const DOMAIN_HOST_IDENTITY = 'host-identity';
 export const DOMAIN_S3_AUTOMATION_EVIDENCE = 's3-automation-evidence';
+export const DOMAIN_PROBE_RECEIPT = 'probe-receipt';
+export const DOMAIN_CONSULT_RESULT = 'consult-result';
 
 /** Back-compat map (kept loose-typed). @type {Record<string,string>} */
 export const DOMAINS = {
@@ -83,6 +85,7 @@ export const DOMAINS = {
   hostQualificationTrace: DOMAIN_HOST_QUALIFICATION_TRACE,
   hostIdentity: DOMAIN_HOST_IDENTITY,
   s3AutomationEvidence: DOMAIN_S3_AUTOMATION_EVIDENCE,
+  probeReceipt: DOMAIN_PROBE_RECEIPT,
 };
 
 /**

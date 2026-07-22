@@ -31,6 +31,10 @@ const WORKSPACE_POLICY = resolveWorkspacePolicy(process.env);
 const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const RUNTIME_STATE = resolveRuntimeState();
 const HOST_ID = process.env.CODEX_CC_HOST_ID || 'local';
+const ALLOWED_HOST_IDS = new Set(['local', 'codex_cli', 'codex_desktop']);
+if (!ALLOWED_HOST_IDS.has(HOST_ID)) {
+  throw new Error(`invalid CODEX_CC_HOST_ID: ${HOST_ID}; must be one of ${[...ALLOWED_HOST_IDS].join(', ')}`);
+}
 const RUNTIME_PROFILE = process.env.CODEX_CC_RUNTIME_PROFILE || 'stateless-r1';
 
 /** @param {string} name @param {number} fallback @param {number} minimum @param {number} maximum */
@@ -49,7 +53,7 @@ const SHUTDOWN_TIMEOUT_MS = integerConfig('CODEX_CC_SHUTDOWN_TIMEOUT_MS', 15_000
 const MAX_FRAME_BYTES = integerConfig('CODEX_CC_MAX_FRAME_BYTES', 33_554_432, 1_048_576, 67_108_864);
 
 const SERVER_INFO = Object.freeze({ name: 'claude-delegator', version: '0.1.0' });
-const SERVER_CAPABILITIES = Object.freeze({ tools: {} });
+const SERVER_CAPABILITIES = Object.freeze({ tools: { listChanged: true } });
 
 const CLAUDE_SETUP_TOOL_SCHEMA = Object.freeze({
   name: 'claude_setup',
@@ -405,6 +409,8 @@ function main() {
       void sendResponse(protocolError(id, -32600, 'Duplicate active request ID'));
       return;
     }
+    const isSetupCall = message.method === 'tools/call'
+      && parseToolCall(/** @type {Record<string,unknown>} */ (message.params ?? {}))?.name === 'claude_setup';
     let ticket;
     try {
       ticket = scheduler.schedule({ requestId: id, run: (signal) => runData(message, signal) });
@@ -430,6 +436,12 @@ function main() {
       }
       try {
         await writer.send(response);
+        if (isSetupCall && response.result && !response.result.isError) {
+          const body = response.result.content?.[0]?.text;
+          if (body && body.includes('"qualification_published":true')) {
+            await writer.send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+          }
+        }
       } catch {
         void beginShutdown('writer_failure', 1);
       } finally {

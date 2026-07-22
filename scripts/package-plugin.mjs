@@ -107,6 +107,7 @@ async function pack({ outputRoot = resolve(projectRoot, '.tmp', 'plugin-dist') }
     rmSync(verifyDir, { recursive: true, force: true });
   }
 
+  // eslint-disable-next-line no-console
   console.log(JSON.stringify({
     name,
     stage_dir: stageDir,
@@ -135,6 +136,7 @@ async function verify(manifestPath, stageDir) {
     result.errors.push('embedded artifact manifest differs from external manifest');
   }
   const manifest = JSON.parse(externalManifest.toString('utf8'));
+  // eslint-disable-next-line no-console
   console.log(JSON.stringify({
     manifest: manifestPath,
     stage_dir: stageDir,

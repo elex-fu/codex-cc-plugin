@@ -152,6 +152,8 @@ async function startInstalledRuntime(cacheRoot, codexHome, claudeFixture, userWo
   let setup;
   let listedAfter;
   let consulted;
+  /** @type {Error|null} */
+  let shutdownError = null;
   try {
     initialized = await request({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'isolated-lifecycle', version: '1' } } });
     proc.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
@@ -168,12 +170,15 @@ async function startInstalledRuntime(cacheRoot, codexHome, claudeFixture, userWo
     const close = new Promise((resolveClose) => proc.once('close', (code) => resolveClose(code)));
     try {
       const code = await bounded(close, 10_000, 'installed plugin shutdown');
-      if (code !== 0) throw new Error('installed plugin runtime did not exit cleanly');
+      if (code !== 0) shutdownError = new Error('installed plugin runtime did not exit cleanly');
     } catch (error) {
       proc.kill('SIGKILL');
-      throw error;
-    } finally { lines.close(); }
+      shutdownError = /** @type {Error} */ (error);
+    } finally {
+      lines.close();
+    }
   }
+  if (shutdownError) throw shutdownError;
   if (initialized?.result?.serverInfo?.name !== PLUGIN
     || (expectFresh && listedBefore?.result?.tools?.map((tool) => tool.name).join(',') !== 'claude_setup,claude_bridge_status')
     || setup?.result?.isError !== false

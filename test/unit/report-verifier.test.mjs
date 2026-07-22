@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { createReportWriter } from '../../mcp/stage-report.mjs';
 import { attachReportHashes } from '../../mcp/report-record.mjs';
 import { verifyReport, verifyThrough } from '../../mcp/report-verifier.mjs';
+import { computeReceiptHash } from '../../mcp/schema/probe-receipt.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const tmpRoot = resolve(here, '..', '..', '.tmp', 'report-verifier');
@@ -36,13 +37,10 @@ const STAGE_DATA = {
       claude_surface_hash: HASH_A,
     },
     evidence: {
-      'V-S1-01': { capability_observations_hash: HASH_A },
-      'V-S1-02': { scenario_matrix_hash: HASH_B },
-      'V-S1-03': { leak_count: 0 },
-      'V-S1-04': { identity_change_detected: true },
-      'V-S1-05': { one_shot_preserved: true },
-      'V-S1-06': { limits_enforced: true },
-      'V-S1-07': { protocol_epoch_hash: HASH_C },
+      'V-S1-01': { version: '2.1.206', source: 'user-path' },
+      'V-S1-02': { method: 'oauth_token' },
+      'V-S1-03': { present_flags: 18 },
+      'V-S1-04': { nonce_hash: HASH_C },
     },
   },
 };
@@ -52,6 +50,20 @@ function outDir(name) {
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
   return dir;
+}
+
+function makeReceipt(stageId, id, evidence, now) {
+  const body = {
+    probe_id: `${stageId}-${id.toLowerCase().replace(/_/g, '-')}`,
+    runner_hash: RUNNER.entrypoint_hash,
+    fixture_hash: FIXTURE_HASH,
+    start_time: now,
+    end_time: now,
+    outcome: 'passed',
+    sanitized_log: [],
+    evidence,
+  };
+  return { ...body, receipt_hash: computeReceiptHash(body) };
 }
 
 async function createQualified(stageId, name, now, dependencyReports = []) {
@@ -68,8 +80,7 @@ async function createQualified(stageId, name, now, dependencyReports = []) {
     writer.addCheck({
       id,
       status: 'passed',
-      evidence,
-      fixtureHash: FIXTURE_HASH,
+      receipt: makeReceipt(stageId, id, evidence, now),
       startedAt: now,
       finishedAt: now,
     });

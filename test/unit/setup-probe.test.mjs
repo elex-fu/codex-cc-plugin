@@ -15,9 +15,12 @@ import {
   parseClaudeEnvelope,
 } from '../../mcp/setup-probe.mjs';
 import { loadFixture } from '../../mcp/fixtures.mjs';
+import { createReportWriter } from '../../mcp/stage-report.mjs';
+import { computeReceiptHash } from '../../mcp/schema/probe-receipt.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const tmpRoot = resolve(here, '..', '..', '.tmp', 'setup-probe');
+const projectRoot = resolve(here, '..', '..');
+const tmpRoot = resolve(projectRoot, '.tmp', 'setup-probe');
 
 function tmpDir(name) {
   const dir = resolve(tmpRoot, name);
@@ -40,6 +43,41 @@ function makeNodeBinary(dir, name, js) {
   writeFileSync(scriptPath, js, 'utf8');
   const wrapper = `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"`;
   return makeFakeBinary(dir, name, wrapper);
+}
+
+function makeS0Report(outDir, bindings) {
+  const RUNNER = { id: 'setup-test-runner', version: '1', entrypoint_hash: `sha256:${'a'.repeat(64)}` };
+  const evidence = {
+    'V-S0-01': { result_hash: `sha256:${'a'.repeat(64)}` },
+    'V-S0-02': { error_code: 'RUNTIME_PROTOCOL_ERROR' },
+    'V-S0-03': { residual_processes: 0 },
+    'V-S0-04': { leak_count: 0 },
+    'V-S0-05': { protocol_violation_detected: true },
+    'V-S0-06': { error_registry_hash: `sha256:${'b'.repeat(64)}` },
+  };
+  const writer = createReportWriter({
+    stageId: 'S0',
+    outDir,
+    env: { hostId: 'local', runtimeProfile: 'stateless-r1' },
+    runner: RUNNER,
+    bindings,
+    now: '2026-07-22T00:00:00.000Z',
+  });
+  for (const [id, ev] of Object.entries(evidence)) {
+    const fixtureHash = `sha256:${'f'.repeat(64)}`;
+    const body = {
+      probe_id: `S0-${id.toLowerCase().replace(/_/g, '-')}`,
+      runner_hash: RUNNER.entrypoint_hash,
+      fixture_hash: fixtureHash,
+      start_time: '2026-07-22T00:00:00.000Z',
+      end_time: '2026-07-22T00:00:01.000Z',
+      outcome: 'passed',
+      sanitized_log: [],
+      evidence: ev,
+    };
+    writer.addCheck({ id, status: 'passed', receipt: { ...body, receipt_hash: computeReceiptHash(body) }, fixtureHash });
+  }
+  return writer.finalize().then((r) => r.report);
 }
 
 test('parseClaudeEnvelope extracts structured_output from 2.1.206 envelope', () => {
@@ -328,9 +366,14 @@ test('buildSetupReport marks provisional when auth ok but no canary success', ()
   assert.equal(report.status, 'provisional');
 });
 
-test('runClaudeSetup writes S1 report and never includes raw tokens', async () => {
+test('runClaudeSetup writes qualified S1 report and never includes raw tokens', async () => {
   const dir = tmpDir('setup-full');
+  const s0Dir = tmpDir('setup-full-s0');
   const binDir = tmpDir('setup-full-bin');
+  const s0Report = await makeS0Report(s0Dir, {
+    source_tree_hash: `sha256:${'a'.repeat(64)}`,
+    lockfile_hash: `sha256:${'b'.repeat(64)}`,
+  });
   const claudeBin = makeNodeBinary(binDir, 'claude', `
     const args = process.argv.slice(2);
     if (args[0] === '--version') { process.stdout.write('Claude Code 2.1.206\\n'); process.exit(0); }
@@ -356,12 +399,14 @@ test('runClaudeSetup writes S1 report and never includes raw tokens', async () =
 
   const report = await runClaudeSetup({
     claudeExecutable: claudeBin,
+    pluginRoot: projectRoot,
     outDir: dir,
+    dependencyReports: [s0Report],
     dryRunCanary: false,
   });
 
   assert.equal(report.stage_id, 'S1');
-  assert.equal(report.status, 'provisional');
+  assert.equal(report.status, 'qualified');
   const raw = JSON.stringify(report);
   assert.doesNotMatch(raw, /super-secret/);
   assert.doesNotMatch(raw, /nonce-abc/);

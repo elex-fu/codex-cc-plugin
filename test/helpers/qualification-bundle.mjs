@@ -2,6 +2,8 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { createReportWriter } from '../../mcp/stage-report.mjs';
+import { hashDomain, DOMAINS } from '../../mcp/schema/canonical.mjs';
+import { computeReceiptHash } from '../../mcp/schema/probe-receipt.mjs';
 
 const HASH_A = `sha256:${'a'.repeat(64)}`;
 const HASH_B = `sha256:${'b'.repeat(64)}`;
@@ -17,13 +19,10 @@ const EVIDENCE = Object.freeze({
     'V-S0-06': { error_registry_hash: HASH_B },
   }),
   S1: Object.freeze({
-    'V-S1-01': { capability_observations_hash: HASH_A },
-    'V-S1-02': { scenario_matrix_hash: HASH_B },
-    'V-S1-03': { leak_count: 0 },
-    'V-S1-04': { identity_change_detected: true },
-    'V-S1-05': { one_shot_preserved: true },
-    'V-S1-06': { limits_enforced: true },
-    'V-S1-07': { protocol_epoch_hash: HASH_A },
+    'V-S1-01': { version: '2.1.206', source: 'user-path' },
+    'V-S1-02': { method: 'oauth_token' },
+    'V-S1-03': { present_flags: 18 },
+    'V-S1-04': { nonce_hash: `sha256:${'c'.repeat(64)}` },
   }),
   S2: Object.freeze({
     'V-S2-01': { source_ids_hash: HASH_A },
@@ -35,6 +34,29 @@ const EVIDENCE = Object.freeze({
     'V-S2-07': { capsule_policy_hash: HASH_A },
   }),
 });
+
+/** @param {string} stage @param {string} id */
+function probeId(stage, id) {
+  return `${stage}-${id.toLowerCase().replace(/_/g, '-')}`;
+}
+
+/** @param {string} stage @param {string} id @param {string} runnerHash @param {Record<string, unknown>} evidence */
+function makeReceipt(stage, id, runnerHash, evidence) {
+  const fixtureHash = hashDomain(DOMAINS.qualificationFixture, { runner_version: RUNNER.version, stage, id, evidence });
+  const startedAt = '2026-07-18T00:00:00.000Z';
+  const finishedAt = '2026-07-18T00:00:01.000Z';
+  const body = {
+    probe_id: probeId(stage, id),
+    runner_hash: runnerHash,
+    fixture_hash: fixtureHash,
+    start_time: startedAt,
+    end_time: finishedAt,
+    outcome: 'passed',
+    sanitized_log: [],
+    evidence,
+  };
+  return { ...body, receipt_hash: computeReceiptHash(body) };
+}
 
 /**
  * Generate a hermetic, evaluator-produced S0 -> S2 chain for gate tests.
@@ -65,7 +87,8 @@ export async function createQualifiedBundle({
       now,
     });
     for (const [id, evidence] of Object.entries(EVIDENCE[stageId])) {
-      writer.addCheck({ id, status: 'passed', evidence, fixtureHash: HASH_B, startedAt: now, finishedAt: now });
+      const receipt = makeReceipt(stageId, id, RUNNER.entrypoint_hash, evidence);
+      writer.addCheck({ id, status: 'passed', receipt });
     }
     reports[stageId] = (await writer.finalize()).report;
   }

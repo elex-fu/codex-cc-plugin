@@ -22,7 +22,7 @@ import {
   closeSync,
   constants as FS_CONSTANTS,
 } from 'node:fs';
-import { resolve, relative, sep } from 'node:path';
+import { resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 
 export const DEFAULT_DENY_PATTERNS = Object.freeze([

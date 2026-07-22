@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import { createReportWriter } from '../../mcp/stage-report.mjs';
+import { computeReceiptHash } from '../../mcp/schema/probe-receipt.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const projectRoot = resolve(here, '..', '..');
@@ -33,8 +34,21 @@ before(async () => {
     'V-S0-05': { protocol_violation_detected: true },
     'V-S0-06': { error_registry_hash: HASH_B },
   };
+  function makeReceipt(id, item) {
+    const body = {
+      probe_id: `S0-${id.toLowerCase().replace(/_/g, '-')}`,
+      runner_hash: HASH_A,
+      fixture_hash: HASH_B,
+      start_time: '2026-07-18T00:00:00.000Z',
+      end_time: '2026-07-18T00:00:01.000Z',
+      outcome: 'passed',
+      sanitized_log: [],
+      evidence: item,
+    };
+    return { ...body, receipt_hash: computeReceiptHash(body) };
+  }
   for (const [id, item] of Object.entries(evidence)) {
-    writer.addCheck({ id, status: 'passed', evidence: item, fixtureHash: HASH_B });
+    writer.addCheck({ id, status: 'passed', receipt: makeReceipt(id, item) });
   }
   reportPath = (await writer.finalize()).file_path;
 });

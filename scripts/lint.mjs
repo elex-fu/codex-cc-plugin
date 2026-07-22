@@ -42,16 +42,17 @@ function* walk(dir) {
 }
 
 function runEslint() {
+  const eslintPath = join(root, 'node_modules', '.bin', 'eslint');
+  if (!existsSync(eslintPath)) {
+    return {
+      installed: false,
+      message: `eslint not installed at ${eslintPath}; run \`npm install\` to enable full lint.`,
+    };
+  }
   try {
-    execFileSync(
-      join(root, 'node_modules', '.bin', 'eslint'),
-      ['.'],
-      { stdio: 'inherit', cwd: root },
-    );
+    execFileSync(eslintPath, ['--ext', '.mjs,.js', '.'], { stdio: 'inherit', cwd: root });
     return { ok: true };
   } catch (err) {
-    // ESLint not installed (offline).
-    if (err.error && err.error.code === 'ENOENT') return { installed: false };
     // ESLint ran and reported lint problems — surface its exit code.
     const status = typeof err.status === 'number' ? err.status : 1;
     process.exit(status);
@@ -88,6 +89,10 @@ function fallbackLint() {
 
 const eslint = runEslint();
 if (eslint.ok) process.exit(0);
+if (!eslint.installed) {
+  console.error(`lint: ${eslint.message}`);
+  process.exit(1);
+}
 // eslint not installed (offline bootstrap). Gate on the local fallback.
 const problems = fallbackLint();
 if (problems.length > 0) {

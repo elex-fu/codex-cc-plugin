@@ -49,6 +49,7 @@ before(async () => {
   workspace = await realpath(await mkdtemp(join(scratch, 'workspace-')));
   fixture = join(scratch, 'hermetic-claude.mjs');
   await writeFile(fixture, `#!/usr/bin/env node
+import { computeResultHash } from '${projectRoot.replace(/\\/g, '\\\\')}/mcp/result-parser.mjs';
 const args = process.argv.slice(2);
 if (args.includes('--version')) { console.log('Claude Code 2.1.206'); process.exit(0); }
 if (args.includes('--help')) { console.log('--setting-sources --settings --disable-slash-commands --no-chrome --strict-mcp-config --mcp-config --system-prompt --tools --permission-mode --output-format --json-schema --model --effort --max-budget-usd --no-session-persistence --session-id --resume --bare'); process.exit(0); }
@@ -56,17 +57,19 @@ const chunks = [];
 for await (const chunk of process.stdin) chunks.push(chunk);
 const capsule = JSON.parse(Buffer.concat(chunks).toString('utf8'));
 const goal = capsule.blocks.find((block) => block.type === 'context' && block.sub_type === 'user_goal')?.content ?? '';
+const structuredOutput = {
+  schema_version: 1,
+  status: 'completed',
+  summary: 'artifact consult ok: ' + goal,
+  findings: [],
+  uncertainties: [],
+  recommended_actions: []
+};
+const resultHash = computeResultHash(structuredOutput);
 process.stdout.write(JSON.stringify({
   type: 'result',
   subtype: 'success',
-  structured_output: {
-    schema_version: 1,
-    status: 'completed',
-    summary: 'artifact consult ok: ' + goal,
-    findings: [],
-    uncertainties: [],
-    recommended_actions: []
-  }
+  structured_output: { ...structuredOutput, result_hash: resultHash }
 }));
 `, { encoding: 'utf8', mode: 0o755 });
   await chmod(fixture, 0o755);

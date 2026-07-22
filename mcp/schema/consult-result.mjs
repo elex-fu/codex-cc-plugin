@@ -46,8 +46,9 @@ export const CONSULT_OUTPUT_SCHEMA = Object.freeze({
     },
     uncertainties: { type: 'array', maxItems: 50, items: { type: 'string', maxLength: 4_096 } },
     recommended_actions: { type: 'array', maxItems: 50, items: { type: 'string', maxLength: 4_096 } },
+    result_hash: { type: 'string', pattern: '^sha256:[a-f0-9]{64}$' },
   },
-  required: ['schema_version', 'status', 'summary', 'findings', 'uncertainties', 'recommended_actions'],
+  required: ['schema_version', 'status', 'summary', 'findings', 'uncertainties', 'recommended_actions', 'result_hash'],
 });
 
 const validateCompiled = compileSchema(CONSULT_OUTPUT_SCHEMA);

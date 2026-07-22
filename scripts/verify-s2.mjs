@@ -150,6 +150,7 @@ async function main() {
   const finalized = await writer.finalize();
   const report = finalized.report;
 
+  // eslint-disable-next-line no-console
   console.log(JSON.stringify({
     stage_id: report.stage_id,
     status: report.status,

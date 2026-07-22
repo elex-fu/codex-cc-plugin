@@ -18,7 +18,8 @@ import { dirname } from 'node:path';
 import { resolveBinary } from '../mcp/bin-resolver.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const outDir = resolve(here, '..', 'reports', 'stages', 'S1');
+const projectRoot = resolve(here, '..');
+const outDir = resolve(projectRoot, 'reports', 'stages', 'S1');
 
 const dryRunCanary = process.argv.includes('--dry-run-canary');
 
@@ -39,6 +40,7 @@ async function main() {
   const report = await runClaudeSetup({
     claudeExecutable,
     codexExecutable,
+    pluginRoot: projectRoot,
     outDir,
     dryRunCanary,
     env: {
@@ -46,6 +48,7 @@ async function main() {
     },
   });
 
+  // eslint-disable-next-line no-console
   console.log(JSON.stringify({
     stage_id: report.stage_id,
     status: report.status,

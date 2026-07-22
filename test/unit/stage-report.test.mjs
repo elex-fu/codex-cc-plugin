@@ -5,10 +5,8 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { dirname } from 'node:path';
 
-import {
-  createReportWriter,
-  buildEnvironmentFingerprint,
-} from '../../mcp/stage-report.mjs';
+import { createReportWriter, buildEnvironmentFingerprint } from '../../mcp/stage-report.mjs';
+import { computeReceiptHash } from '../../mcp/schema/probe-receipt.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const tmpRoot = resolve(here, '..', '..', '.tmp', 'stage-report-v21');
@@ -27,6 +25,21 @@ const EVIDENCE = Object.freeze({
   'V-S0-05': { protocol_violation_detected: true },
   'V-S0-06': { error_registry_hash: HASH_B },
 });
+
+function makeReceipt(id, evidence, overrides = {}) {
+  const body = {
+    probe_id: `S0-${id.toLowerCase().replace(/_/g, '-')}`,
+    runner_hash: RUNNER.entrypoint_hash,
+    fixture_hash: FIXTURE_HASH,
+    start_time: START,
+    end_time: FINISH,
+    outcome: 'passed',
+    sanitized_log: [],
+    evidence,
+    ...overrides,
+  };
+  return { ...body, receipt_hash: computeReceiptHash(body) };
+}
 
 function tmpDir(name) {
   const dir = resolve(tmpRoot, name);
@@ -50,8 +63,7 @@ function addPassed(writer, id) {
   writer.addCheck({
     id,
     status: 'passed',
-    evidence: EVIDENCE[id],
-    fixtureHash: FIXTURE_HASH,
+    receipt: makeReceipt(id, EVIDENCE[id]),
     startedAt: START,
     finishedAt: FINISH,
   });
@@ -113,7 +125,7 @@ test('caller-selected status, extra and requiredChecks are rejected', async () =
 test('arbitrary checks are rejected and missing required checks remain provisional', async () => {
   const writer = writerFor('missing');
   assert.throws(
-    () => writer.addCheck({ id: 'ARBITRARY', status: 'passed', evidence: { result_hash: HASH_A } }),
+    () => writer.addCheck({ id: 'ARBITRARY', status: 'passed', receipt: makeReceipt('arbitrary', { result_hash: HASH_A }) }),
     /unknown check/i,
   );
   addPassed(writer, 'V-S0-01');
@@ -128,8 +140,7 @@ test('check records enforce timestamps, duplicate IDs, reason and evidence budge
     () => writer.addCheck({
       id: 'V-S0-01',
       status: 'passed',
-      evidence: EVIDENCE['V-S0-01'],
-      fixtureHash: HASH_A,
+      receipt: makeReceipt('V-S0-01', EVIDENCE['V-S0-01']),
       startedAt: FINISH,
       finishedAt: START,
     }),
@@ -140,7 +151,7 @@ test('check records enforce timestamps, duplicate IDs, reason and evidence budge
     /reason/i,
   );
   assert.throws(
-    () => writer.addCheck({ id: 'V-S0-02', status: 'passed', evidence: { error_code: 'x'.repeat(20_000) } }),
+    () => writer.addCheck({ id: 'V-S0-02', status: 'passed', receipt: makeReceipt('V-S0-02', { error_code: 'x'.repeat(20_000) }) }),
     /budget|large/i,
   );
   addPassed(writer, 'V-S0-01');
@@ -161,8 +172,7 @@ test('secret-bearing evidence is rejected before any final or temp report is wri
     () => writer.addCheck({
       id: 'V-S0-04',
       status: 'passed',
-      evidence: { leak_count: 0, authorization: 'Bearer sk-canary-stage-report-secret' },
-      fixtureHash: HASH_A,
+      receipt: makeReceipt('V-S0-04', { leak_count: 0, authorization: 'Bearer sk-canary-stage-report-secret' }),
       startedAt: START,
       finishedAt: FINISH,
     }),

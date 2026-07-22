@@ -30,6 +30,7 @@ before(async () => {
   mkdirSync(workspace, { recursive: true });
   writeFileSync(fixture, `#!/usr/bin/env node
 import { existsSync, writeFileSync } from 'node:fs';
+import { computeResultHash } from '${projectRoot.replace(/\\/g, '\\\\')}/mcp/result-parser.mjs';
 const args = process.argv.slice(2);
 if (args.includes('--version')) {
   if (existsSync(${JSON.stringify(slowProbeToggle)})) {
@@ -59,7 +60,9 @@ if (goal === '[slow]') {
   writeFileSync(${JSON.stringify(startedMarker)}, JSON.stringify({ pid: process.pid }));
   setInterval(() => {}, 1000);
 } else {
-  process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', structured_output: { schema_version: 1, status: 'completed', summary: goal || 'ok', findings: [], uncertainties: [], recommended_actions: [] } }));
+  const structuredOutput = { schema_version: 1, status: 'completed', summary: goal || 'ok', findings: [], uncertainties: [], recommended_actions: [] };
+  const resultHash = computeResultHash(structuredOutput);
+  process.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', structured_output: { ...structuredOutput, result_hash: resultHash } }));
 }
 `, { mode: 0o755 });
   chmodSync(fixture, 0o755);

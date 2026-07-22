@@ -10,14 +10,96 @@
  */
 
 import { createHash } from 'node:crypto';
-import { realpath, stat, readFileSync } from 'node:fs';
+import { lstatSync, readFileSync, readdirSync, realpath, realpathSync, stat } from 'node:fs';
 import { promisify } from 'node:util';
+import { relative, resolve, sep } from 'node:path';
 import { spawnProcess } from './process-supervisor.mjs';
-import { createReportWriter, buildEnvironmentFingerprint } from './stage-report.mjs';
+import { createReportWriter } from './stage-report.mjs';
 import { createErrorDetail } from './errors.mjs';
+import { computeReceiptHash } from './schema/probe-receipt.mjs';
+import { hashDomain } from './schema/canonical.mjs';
 
 const realpathAsync = promisify(realpath);
 const statAsync = promisify(stat);
+
+/** Compute the entrypoint hash used by the default report runner. */
+function runnerEntrypointHash() {
+  const entrypoint = process.argv[1] || process.execPath;
+  const bytes = readFileSync(entrypoint);
+  return `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+}
+
+const SOURCE_DIRECTORIES = Object.freeze(['mcp', 'qualification', 'skills']);
+const SOURCE_FILES = Object.freeze([
+  '.codex-plugin/plugin.json',
+  '.mcp.json',
+  'package-lock.json',
+]);
+
+/** @param {string} root @param {string} path @returns {{path:string,sha256:string,size:number}} */
+function readRegularFile(root, path) {
+  const full = resolve(root, path);
+  const st = lstatSync(full);
+  if (!st.isFile()) throw new Error(`source path is not a regular file: ${path}`);
+  const bytes = readFileSync(full);
+  return { path, sha256: `sha256:${createHash('sha256').update(bytes).digest('hex')}`, size: bytes.length };
+}
+
+/** @param {string} root @param {string} dir @returns {{path:string,sha256:string,size:number}[]} */
+function walkRegularFiles(root, dir) {
+  const out = [];
+  const prefix = resolve(root, dir);
+  const entries = readdirSync(prefix, { withFileTypes: true, recursive: true });
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const full = resolve(entry.parentPath ?? prefix, entry.name);
+    const rel = relative(root, full);
+    if (rel.startsWith('..') || rel.includes(`${sep}..${sep}`)) continue;
+    const st = lstatSync(full);
+    if (!st.isFile() || st.nlink > 1) continue;
+    const bytes = readFileSync(full);
+    out.push({ path: rel.replaceAll(sep, '/'), sha256: `sha256:${createHash('sha256').update(bytes).digest('hex')}`, size: bytes.length });
+  }
+  return out;
+}
+
+/**
+ * Compute S1 bindings from a plugin root.
+ * @param {string} pluginRoot
+ * @returns {{source_tree_hash:string,lockfile_hash:string}}
+ */
+function deriveSourceBindings(pluginRoot) {
+  const realRoot = realpathSync(pluginRoot);
+  const records = [
+    ...SOURCE_FILES.map((path) => readRegularFile(realRoot, path)),
+    ...SOURCE_DIRECTORIES.flatMap((path) => walkRegularFiles(realRoot, path)),
+  ].sort((a, b) => Buffer.from(a.path).compare(Buffer.from(b.path)));
+  const sourceTreeHash = hashDomain('capability-source-tree', records);
+  const lockfileHash = readRegularFile(realRoot, 'package-lock.json').sha256;
+  return { source_tree_hash: sourceTreeHash, lockfile_hash: lockfileHash };
+}
+
+/**
+ * Build a probe receipt for a passed S1 check.
+ * @param {string} id
+ * @param {Record<string, unknown>} evidence
+ * @param {string} fixtureHash
+ * @param {number} startedAt
+ * @param {number} finishedAt
+ */
+function makeReceipt(id, evidence, fixtureHash, startedAt, finishedAt) {
+  const body = {
+    probe_id: `S1-${id.toLowerCase().replace(/_/g, '-')}`,
+    runner_hash: runnerEntrypointHash(),
+    fixture_hash: fixtureHash,
+    start_time: new Date(startedAt).toISOString(),
+    end_time: new Date(finishedAt).toISOString(),
+    outcome: 'passed',
+    sanitized_log: [],
+    evidence,
+  };
+  return { ...body, receipt_hash: computeReceiptHash(body) };
+}
 
 /**
  * Resolved executable identity.
@@ -60,6 +142,9 @@ const statAsync = promisify(stat);
  * @property {string} claudeExecutable
  * @property {string} [codexExecutable]
  * @property {string} outDir
+ * @property {string} [pluginRoot]
+ * @property {Record<string, string>} [bindings]
+ * @property {Record<string, unknown>[]} [dependencyReports]
  * @property {Record<string, unknown>} [env]
  * @property {boolean} [dryRunCanary]
  * @property {AbortSignal} [signal]
@@ -259,9 +344,10 @@ export async function probeClaudeAuth(executablePath, { spawn = spawnProcess, si
  * returns null and lets the caller record a protocol failure.
  *
  * @param {string} stdout
+ * @param {{allowedVersions?: string[]}} [opts]
  * @returns {{status: string, value: unknown, envelope: object} | null}
  */
-export function parseClaudeEnvelope(stdout) {
+export function parseClaudeEnvelope(stdout, { allowedVersions = ['2.1.206'] } = {}) {
   const trimmed = (stdout || '').trim();
   if (!trimmed) return null;
 
@@ -273,6 +359,10 @@ export function parseClaudeEnvelope(stdout) {
   }
 
   if (envelope && typeof envelope === 'object') {
+    const envelopeVersion = envelope.cli_version || envelope.version;
+    if (envelopeVersion && !allowedVersions.includes(envelopeVersion)) {
+      return { status: 'unsupported_version', value: null, envelope };
+    }
     // 2.1.206 one-shot JSON envelope.
     if (envelope.type === 'result' && envelope.subtype === 'success' && envelope.is_error !== true) {
       if (envelope.structured_output != null) {
@@ -517,6 +607,26 @@ export async function probeCodexSandbox(codexExecutable, { spawn = spawnProcess,
 }
 
 /**
+ * S1 OAuth profile probe: records whether the runtime is authenticated and the
+ * minimal one-shot canary succeeded. A failed auth/canary is recorded as skipped
+ * rather than failed so the stage aggregates to provisional instead of blocked.
+ * @param {AuthProbeResult} [authProbe]
+ * @param {CanaryResult} [canaryResult]
+ * @returns {{status:'passed'|'skipped', authenticated:boolean, canary_success:boolean, reason?:string}}
+ */
+export function probeOAuthProfile(authProbe, canaryResult) {
+  const authenticated = authProbe?.status === 'authenticated';
+  const canarySuccess = canaryResult?.status === 'success';
+  if (authenticated && canarySuccess) {
+    return { status: 'passed', authenticated: true, canary_success: true };
+  }
+  const reasons = [];
+  if (!authenticated) reasons.push('not authenticated');
+  if (!canarySuccess) reasons.push('canary did not succeed');
+  return { status: 'skipped', authenticated, canary_success: canarySuccess, reason: reasons.join('; ') };
+}
+
+/**
  * @param {object} [opts]
  * @param {ExecutableIdentity} [opts.claudeIdentity]
  * @param {ExecutableIdentity} [opts.codexIdentity]
@@ -524,6 +634,7 @@ export async function probeCodexSandbox(codexExecutable, { spawn = spawnProcess,
  * @param {SurfaceProbeResult} [opts.surfaceProbe]
  * @param {CanaryResult} [opts.canaryResult]
  * @param {SandboxProbeResult} [opts.sandboxProbe]
+ * @param {{status:string, authenticated:boolean, canary_success:boolean, reason?:string}} [opts.oauthProfile]
  * @returns {Record<string, unknown>}
  */
 export function buildSetupReport({
@@ -533,6 +644,7 @@ export function buildSetupReport({
   surfaceProbe,
   canaryResult,
   sandboxProbe,
+  oauthProfile,
 } = {}) {
   const capabilities = {
     oneShotJson: false,
@@ -629,6 +741,13 @@ export function buildSetupReport({
       ...(canaryResult.timedOut !== undefined ? { timed_out: canaryResult.timedOut } : {}),
     };
   }
+  if (oauthProfile !== undefined) {
+    report.oauth_profile = {
+      status: oauthProfile.status,
+      authenticated: oauthProfile.authenticated,
+      canary_success: oauthProfile.canary_success,
+    };
+  }
   if (sandboxProbe !== undefined) {
     report.sandbox = {
       status: sandboxProbe.status,
@@ -676,6 +795,9 @@ export async function runClaudeSetup(/** @type {SetupConfig} */ {
   claudeExecutable,
   codexExecutable,
   outDir,
+  pluginRoot,
+  bindings,
+  dependencyReports,
   env = {},
   dryRunCanary = false,
   signal,
@@ -722,6 +844,8 @@ export async function runClaudeSetup(/** @type {SetupConfig} */ {
     }
   }
 
+  const oauthProfile = probeOAuthProfile(authProbe, canaryResult);
+
   signal?.throwIfAborted();
   const setupReport = buildSetupReport({
     claudeIdentity,
@@ -730,16 +854,26 @@ export async function runClaudeSetup(/** @type {SetupConfig} */ {
     surfaceProbe,
     canaryResult,
     sandboxProbe,
+    oauthProfile,
   });
 
   signal?.throwIfAborted();
+  const writerBindings = (() => {
+    if (bindings && typeof bindings === 'object' && 'claude_executable_hash' in bindings) {
+      return bindings;
+    }
+    const base = pluginRoot ? deriveSourceBindings(pluginRoot) : {};
+    return claudeIdentity.status === 'ok' && /^sha256:[0-9a-f]{64}$/.test(claudeIdentity.fileHash ?? '')
+      ? { ...base, claude_executable_hash: claudeIdentity.fileHash }
+      : base;
+  })();
+
   const writer = createReportWriter({
     stageId: 'S1',
     outDir,
     env,
-    bindings: claudeIdentity.status === 'ok' && /^sha256:[0-9a-f]{64}$/.test(claudeIdentity.fileHash ?? '')
-      ? { claude_executable_hash: claudeIdentity.fileHash }
-      : {},
+    bindings: writerBindings,
+    dependencyReports,
   });
 
   /** @param {string} id */
@@ -747,7 +881,9 @@ export async function runClaudeSetup(/** @type {SetupConfig} */ {
 
   writer.addCheck({ id: 'V-S1-01', status: claudeIdentity.status === 'ok' ? 'passed' : 'failed',
     reason: /** @type {string | undefined} */ (claudeIdentity.status === 'ok' ? undefined : claudeIdentity.error?.message),
-    evidence: claudeIdentity.status === 'ok' ? { version: claudeIdentity.version, source: claudeIdentity.source } : undefined,
+    ...(claudeIdentity.status === 'ok' ? {
+      receipt: makeReceipt('V-S1-01', { version: claudeIdentity.version, source: claudeIdentity.source }, fixtureHash('V-S1-01'), startedAt, Date.now()),
+    } : {}),
     fixtureHash: fixtureHash('V-S1-01'),
   });
 
@@ -762,13 +898,17 @@ export async function runClaudeSetup(/** @type {SetupConfig} */ {
     const cr = /** @type {CanaryResult} */ (canaryResult);
     writer.addCheck({ id: 'V-S1-02', status: ap.status === 'authenticated' ? 'passed' : 'failed',
       reason: ap.status === 'authenticated' ? undefined : 'Claude is not authenticated',
-      evidence: { method: ap.authMethod },
+      ...(ap.status === 'authenticated' ? {
+        receipt: makeReceipt('V-S1-02', { method: ap.authMethod }, fixtureHash('V-S1-02'), startedAt, Date.now()),
+      } : {}),
       fixtureHash: fixtureHash('V-S1-02'),
     });
 
     writer.addCheck({ id: 'V-S1-03', status: sp.status === 'ok' ? 'passed' : 'failed',
       reason: sp.status === 'ok' ? undefined : 'claude --help failed',
-      evidence: sp.status === 'ok' ? { present_flags: /** @type {string[]} */ (sp.presentFlags).length } : undefined,
+      ...(sp.status === 'ok' ? {
+        receipt: makeReceipt('V-S1-03', { present_flags: /** @type {string[]} */ (sp.presentFlags).length }, fixtureHash('V-S1-03'), startedAt, Date.now()),
+      } : {}),
       fixtureHash: fixtureHash('V-S1-03'),
     });
 
@@ -779,10 +919,20 @@ export async function runClaudeSetup(/** @type {SetupConfig} */ {
     } else {
       writer.addCheck({ id: 'V-S1-04', status: cr.status === 'success' ? 'passed' : 'failed',
         reason: cr.status === 'success' ? undefined : `canary failed: exit=${cr.exitCode}, timedOut=${cr.timedOut}`,
-        evidence: cr.status === 'success' ? { nonce_hash: cr.nonceHash } : undefined,
+        ...(cr.status === 'success' ? {
+          receipt: makeReceipt('V-S1-04', { nonce_hash: cr.nonceHash }, fixtureHash('V-S1-04'), startedAt, Date.now()),
+        } : {}),
         fixtureHash: fixtureHash('V-S1-04'),
       });
     }
+
+    writer.addCheck({ id: 'V-S1-05', status: oauthProfile.status,
+      reason: oauthProfile.status === 'passed' ? undefined : oauthProfile.reason,
+      ...(oauthProfile.status === 'passed' ? {
+        receipt: makeReceipt('V-S1-05', { authenticated: oauthProfile.authenticated, canary_success: oauthProfile.canary_success }, fixtureHash('V-S1-05'), startedAt, Date.now()),
+      } : {}),
+      fixtureHash: fixtureHash('V-S1-05'),
+    });
   }
 
   signal?.throwIfAborted();

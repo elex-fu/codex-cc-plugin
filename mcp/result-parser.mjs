@@ -9,6 +9,7 @@
 
 import { failureEnvelope } from './schema/error-envelope.mjs';
 import { validateConsultOutput } from './schema/consult-result.mjs';
+import { DOMAIN_CONSULT_RESULT, hashDomain } from './schema/canonical.mjs';
 
 export { CONSULT_OUTPUT_SCHEMA } from './schema/consult-result.mjs';
 
@@ -88,6 +89,17 @@ export function validateConsultResult(value, sources) {
 }
 
 /**
+ * Compute the canonical result hash over the projected consult result content.
+ * The hash excludes the result_hash field itself to avoid circular dependency.
+ * @param {Record<string, unknown>} raw
+ * @returns {string}
+ */
+export function computeResultHash(raw) {
+  const { result_hash: _, ...core } = raw;
+  return hashDomain(DOMAIN_CONSULT_RESULT, core);
+}
+
+/**
  * Build a normalized consult result envelope.
  * @param {Object} opts
  * @param {string} opts.requestId
@@ -98,10 +110,13 @@ export function validateConsultResult(value, sources) {
  * @returns {{status: 'completed'|'failed', request_id?: string, error?: Record<string, unknown>, session?: object, result?: Record<string, unknown>, usage?: Record<string, unknown>, limits?: Record<string, unknown>, source_policy?:Record<string,unknown>}}
  */
 export function buildConsultResult({ requestId, validation, raw, usage = {}, sourcePolicy }) {
-  /** @type {Record<string, unknown>} */
-  const safeUsage = (usage !== undefined && usage !== null && typeof usage === 'object') ? usage : {};
   if (!validation.valid) {
     return failureEnvelope('INVALID_STRUCTURED_OUTPUT', validation.errors.join('; '), { request_id: requestId });
+  }
+
+  const expectedHash = computeResultHash(raw);
+  if (raw.result_hash !== expectedHash) {
+    return failureEnvelope('INVALID_STRUCTURED_OUTPUT', 'result_hash does not match projected result content', { request_id: requestId });
   }
 
   return {

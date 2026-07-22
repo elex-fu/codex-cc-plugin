@@ -253,7 +253,7 @@ function signalProcessGroup(pgid, signal, killImpl, sequence) {
 
 /** @param {number} pgid @param {number} deadline @param {SupervisorBackend} backend */
 async function waitForGroupAbsent(pgid, deadline, backend) {
-  while (true) {
+  for (;;) {
     const observation = probeProcessGroup(pgid, backend.killImpl);
     if (observation.status === 'absent') return { absent: true };
     if (observation.status === 'failed') return { absent: false, errorCode: observation.errorCode };
@@ -406,7 +406,7 @@ async function superviseSpawn(options, backend) {
     maxStderrBytes = 262_144,
     signal,
   } = options;
-  const { spawnImpl, platform } = backend;
+  const { platform } = backend;
   if (typeof executable !== 'string' || !executable) {
     throw new Error('executable must be a non-empty string');
   }
@@ -439,6 +439,7 @@ async function superviseSpawn(options, backend) {
   let resolveTerminal;
   const terminalPromise = /** @type {Promise<string>} */ (new Promise((resolve) => { resolveTerminal = resolve; }));
   /** @type {ReturnType<typeof setTimeout> | undefined} */
+  // eslint-disable-next-line prefer-const
   let timeoutHandle;
   /** @param {string} cause */
   function claimTerminal(cause) {

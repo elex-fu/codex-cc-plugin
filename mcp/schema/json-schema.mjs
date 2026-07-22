@@ -20,12 +20,15 @@ const ALLOWED_KEYWORDS = new Set([
   'items',
   'minLength',
   'maxLength',
+  'pattern',
   'minItems',
   'maxItems',
   'minimum',
   'maximum',
 ]);
 const TYPES = new Set(['object', 'array', 'string', 'integer', 'number', 'boolean', 'null']);
+
+const patternRegistry = new WeakMap();
 
 /** @typedef {{instance_path:string,keyword:string,message:string}} SchemaValidationError */
 
@@ -104,6 +107,15 @@ function assertSchema(value, path) {
   if (schema.minLength !== undefined && schema.maxLength !== undefined && schema.minLength > schema.maxLength) {
     throw new Error(`${path}: minLength exceeds maxLength`);
   }
+  if (schema.pattern !== undefined) {
+    if (typeof schema.pattern !== 'string') throw new Error(`${path}: pattern must be a string`);
+    if (schema.type !== 'string') throw new Error(`${path}: pattern can only be used with string type`);
+    try {
+      patternRegistry.set(schema, new RegExp(schema.pattern));
+    } catch {
+      throw new Error(`${path}: pattern is not a valid regular expression`);
+    }
+  }
   if (schema.minItems !== undefined && schema.maxItems !== undefined && schema.minItems > schema.maxItems) {
     throw new Error(`${path}: minItems exceeds maxItems`);
   }
@@ -155,9 +167,12 @@ function validateNode(value, schema, path, errors) {
     if (schema.maxItems !== undefined && array.length > schema.maxItems) addError(errors, path, 'maxItems', `must contain at most ${schema.maxItems} items`);
     for (let index = 0; index < array.length; index += 1) validateNode(array[index], schema.items, `${path}[${index}]`, errors);
   } else if (schema.type === 'string') {
-    const length = [...(/** @type {string} */ (value))].length;
+    const str = /** @type {string} */ (value);
+    const length = [...str].length;
     if (schema.minLength !== undefined && length < schema.minLength) addError(errors, path, 'minLength', `must contain at least ${schema.minLength} characters`);
     if (schema.maxLength !== undefined && length > schema.maxLength) addError(errors, path, 'maxLength', `must contain at most ${schema.maxLength} characters`);
+    const patternRegex = patternRegistry.get(schema);
+    if (patternRegex && !patternRegex.test(str)) addError(errors, path, 'pattern', `must match pattern ${schema.pattern}`);
   } else if (schema.type === 'integer' || schema.type === 'number') {
     const number = /** @type {number} */ (value);
     if (schema.minimum !== undefined && number < schema.minimum) addError(errors, path, 'minimum', `must be at least ${schema.minimum}`);

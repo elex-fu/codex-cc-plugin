@@ -219,6 +219,9 @@ export async function runOneShotConsult({
   if (!envelope) {
     return errorPlane('INVALID_CLAUDE_ENVELOPE', 'Claude stdout was not a recognized result envelope');
   }
+  if (envelope.status === 'unsupported_version') {
+    return errorPlane('UNSUPPORTED_OUTPUT_FORMAT', 'Claude envelope version is not supported');
+  }
 
   const value = envelope.value;
   if (value == null) {

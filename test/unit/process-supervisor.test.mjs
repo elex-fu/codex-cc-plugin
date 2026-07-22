@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { dirname } from 'node:path';
@@ -138,8 +138,6 @@ test('spawnProcess forwards stderr separately', async () => {
 });
 
 test('spawnProcess kills the process on timeout (TERM then KILL)', async () => {
-  const dir = tmpDir('timeout');
-  const marker = resolve(dir, 'ran');
   const result = await spawnProcess({
     executable: process.execPath,
     args: ['-e', 'setTimeout(() => {}, 100000)'],
@@ -191,11 +189,6 @@ test('AbortSignal wins before timeout and its listener is removed after cleanup'
 
 test('parent close cannot cancel KILL escalation for a TERM-resistant grandchild', async (t) => {
   const markerDir = tmpDir('grandchild-timeout');
-  let pgid;
-  t.after(() => {
-    killGroupForTest(pgid);
-    rmSync(markerDir, { recursive: true, force: true });
-  });
 
   const result = await spawnProcess({
     executable: process.execPath,
@@ -207,7 +200,11 @@ test('parent close cannot cancel KILL escalation for a TERM-resistant grandchild
   });
   const parent = await waitForJson(resolve(markerDir, 'parent-ready.json'));
   const grandchild = await waitForJson(resolve(markerDir, 'grandchild-ready.json'));
-  pgid = parent.pid;
+  const pgid = parent.pid;
+  t.after(() => {
+    killGroupForTest(pgid);
+    rmSync(markerDir, { recursive: true, force: true });
+  });
 
   assert.equal(result.terminalCause, 'timeout');
   assert.equal(result.cleanup.residualGroupDetected, true);
@@ -219,11 +216,6 @@ test('parent close cannot cancel KILL escalation for a TERM-resistant grandchild
 
 test('natural parent exit also cleans a TERM-resistant residual grandchild', async (t) => {
   const markerDir = tmpDir('grandchild-natural-exit');
-  let pgid;
-  t.after(() => {
-    killGroupForTest(pgid);
-    rmSync(markerDir, { recursive: true, force: true });
-  });
 
   const result = await spawnProcess({
     executable: process.execPath,
@@ -241,7 +233,11 @@ test('natural parent exit also cleans a TERM-resistant residual grandchild', asy
     cleanupDeadlineMs: 1200,
   });
   const parent = await waitForJson(resolve(markerDir, 'parent-ready.json'));
-  pgid = parent.pid;
+  const pgid = parent.pid;
+  t.after(() => {
+    killGroupForTest(pgid);
+    rmSync(markerDir, { recursive: true, force: true });
+  });
 
   assert.equal(result.terminalCause, 'natural_exit');
   assert.equal(result.exitCode, 0);
@@ -252,7 +248,6 @@ test('natural parent exit also cleans a TERM-resistant residual grandchild', asy
 });
 
 test('signal permission failure is cleanup_failed and cannot report success', async (t) => {
-  let pgid;
   const supervise = createProcessSupervisor({
     platform: process.platform,
     killImpl: (pid, signal) => {
@@ -262,7 +257,6 @@ test('signal permission failure is cleanup_failed and cannot report success', as
       return process.kill(pid, signal);
     },
   });
-  t.after(() => killGroupForTest(pgid));
 
   const result = await supervise({
     executable: process.execPath,
@@ -272,7 +266,8 @@ test('signal permission failure is cleanup_failed and cannot report success', as
     killGraceMs: 50,
     cleanupDeadlineMs: 200,
   });
-  pgid = result.cleanup.processGroupId;
+  const pgid = result.cleanup.processGroupId;
+  t.after(() => killGroupForTest(pgid));
 
   assert.equal(result.terminalCause, 'timeout');
   assert.equal(result.supervisorState, 'cleanup_failed');
@@ -283,7 +278,6 @@ test('signal permission failure is cleanup_failed and cannot report success', as
 });
 
 test('cleanup deadline is a hard bound when signals do not remove the group', async (t) => {
-  let pgid;
   const supervise = createProcessSupervisor({
     platform: process.platform,
     killImpl: (pid, signal) => {
@@ -291,7 +285,6 @@ test('cleanup deadline is a hard bound when signals do not remove the group', as
       return true;
     },
   });
-  t.after(() => killGroupForTest(pgid));
   const started = Date.now();
   const result = await supervise({
     executable: process.execPath,
@@ -302,7 +295,8 @@ test('cleanup deadline is a hard bound when signals do not remove the group', as
     cleanupDeadlineMs: 100,
   });
   const elapsed = Date.now() - started;
-  pgid = result.cleanup.processGroupId;
+  const pgid = result.cleanup.processGroupId;
+  t.after(() => killGroupForTest(pgid));
 
   assert.equal(result.supervisorState, 'cleanup_failed');
   assert.equal(result.cleanup.failureReason, 'process_group_still_present');

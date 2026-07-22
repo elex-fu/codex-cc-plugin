@@ -81,6 +81,7 @@ export const errorCodes = Object.freeze([
   'SOURCE_HANDLE_CLEANUP_FAILED',
   // output
   'INVALID_CLAUDE_ENVELOPE',
+  'UNSUPPORTED_OUTPUT_FORMAT',
   'INVALID_STRUCTURED_OUTPUT',
   'INVALID_EVIDENCE',
   // internal
@@ -152,6 +153,7 @@ const ACTION_BY_CODE = new Map([
   ['SOURCE_HANDLE_CLEANUP_FAILED', 'do_not_retry'],
   // output
   ['INVALID_CLAUDE_ENVELOPE', 'do_not_retry'],
+  ['UNSUPPORTED_OUTPUT_FORMAT', 'do_not_retry'],
   ['INVALID_STRUCTURED_OUTPUT', 'do_not_retry'],
   ['INVALID_EVIDENCE', 'do_not_retry'],
   // internal

@@ -15,7 +15,7 @@ import { access, chmod, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/
 import { constants as fsConstants } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -24,7 +24,7 @@ import { buildCapsule } from '../mcp/capsule.mjs';
 import { resolveSource } from '../mcp/sources.mjs';
 import { parseClaudeEnvelope } from '../mcp/setup-probe.mjs';
 import { runOneShotConsult } from '../mcp/runtime-adapter.mjs';
-import { validateConsultResult } from '../mcp/result-parser.mjs';
+import { validateConsultResult, computeResultHash } from '../mcp/result-parser.mjs';
 import { buildManifest, validateManifest, verifyManifest } from '../mcp/plugin-manifest.mjs';
 import { deriveCurrentBindings } from '../mcp/capability-bindings.mjs';
 import { createQualifiedBundle } from '../test/helpers/qualification-bundle.mjs';
@@ -285,14 +285,15 @@ test('R2-F3-05: workspace authorization must canonicalize before containment che
 });
 
 test('R2-F2-05: every supported finding must carry bounded source evidence', () => {
-  const validation = validateConsultResult({
+  const raw = {
     schema_version: 1,
     status: 'completed',
     summary: 'unsupported finding fixture',
     findings: [{ severity: 'high', title: 'Unproven issue' }],
     uncertainties: [],
     recommended_actions: [],
-  }, [{ id: 'source', kind: 'file', line_start: 1, line_end: 10 }]);
+  };
+  const validation = validateConsultResult({ ...raw, result_hash: computeResultHash(raw) }, [{ id: 'source', kind: 'file', line_start: 1, line_end: 10 }]);
 
   assert.equal(validation.valid, false);
   assert.match(validation.errors.join('\n'), /evidence|unsupported/i);

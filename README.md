@@ -63,6 +63,10 @@ Returns `{status, request_id, session{policy:"ephemeral"}, result{summary, findi
 
 Session model: `stateless-r1` — ephemeral, one supervised process per consult, bounded FIFO queue (default concurrency 1, queue 8, 30 s queue timeout), cancellation via `notifications/cancelled`.
 
+## Trust model
+
+This plugin implements **best-effort trusted workspace isolation** (`source-policy-v2` mode `best_effort_trusted-v1`). It is designed for workspaces the user already trusts: it seals the explicit, user-approved source set and prevents accidental over-read, but it does **not** claim strong sandboxing against a hostile workspace. Do not point `claude_consult` at untrusted directories and assume process-level confinement.
+
 ## Requirements
 
 - Node.js ≥ 20
@@ -73,6 +77,9 @@ Session model: `stateless-r1` — ephemeral, one supervised process per consult,
 ## Installation
 
 ```sh
+# 0. Install dev dependencies (eslint, typescript, @types/node)
+npm install
+
 # 1. Pack the plugin artifact and build a local marketplace
 node scripts/package-plugin.mjs --pack
 node scripts/build-local-marketplace.mjs
@@ -117,12 +124,16 @@ Host compatibility is tracked per-host in `docs/host-compat-matrix.md` — a cap
 ## Development
 
 ```sh
+npm install              # install eslint, typescript, @types/node
 npm test                 # unit + integration suites (node --test)
 npm run test:unit        # unit only
 npm run test:audit       # historical P0/P1 regression audits
+npm run typecheck        # tsc --noEmit (strict checkJs)
+npm run lint             # eslint over mcp/scripts/audit/test
 npm run verify:artifact  # packed-artifact runtime verification
-npm run verify:report    # qualification report chain verification
-npm run verify:through   # S0→S2 through-verification
+npm run verify:report -- reports/stages/S2/S2-report.json  # single report verification
+npm run verify:through -- S2                             # S0→S2 chain verification
+```
 npm run typecheck        # tsc --noEmit (strict checkJs)
 npm run lint             # local banned-pattern rules
 ```

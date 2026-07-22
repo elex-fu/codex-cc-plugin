@@ -15,6 +15,7 @@ import { fileURLToPath } from 'node:url';
 
 import { createReportWriter } from '../mcp/stage-report.mjs';
 import { spawnProcess } from '../mcp/process-supervisor.mjs';
+import { computeReceiptHash } from '../mcp/schema/probe-receipt.mjs';
 
 async function withTempDir(fn) {
   const dir = await mkdtemp(join(tmpdir(), 'codex-cc-round1-'));
@@ -37,12 +38,25 @@ const EVIDENCE = {
   'V-S0-06': { error_registry_hash: HASH_B },
 };
 
+function makeReceipt(id, evidence) {
+  const body = {
+    probe_id: `S0-${id.toLowerCase().replace(/_/g, '-')}`,
+    runner_hash: RUNNER.entrypoint_hash,
+    fixture_hash: HASH_B,
+    start_time: '2026-07-18T00:00:00.000Z',
+    end_time: '2026-07-18T00:00:01.000Z',
+    outcome: 'passed',
+    sanitized_log: [],
+    evidence,
+  };
+  return { ...body, receipt_hash: computeReceiptHash(body) };
+}
+
 function addPassed(writer, id, evidence = EVIDENCE[id]) {
   writer.addCheck({
     id,
     status: 'passed',
-    evidence,
-    fixtureHash: HASH_B,
+    receipt: makeReceipt(id, evidence),
     startedAt: '2026-07-18T00:00:00.000Z',
     finishedAt: '2026-07-18T00:00:01.000Z',
   });
@@ -110,8 +124,7 @@ test('R1-F0-05: report writer must reject secret-bearing evidence', async () => 
   await assert.rejects(
     () => createReport((writer) => {
       writer.addCheck({ id: 'V-S0-01', status: 'passed',
-        evidence: { authorization: 'Bearer sk-canary-round1-secret' },
-        fixtureHash: HASH_B,
+        receipt: makeReceipt('V-S0-01', { authorization: 'Bearer sk-canary-round1-secret' }),
       });
     }),
     /secret|canary|sensitive/i,
