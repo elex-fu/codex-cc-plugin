@@ -194,6 +194,9 @@ export function computeCheckpoint(journalTipHash, changedFileManifestHash, taskS
  * @property {(taskId: string) => {tip_hash:string, seq:number}} journalTip
  * @property {(taskId: string, snapshotHash: string) => Record<string, any>} sealSnapshot
  * @property {(taskId: string) => boolean} verifyCheckpoint
+ * @property {(taskId: string, budgetUsed: Record<string, unknown>) => void} updateBudgetUsed
+ * @property {(taskId: string) => Set<string>} listActionResultHashes
+ * @property {(taskId: string, batchId: string) => Record<string, any> | null} getBatch
  * @property {() => number} markInterruptedOnBoot
  * @property {(taskId: string, owner: string) => {acquired:boolean, lease_epoch:number}} acquireLease
  * @property {() => void} close
@@ -223,6 +226,15 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
   if (!columns.includes('task_spec_json')) {
     db.exec('ALTER TABLE tasks ADD COLUMN task_spec_json TEXT');
   }
+  // Result payloads are stored so idempotent replays return the original
+  // results, not just the original hashes (plan §5.1/§5.3).
+  for (const table of ['actions', 'batches']) {
+    const tableColumns = db.prepare(`SELECT name FROM pragma_table_info('${table}')`).all()
+      .map((row) => /** @type {Record<string, any>} */ (row).name);
+    if (!tableColumns.includes('result_json')) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN result_json TEXT`);
+    }
+  }
 
   const iso = () => new Date(now()).toISOString();
 
@@ -250,13 +262,13 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
       'UPDATE tasks SET state = ?, terminal_reason = ?, updated_at = ? WHERE task_id = ?',
     ),
     insertAction: db.prepare(`
-      INSERT INTO actions (task_id, action_id, request_hash, expected_checkpoint, result_hash, resulting_checkpoint, state, started_at, finished_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO actions (task_id, action_id, request_hash, expected_checkpoint, result_hash, result_json, resulting_checkpoint, state, started_at, finished_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `),
     selectAction: db.prepare('SELECT * FROM actions WHERE task_id = ? AND action_id = ?'),
     insertBatch: db.prepare(`
-      INSERT INTO batches (task_id, batch_id, request_hash, expected_checkpoint, result_hash, resulting_checkpoint, state, started_at, finished_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO batches (task_id, batch_id, request_hash, expected_checkpoint, result_hash, result_json, resulting_checkpoint, state, started_at, finished_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `),
     selectBatch: db.prepare('SELECT * FROM batches WHERE task_id = ? AND batch_id = ?'),
     journalTipRow: db.prepare(
@@ -267,6 +279,12 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
     ),
     markInterrupted: db.prepare(
       `UPDATE tasks SET state = 'interrupted', updated_at = ? WHERE state NOT IN ('accepted', 'abandoned', 'cancelled')`,
+    ),
+    updateBudgetUsed: db.prepare(
+      'UPDATE tasks SET budget_used = ?, updated_at = ? WHERE task_id = ?',
+    ),
+    listActionResultHashes: db.prepare(
+      "SELECT result_hash FROM actions WHERE task_id = ? AND result_hash IS NOT NULL",
     ),
     acquireLeaseStmt: db.prepare(
       'UPDATE tasks SET lease_owner = ?, lease_epoch = lease_epoch + 1, updated_at = ? WHERE task_id = ?',
@@ -317,13 +335,14 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
    * @param {string} input.requestHash
    * @param {string} input.expectedCheckpoint
    * @param {string | null} input.resultHash
+   * @param {unknown} [input.resultPayload]
    * @param {string} input.journalKind
    * @param {{get: (taskId: string, id: string) => unknown}} input.selectExisting
    * @param {{run: (...args: any[]) => unknown}} input.insertRecord
    * @param {string} input.idField
    */
   function recordIdempotent({
-    taskId, id, requestHash, expectedCheckpoint, resultHash, journalKind,
+    taskId, id, requestHash, expectedCheckpoint, resultHash, resultPayload, journalKind,
     selectExisting, insertRecord, idField,
   }) {
     return inTransaction(() => {
@@ -341,7 +360,9 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
       const timestamp = iso();
       const journal = appendJournal(taskId, journalKind, { [idField]: id, request_hash: requestHash, result_hash: resultHash });
       const checkpoint = advanceCheckpoint(task, journal.entry_hash);
-      insertRecord.run(taskId, id, requestHash, expectedCheckpoint, resultHash ?? null, checkpoint, 'completed', timestamp, timestamp);
+      insertRecord.run(taskId, id, requestHash, expectedCheckpoint, resultHash ?? null,
+        resultPayload !== undefined ? canonicalJson(resultPayload) : null,
+        checkpoint, 'completed', timestamp, timestamp);
       return { status: 'recorded', record: selectExisting.get(taskId, id), checkpoint };
     });
   }
@@ -421,6 +442,7 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
         requestHash: input.request_hash,
         expectedCheckpoint: input.expected_checkpoint,
         resultHash: input.result_hash ?? null,
+        resultPayload: input.result_payload,
         journalKind: 'action',
         selectExisting: statements.selectAction,
         insertRecord: statements.insertAction,
@@ -435,6 +457,7 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
         requestHash: input.request_hash,
         expectedCheckpoint: input.expected_checkpoint,
         resultHash: input.result_hash ?? null,
+        resultPayload: input.result_payload,
         journalKind: 'batch',
         selectExisting: statements.selectBatch,
         insertRecord: statements.insertBatch,
@@ -504,6 +527,36 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
     markInterruptedOnBoot() {
       const result = statements.markInterrupted.run(iso());
       return Number(result.changes);
+    },
+
+    /**
+     * Budget bookkeeping is ledger state, not process state, so a bridge
+     * restart resumes accounting exactly where it stopped (plan §12.1).
+     * @param {string} taskId @param {Record<string, unknown>} budgetUsed
+     */
+    updateBudgetUsed(taskId, budgetUsed) {
+      const result = statements.updateBudgetUsed.run(canonicalJson(budgetUsed), iso(), taskId);
+      if (Number(result.changes) !== 1) throw new TaskLedgerError('TASK_NOT_FOUND', `unknown task: ${taskId}`);
+    },
+
+    /**
+     * Result hashes of every recorded action — the evidence pool finish
+     * coverage claims must bind to (plan §5.5).
+     * @param {string} taskId @returns {Set<string>}
+     */
+    listActionResultHashes(taskId) {
+      const rows = statements.listActionResultHashes.all(taskId);
+      return new Set(rows.map((row) => /** @type {string} */ (/** @type {Record<string, any>} */ (row).result_hash)));
+    },
+
+    /**
+     * Batch lookup for pre-execution replay checks: an already-recorded
+     * batch must return its original results without re-executing actions
+     * (plan §5.3).
+     * @param {string} taskId @param {string} batchId
+     */
+    getBatch(taskId, batchId) {
+      return /** @type {Record<string, any> | null} */ (statements.selectBatch.get(taskId, batchId) ?? null);
     },
 
     acquireLease(taskId, owner) {

@@ -287,6 +287,7 @@ export function createTaskToolHandlers({ ledger, tasksDir }) {
         task_key: typed.task_key,
         spec_revision: typed.spec_revision,
         task_spec_hash: taskSpecHash,
+        task_spec: typed,
         seed_artifact_hashes: typed.seed_patches.map(/** @param {{artifact_hash:string}} s */ (s) => s.artifact_hash),
         workspace_identity_hash: workspaceIdentityHash,
         base_revision: typed.base_revision,

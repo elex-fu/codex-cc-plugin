@@ -1,0 +1,353 @@
+/**
+ * R2 Turn Protocol driver loop (plan §5.3, §5.4, §5.5).
+ *
+ * Drives Claude through bounded batch turns inside the action loop. The
+ * model never gets native tools: it emits one BatchV1 per turn, the gate
+ * validates and executes it, and the structured results are injected back
+ * as the next turn's feedback.
+ *
+ * Fail-closed rules enforced here:
+ *   - Malformed output (unparseable or schema-invalid) executes nothing;
+ *      the parse error is fed back. 3 consecutive or 6 cumulative malformed
+ *      turns fail the task with MODEL_OUTPUT_INVALID (plan §5.4).
+ *   - Any action validation failure rejects the whole batch: checkpoint
+ *      unchanged, already-produced read/search results returned with the
+ *      rejection reason, nothing journaled (plan §5.3).
+ *   - finish is never self-reported: acceptance coverage must cover every
+ *      TaskSpec AC and each claim must bind to a recorded action result
+ *      hash (plan §5.5).
+ *   - Batch replay is idempotent: a recorded (task_id, batch_id) returns
+ *      its original results without re-executing actions; a diverging
+ *      payload is ACTION_CONFLICT.
+ *   - Turns, actions and malformed counters live in the ledger's
+ *      budget_used, so a bridge restart resumes accounting exactly.
+ *
+ * The model is an injected async function — this module is deterministic
+ * and testable with a fake Claude; the real adapter wiring lives in the
+ * run-tool integration.
+ */
+
+import { executeGatedAction } from './action-gate.mjs';
+import { validateBatch } from './schema/task-protocol.mjs';
+import { hashDomain } from './schema/canonical.mjs';
+import { TaskLedgerError } from './task-ledger.mjs';
+
+export const DOMAIN_TURN_ACTION_RESULT = 'turn-action-result';
+export const DOMAIN_TURN_BATCH_RESULT = 'turn-batch-result';
+export const DOMAIN_TURN_BATCH_REQUEST = 'turn-batch-request';
+
+/** Plan §5.4 malformed-output thresholds. */
+export const MALFORMED_CONSECUTIVE_LIMIT = 3;
+export const MALFORMED_TOTAL_LIMIT = 6;
+
+/** Single model output above this size is truncated — i.e. malformed. */
+export const MAX_MODEL_OUTPUT_BYTES = 262_144;
+
+export const TURN_OUTCOMES = Object.freeze([
+  'awaiting_review',
+  'blocked',
+  'failed',
+  'budget_exhausted',
+  'turn_cap_reached',
+]);
+
+/** Action types handled by the loop itself rather than the gate. */
+const LOOP_CONTROL_TYPES = new Set(['finish', 'request_scope']);
+
+/** Action types the gate may execute per profile (M1: plan_only only). */
+const PROFILE_GATE_TYPES = Object.freeze({
+  plan_only: Object.freeze(['read', 'search']),
+  patch_only: Object.freeze(['read', 'search']),
+  patch_test: Object.freeze(['read', 'search']),
+});
+
+/**
+ * The protocol brief injected as the first turn's prompt. Deliberately
+ * explicit: Claude sees no tool list, only this contract.
+ * @param {Record<string, any>} spec @param {string} checkpoint
+ */
+export function buildInitialPrompt(spec, checkpoint) {
+  return [
+    'You are executing a managed development task. You have NO native tools.',
+    'Each turn, reply with exactly one JSON object (BatchV1), no prose:',
+    '{"schema_version":1,"task_id":"<task_id>","batch_id":"bat_<unique>","expected_checkpoint":"<checkpoint>","actions":[...]}.',
+    'Allowed actions this milestone: {"type":"read","arguments":{"path","line_start?","line_end?"}} and',
+    '{"type":"search","arguments":{"query","is_regex"?,"paths"?,"max_results?"}}; finish with',
+    '{"type":"finish","arguments":{"summary","acceptance_coverage":[{"criterion_id","evidence_hash"}],"known_risks":[]}} as the sole action.',
+    'Every action needs "action_id":"act_<unique>", "reason" and "schema_version":1.',
+    'finish coverage must name every acceptance criterion and bind each claim to the evidence_hash of a prior action result.',
+    '',
+    `task_id: ${spec.__task_id}`,
+    `objective: ${spec.objective}`,
+    `read_paths: ${JSON.stringify(spec.read_paths)}`,
+    `acceptance_criteria: ${JSON.stringify(spec.acceptance_criteria)}`,
+    `current_checkpoint: ${checkpoint}`,
+  ].join('\n');
+}
+
+/**
+ * @param {Record<string, any>} budgetUsed
+ */
+function normalizeBudget(budgetUsed) {
+  return {
+    turns: Number(budgetUsed.turns ?? 0),
+    actions: Number(budgetUsed.actions ?? 0),
+    malformed_consecutive: Number(budgetUsed.malformed_consecutive ?? 0),
+    malformed_total: Number(budgetUsed.malformed_total ?? 0),
+  };
+}
+
+/**
+ * Run the turn loop until a control point (plan §4.3).
+ * @param {object} input
+ * @param {import('./task-ledger.mjs').TaskLedger} input.ledger
+ * @param {Record<string, any>} input.task - ledger row; must be state 'running'
+ * @param {string} input.cloneDir
+ * @param {(turn: {prompt:string, turnIndex:number, signal?:AbortSignal}) => Promise<string>} input.invokeModel
+ * @param {AbortSignal} [input.signal]
+ * @param {number} [input.maxTurnsThisRun] - run-tool invocation cap, distinct from the spec budget
+ * @returns {Promise<{outcome:string, state:string, detail:Record<string, unknown>}>}
+ */
+export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal, maxTurnsThisRun = 50 }) {
+  const taskId = /** @type {string} */ (task.task_id);
+  const spec = JSON.parse(/** @type {string} */ (task.task_spec_json));
+  spec.__task_id = taskId;
+  const budgets = spec.budgets;
+  const readPaths = /** @type {string[]} */ (spec.read_paths);
+  const gateTypes = new Set((/** @type {Record<string, readonly string[]>} */ (/** @type {unknown} */ (PROFILE_GATE_TYPES)))[task.profile] ?? []);
+  const budget = normalizeBudget(JSON.parse(/** @type {string} */ (task.budget_used)));
+
+  /** @param {Record<string, unknown>} detail @param {string} outcome */
+  function stop(outcome, detail) {
+    return { outcome, state: /** @type {Record<string, any>} */ (ledger.getTask(taskId)).state, detail };
+  }
+
+  /** @param {Partial<typeof budget>} patch */
+  function persistBudget(patch) {
+    Object.assign(budget, patch);
+    ledger.updateBudgetUsed(taskId, budget);
+  }
+
+  let prompt = buildInitialPrompt(spec, task.current_checkpoint);
+  let turnsThisRun = 0;
+
+  for (;;) {
+    signal?.throwIfAborted();
+    const current = /** @type {Record<string, any>} */ (ledger.getTask(taskId));
+
+    if (budget.turns >= budgets.max_turns) return stop('budget_exhausted', { budget: 'max_turns', turns: budget.turns });
+    if (budget.actions >= budgets.max_actions) return stop('budget_exhausted', { budget: 'max_actions', actions: budget.actions });
+    if (turnsThisRun >= maxTurnsThisRun) return stop('turn_cap_reached', { turns_this_run: turnsThisRun });
+
+    const rawOutput = await invokeModel({ prompt, turnIndex: budget.turns, signal });
+    turnsThisRun += 1;
+    persistBudget({ turns: budget.turns + 1 });
+
+    // --- malformed handling (plan §5.4) -------------------------------
+    /** @type {unknown} */
+    let parsed = null;
+    let malformedReason = null;
+    if (Buffer.byteLength(rawOutput, 'utf8') > MAX_MODEL_OUTPUT_BYTES) {
+      malformedReason = 'model output exceeds the length limit';
+    } else {
+      try {
+        parsed = JSON.parse(rawOutput);
+      } catch {
+        malformedReason = 'output is not valid JSON';
+      }
+    }
+    if (malformedReason === null) {
+      const batchValidation = validateBatch(parsed);
+      if (!batchValidation.valid) {
+        malformedReason = `not a valid BatchV1: ${batchValidation.errors.map((e) => `${e.instance_path}: ${e.message}`).join('; ')}`;
+      }
+    }
+    if (malformedReason !== null) {
+      const malformedConsecutive = budget.malformed_consecutive + 1;
+      const malformedTotal = budget.malformed_total + 1;
+      persistBudget({ malformed_consecutive: malformedConsecutive, malformed_total: malformedTotal });
+      if (malformedConsecutive >= MALFORMED_CONSECUTIVE_LIMIT || malformedTotal >= MALFORMED_TOTAL_LIMIT) {
+        ledger.transitionState(taskId, {
+          to: 'failed',
+          payload: { terminal_reason: 'MODEL_OUTPUT_INVALID', malformed_consecutive: malformedConsecutive, malformed_total: malformedTotal },
+        });
+        return stop('failed', { terminal_reason: 'MODEL_OUTPUT_INVALID', malformed_consecutive: malformedConsecutive, malformed_total: malformedTotal });
+      }
+      prompt = JSON.stringify({
+        turn_error: 'MALFORMED_BATCH',
+        message: malformedReason,
+        malformed_consecutive: malformedConsecutive,
+        malformed_total: malformedTotal,
+        current_checkpoint: current.current_checkpoint,
+      });
+      continue;
+    }
+    persistBudget({ malformed_consecutive: 0 });
+
+    const batch = /** @type {Record<string, any>} */ (parsed);
+
+    // --- batch replay idempotency (plan §5.3) -------------------------
+    // Replay is checked BEFORE staleness: a genuine retry carries the
+    // batch's original (now stale) checkpoint and must still return its
+    // original results rather than a STALE_CHECKPOINT loop.
+    const requestHash = hashDomain(DOMAIN_TURN_BATCH_REQUEST, batch);
+    const existingBatch = ledger.getBatch(taskId, batch.batch_id);
+    if (existingBatch) {
+      if (existingBatch.request_hash !== requestHash) {
+        prompt = JSON.stringify({
+          turn_error: 'ACTION_CONFLICT',
+          message: `batch_id ${batch.batch_id} was already used with a different payload`,
+          current_checkpoint: current.current_checkpoint,
+        });
+        continue;
+      }
+      prompt = JSON.stringify({
+        turn_results: JSON.parse(/** @type {string} */ (existingBatch.result_json)),
+        replayed: true,
+        current_checkpoint: existingBatch.resulting_checkpoint,
+      });
+      continue;
+    }
+
+    // --- optimistic concurrency (plan §5.3) ---------------------------
+    if (batch.expected_checkpoint !== current.current_checkpoint) {
+      prompt = JSON.stringify({
+        turn_error: 'STALE_CHECKPOINT',
+        message: 'expected_checkpoint does not match; re-issue the batch with the current checkpoint',
+        current_checkpoint: current.current_checkpoint,
+      });
+      continue;
+    }
+
+    // --- control actions must be sole (finish / request_scope) --------
+    const controlActions = batch.actions.filter((/** @type {Record<string,any>} */ a) => LOOP_CONTROL_TYPES.has(a.type));
+    if (controlActions.length > 0 && batch.actions.length > 1) {
+      prompt = JSON.stringify({
+        turn_error: 'BATCH_REJECTED',
+        message: 'finish and request_scope must be the sole action of their batch',
+        current_checkpoint: current.current_checkpoint,
+      });
+      continue;
+    }
+
+    // --- validate + execute through the gate (plan §5.3) --------------
+    /** @type {Array<Record<string, unknown>>} */
+    const actionResults = [];
+    let batchRejected = null;
+    for (const action of batch.actions) {
+      if (LOOP_CONTROL_TYPES.has(action.type)) continue;
+      const gated = executeGatedAction({ cloneDir, readPaths, action, enabledTypes: gateTypes });
+      if (!gated.ok) {
+        batchRejected = { action_id: action.action_id, rejection: gated.rejection };
+        actionResults.push({ action_id: action.action_id, ok: false, rejection: gated.rejection });
+        break;
+      }
+      const resultHash = hashDomain(DOMAIN_TURN_ACTION_RESULT, { action_id: action.action_id, result: gated.result });
+      actionResults.push({ action_id: action.action_id, ok: true, result: gated.result, result_hash: resultHash });
+    }
+    if (batchRejected !== null) {
+      prompt = JSON.stringify({
+        turn_error: 'BATCH_REJECTED',
+        message: `action ${batchRejected.action_id} rejected: ${batchRejected.rejection.code} — ${batchRejected.rejection.message}`,
+        partial_results: actionResults,
+        checkpoint_unchanged: true,
+        current_checkpoint: current.current_checkpoint,
+      });
+      continue;
+    }
+
+    // --- finish: forced acceptance validation (plan §5.5) -------------
+    if (controlActions.length === 1 && controlActions[0].type === 'finish') {
+      const finishAction = controlActions[0];
+      const coverage = /** @type {Array<Record<string,any>>} */ (finishAction.arguments.acceptance_coverage);
+      const requiredIds = new Set(spec.acceptance_criteria.map(/** @param {{id:string}} c */ (c) => c.id));
+      const coveredIds = new Set(coverage.map((claim) => claim.criterion_id));
+      const missing = [...requiredIds].filter((id) => !coveredIds.has(id));
+      const evidencePool = ledger.listActionResultHashes(taskId);
+      const unbound = coverage
+        .filter((claim) => claim.evidence_hash !== undefined && !evidencePool.has(claim.evidence_hash))
+        .map((claim) => claim.criterion_id);
+      // plan_only produces no artifacts: evidence_hash is the only binding.
+      const missingEvidence = task.profile === 'plan_only'
+        ? coverage.filter((claim) => claim.evidence_hash === undefined).map((claim) => claim.criterion_id)
+        : [];
+      if (missing.length > 0 || unbound.length > 0 || missingEvidence.length > 0) {
+        prompt = JSON.stringify({
+          turn_error: 'FINISH_REJECTED',
+          message: 'finish validation failed',
+          missing_acceptance_criteria: missing,
+          unbound_evidence_claims: unbound,
+          missing_evidence_binding: missingEvidence,
+          current_checkpoint: current.current_checkpoint,
+        });
+        continue;
+      }
+      const finishHash = hashDomain(DOMAIN_TURN_ACTION_RESULT, { action_id: finishAction.action_id, result: finishAction.arguments });
+      const recorded = ledger.recordAction({
+        task_id: taskId,
+        action_id: finishAction.action_id,
+        request_hash: hashDomain(DOMAIN_TURN_BATCH_REQUEST, finishAction),
+        expected_checkpoint: current.current_checkpoint,
+        result_hash: finishHash,
+        result_payload: { type: 'finish', summary: finishAction.arguments.summary },
+      });
+      if (recorded.status !== 'recorded' && recorded.status !== 'replayed') {
+        prompt = JSON.stringify({ turn_error: recorded.code ?? 'STALE_CHECKPOINT', current_checkpoint: recorded.checkpoint });
+        continue;
+      }
+      ledger.transitionState(taskId, {
+        to: 'awaiting_review',
+        from: ['running'],
+        payload: { finish_summary: finishAction.arguments.summary },
+      });
+      return stop('awaiting_review', { coverage: coverage.map((c) => c.criterion_id), actions: budget.actions });
+    }
+
+    // --- request_scope: block and wait for Codex (plan §5) ------------
+    if (controlActions.length === 1 && controlActions[0].type === 'request_scope') {
+      ledger.transitionState(taskId, {
+        to: 'blocked',
+        from: ['running'],
+        payload: { requested_scope: controlActions[0].arguments },
+      });
+      return stop('blocked', { requested_scope: controlActions[0].arguments });
+    }
+
+    // --- commit the executed batch atomically -------------------------
+    const resultHash = hashDomain(DOMAIN_TURN_BATCH_RESULT, actionResults);
+    const batchRecord = ledger.recordBatch({
+      task_id: taskId,
+      batch_id: batch.batch_id,
+      request_hash: requestHash,
+      expected_checkpoint: current.current_checkpoint,
+      result_hash: resultHash,
+      result_payload: actionResults,
+    });
+    if (batchRecord.status === 'stale') {
+      prompt = JSON.stringify({ turn_error: 'STALE_CHECKPOINT', current_checkpoint: batchRecord.checkpoint });
+      continue;
+    }
+    if (batchRecord.status !== 'recorded') {
+      prompt = JSON.stringify({ turn_error: batchRecord.code ?? 'ACTION_CONFLICT', current_checkpoint: current.current_checkpoint });
+      continue;
+    }
+    let checkpoint = /** @type {string} */ (batchRecord.checkpoint);
+    for (const [index, action] of batch.actions.entries()) {
+      const result = /** @type {Record<string, any>} */ (actionResults[index]);
+      const recorded = ledger.recordAction({
+        task_id: taskId,
+        action_id: action.action_id,
+        request_hash: hashDomain(DOMAIN_TURN_BATCH_REQUEST, action),
+        expected_checkpoint: checkpoint,
+        result_hash: /** @type {string} */ (result.result_hash),
+        result_payload: result.result,
+      });
+      if (recorded.status !== 'recorded' && recorded.status !== 'replayed') {
+        throw new TaskLedgerError('STALE_CHECKPOINT', `action commit lost checkpoint race: ${action.action_id}`);
+      }
+      checkpoint = /** @type {string} */ (recorded.checkpoint);
+    }
+    persistBudget({ actions: budget.actions + batch.actions.length });
+    prompt = JSON.stringify({ turn_results: actionResults, current_checkpoint: checkpoint });
+  }
+}
