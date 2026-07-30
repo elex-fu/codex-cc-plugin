@@ -13,9 +13,9 @@
 
 ## 当前状态
 
-- 当前里程碑：M1（进行中）
+- 当前里程碑：M1 已完成（代码项），M2（未开始）
 - 执行中的任务：无
-- 最近更新：2026-07-30 M1 任务 3 完成（Turn Protocol 驱动循环），422 项测试全绿；下一任务：claude_task_run 接入真实模型 + result bundle
+- 最近更新：2026-07-31 M1 全部代码项完成（run 工具 + result bundle + 验收），428 项测试全绿；real Claude canary 待实机执行；下一任务：M2 补丁事务
 
 ## 里程碑任务
 
@@ -40,10 +40,12 @@
   （`mcp/action-gate.mjs`；read_paths glob 授权、行窗口/截断、ReDoS 防护、scope 收窄不放宽，9 项单测）
 - [x] Turn Protocol 驱动循环：批次执行、结果回注、malformed 纠错（连续 3 / 累计 6 上限）、finish 强制校验（AC 覆盖）
   （`mcp/turn-runner.mjs`；重放幂等先于 staleness 检查，budget/malformed 计数落 ledger，10 项 fake Claude 确定性测试）
-- [ ] budget、cancel、interrupted 恢复
-  （cancel 与 interrupted 已在 M0 ledger 层完成；剩余：run 循环内 budget 计量与强制停止）
-- [ ] Codex result bundle
-- [ ] 验收：主工作区零变化；越界读、取消、残留进程测试通过
+- [x] budget、cancel、interrupted 恢复
+  （turn 循环计量 turns/actions/cost_usd/wall_time_ms 并强制停止；signal 取消任务可恢复；interrupted 经 run 恢复）
+- [x] Codex result bundle
+  （`claude_task_result` 返回 analysis_bundle_v1：finish 摘要、AC 证据覆盖、usage、journal hash）
+- [x] 验收：主工作区零变化；越界读、取消、残留进程测试通过
+  （源仓库 create+run 后 git status 为空；越界读 BATCH_REJECTED；取消不损坏 checkpoint；残留进程由 process-supervisor 既有测试覆盖）
 
 ### M2：`patch_only`
 
@@ -95,3 +97,4 @@
 | 2026-07-30 | 完成 M0 任务 2-4 与验收：SQLite ledger（幂等/CAS/崩溃恢复/lease）、四个 claude_task_* 工具（capability gated）、interrupted 恢复；397 项测试全绿，M0 关闭 |
 | 2026-07-30 | M1 任务 1-2：隔离 clone（--no-local、snapshot 密封、submodule/LFS/symlink 拒绝）与 read/search Action Gate（glob 授权、ReDoS 防护）；412 项测试全绿 |
 | 2026-07-30 | M1 任务 3：Turn Protocol 驱动循环（批次执行、结果回注、malformed 3/6 上限、finish AC 强制校验、重放幂等）；422 项测试全绿 |
+| 2026-07-31 | M1 收尾：claude_task_run（密封 turn 模型、OCC、状态门、懒 clone）、cost/wall 预算计量、analysis_bundle_v1、M1 验收；428 项测试全绿 |
