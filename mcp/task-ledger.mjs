@@ -1,0 +1,483 @@
+/**
+ * R2 task ledger (plan §5.1, §5.2, §12).
+ *
+ * SQLite-backed authoritative state for managed development tasks. Claude
+ * sessions are never a state source: this ledger — tasks, actions, batches
+ * and the hash-chained journal — is the only record the Bridge trusts.
+ *
+ * Guarantees:
+ *   - Idempotent identity: `(task_key, workspace_identity_hash,
+ *     base_revision)` is unique; same TaskSpec + same base retries return
+ *     the existing task instead of re-applying actions (plan §2).
+ *   - Action/batch idempotency: `(task_id, action_id)` /
+ *     `(task_id, batch_id)` unique; identical replay returns the original
+ *     result, diverging payload is reported as a conflict (plan §5.1/§5.3).
+ *   - Checkpoint consistency: journal append + checkpoint advance happen in
+ *     one transaction; the stored checkpoint is always derivable from
+ *     `sha256(journal_tip || changed_manifest || task_spec)` (plan §5.2).
+ *   - Crash recovery: WAL + synchronous=FULL; on boot all non-terminal
+ *     tasks transition to `interrupted` and wait for an explicit Codex
+ *     resume/cancel decision (plan §4.1).
+ *   - Lease/fencing columns are part of the schema from day one; M0 is
+ *     single-writer (lease_owner = bridge instance id), multi-worker
+ *     executors enable later (plan §12).
+ *
+ * Requires `node:sqlite` (Node ≥ 22.5). Callers must gate on
+ * `isTaskLedgerSupported()` — like every other capability in this plugin,
+ * absence fails closed instead of degrading to a weaker store.
+ */
+
+import { createRequire } from 'node:module';
+
+import { canonicalJson, hashDomain } from './schema/canonical.mjs';
+
+const require = createRequire(import.meta.url);
+
+/** @type {typeof import('node:sqlite').DatabaseSync | null} */
+let DatabaseSync = null;
+try {
+  ({ DatabaseSync } = /** @type {any} */ (require('node:sqlite')));
+} catch {
+  DatabaseSync = null;
+}
+
+/** Hash domains local to the ledger (see task-protocol.mjs precedent). */
+export const DOMAIN_TASK_JOURNAL_ENTRY = 'task-journal-entry';
+export const DOMAIN_TASK_CHECKPOINT = 'task-checkpoint';
+export const DOMAIN_TASK_CHANGED_MANIFEST = 'task-changed-manifest';
+
+/** Manifest hash before any patch: the canonical empty file set. */
+export const EMPTY_CHANGED_MANIFEST_HASH = hashDomain(DOMAIN_TASK_CHANGED_MANIFEST, []);
+
+export const TASK_STATES = Object.freeze([
+  'created',
+  'running',
+  'awaiting_review',
+  'failed',
+  'cancelled',
+  'blocked',
+  'interrupted',
+  'accepted',
+  'abandoned',
+]);
+
+/** States a task can never leave (plan §4.1); `failed` is retryable. */
+export const TERMINAL_TASK_STATES = Object.freeze(['accepted', 'abandoned', 'cancelled']);
+
+/** Ledger-local error codes (plan §13 subset the ledger can produce). */
+export const TASK_LEDGER_ERROR_CODES = Object.freeze([
+  'TASK_LEDGER_UNAVAILABLE',
+  'TASK_NOT_FOUND',
+  'TASK_CONFLICT',
+  'ACTION_CONFLICT',
+  'STALE_CHECKPOINT',
+  'STALE_STATE',
+  'INVALID_TRANSITION',
+]);
+
+/** Error raised only for ledger misuse; expected conflicts are returned. */
+export class TaskLedgerError extends Error {
+  /** @param {string} code @param {string} message */
+  constructor(code, message) {
+    super(message);
+    this.name = 'TaskLedgerError';
+    if (!TASK_LEDGER_ERROR_CODES.includes(/** @type {any} */ (code))) {
+      throw new Error(`unknown ledger error code: ${code}`);
+    }
+    this.code = code;
+  }
+}
+
+/** @returns {boolean} whether `node:sqlite` is available on this runtime */
+export function isTaskLedgerSupported() {
+  return DatabaseSync !== null;
+}
+
+const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS tasks (
+  task_id TEXT PRIMARY KEY,
+  task_key TEXT NOT NULL,
+  spec_revision INTEGER NOT NULL,
+  task_spec_hash TEXT NOT NULL,
+  parent_task_id TEXT,
+  seed_artifact_hashes TEXT NOT NULL DEFAULT '[]',
+  workspace_identity_hash TEXT NOT NULL,
+  workspace_snapshot_hash TEXT,
+  base_revision TEXT NOT NULL,
+  state TEXT NOT NULL,
+  profile TEXT NOT NULL,
+  current_checkpoint TEXT NOT NULL,
+  changed_file_manifest_hash TEXT NOT NULL,
+  claude_session_id TEXT,
+  lease_owner TEXT,
+  lease_epoch INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  expires_at TEXT,
+  budget_used TEXT NOT NULL DEFAULT '{}',
+  terminal_reason TEXT,
+  UNIQUE (task_key, workspace_identity_hash, base_revision)
+);
+CREATE TABLE IF NOT EXISTS actions (
+  task_id TEXT NOT NULL REFERENCES tasks(task_id),
+  action_id TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  expected_checkpoint TEXT NOT NULL,
+  result_hash TEXT,
+  resulting_checkpoint TEXT,
+  state TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  PRIMARY KEY (task_id, action_id)
+);
+CREATE TABLE IF NOT EXISTS batches (
+  task_id TEXT NOT NULL REFERENCES tasks(task_id),
+  batch_id TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  expected_checkpoint TEXT NOT NULL,
+  result_hash TEXT,
+  resulting_checkpoint TEXT,
+  state TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  PRIMARY KEY (task_id, batch_id)
+);
+CREATE TABLE IF NOT EXISTS journal (
+  task_id TEXT NOT NULL REFERENCES tasks(task_id),
+  seq INTEGER NOT NULL,
+  entry_hash TEXT NOT NULL,
+  prev_hash TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (task_id, seq)
+);
+`;
+
+const GENESIS_HASH = `sha256:${'0'.repeat(64)}`;
+
+/**
+ * Journal chain: each entry binds the previous tip so any journal rewrite
+ * invalidates every downstream checkpoint (plan §5.2).
+ * @param {string} prevHash @param {string} taskId @param {string} kind @param {unknown} payload
+ */
+function computeEntryHash(prevHash, taskId, kind, payload) {
+  return hashDomain(DOMAIN_TASK_JOURNAL_ENTRY, { prev_hash: prevHash, task_id: taskId, kind, payload });
+}
+
+/**
+ * The single checkpoint definition cited by optimistic concurrency, test
+ * evidence and result bundles (plan §5.2).
+ * @param {string} journalTipHash @param {string} changedFileManifestHash @param {string} taskSpecHash
+ */
+export function computeCheckpoint(journalTipHash, changedFileManifestHash, taskSpecHash) {
+  return hashDomain(DOMAIN_TASK_CHECKPOINT, {
+    journal_tip_hash: journalTipHash,
+    changed_file_manifest_hash: changedFileManifestHash,
+    task_spec_hash: taskSpecHash,
+  });
+}
+
+/**
+ * @typedef {object} TaskLedger
+ * @property {(record: Record<string, any>) => {status:'created'|'existing'|'conflict', task: Record<string, any>}} createTask
+ * @property {(taskId: string) => Record<string, any> | null} getTask
+ * @property {(taskKey: string, workspaceIdentityHash: string, baseRevision: string) => Record<string, any> | null} findTaskByIdentity
+ * @property {(input: Record<string, any>) => Record<string, any>} recordAction
+ * @property {(input: Record<string, any>) => Record<string, any>} recordBatch
+ * @property {(taskId: string, input: {to:string, from?:string[], terminalReason?:string, kind?:string, payload?:unknown}) => Record<string, any>} transitionState
+ * @property {(taskId: string) => {tip_hash:string, seq:number}} journalTip
+ * @property {(taskId: string) => boolean} verifyCheckpoint
+ * @property {() => number} markInterruptedOnBoot
+ * @property {(taskId: string, owner: string) => {acquired:boolean, lease_epoch:number}} acquireLease
+ * @property {() => void} close
+ */
+
+/**
+ * Open (or create) the ledger at `dbPath`. WAL allows status/cancel readers
+ * while the single writer executes (plan §12).
+ * @param {string} dbPath
+ * @param {{bridgeInstanceId?: string, now?: () => number}} [options]
+ * @returns {TaskLedger}
+ */
+export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now = () => Date.now() } = {}) {
+  if (!DatabaseSync) {
+    throw new TaskLedgerError('TASK_LEDGER_UNAVAILABLE', 'node:sqlite is unavailable on this runtime (requires Node >= 22.5)');
+  }
+  const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA journal_mode = WAL');
+  db.exec('PRAGMA synchronous = FULL');
+  db.exec('PRAGMA foreign_keys = ON');
+  db.exec('PRAGMA busy_timeout = 5000');
+  db.exec(SCHEMA_SQL);
+
+  const iso = () => new Date(now()).toISOString();
+
+  const statements = {
+    insertTask: db.prepare(`
+      INSERT INTO tasks (
+        task_id, task_key, spec_revision, task_spec_hash, parent_task_id,
+        seed_artifact_hashes, workspace_identity_hash, workspace_snapshot_hash,
+        base_revision, state, profile, current_checkpoint, changed_file_manifest_hash,
+        lease_owner, created_at, updated_at, expires_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (task_key, workspace_identity_hash, base_revision) DO NOTHING
+    `),
+    selectTask: db.prepare('SELECT * FROM tasks WHERE task_id = ?'),
+    selectTaskByIdentity: db.prepare(
+      'SELECT * FROM tasks WHERE task_key = ? AND workspace_identity_hash = ? AND base_revision = ?',
+    ),
+    updateTaskCheckpoint: db.prepare(
+      'UPDATE tasks SET current_checkpoint = ?, changed_file_manifest_hash = ?, updated_at = ? WHERE task_id = ?',
+    ),
+    updateTaskState: db.prepare(
+      'UPDATE tasks SET state = ?, terminal_reason = ?, updated_at = ? WHERE task_id = ?',
+    ),
+    insertAction: db.prepare(`
+      INSERT INTO actions (task_id, action_id, request_hash, expected_checkpoint, result_hash, resulting_checkpoint, state, started_at, finished_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `),
+    selectAction: db.prepare('SELECT * FROM actions WHERE task_id = ? AND action_id = ?'),
+    insertBatch: db.prepare(`
+      INSERT INTO batches (task_id, batch_id, request_hash, expected_checkpoint, result_hash, resulting_checkpoint, state, started_at, finished_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `),
+    selectBatch: db.prepare('SELECT * FROM batches WHERE task_id = ? AND batch_id = ?'),
+    journalTipRow: db.prepare(
+      'SELECT seq, entry_hash FROM journal WHERE task_id = ? ORDER BY seq DESC LIMIT 1',
+    ),
+    insertJournal: db.prepare(
+      'INSERT INTO journal (task_id, seq, entry_hash, prev_hash, kind, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ),
+    markInterrupted: db.prepare(
+      `UPDATE tasks SET state = 'interrupted', updated_at = ? WHERE state NOT IN ('accepted', 'abandoned', 'cancelled')`,
+    ),
+    acquireLeaseStmt: db.prepare(
+      'UPDATE tasks SET lease_owner = ?, lease_epoch = lease_epoch + 1, updated_at = ? WHERE task_id = ?',
+    ),
+  };
+
+  /** @template T @param {() => T} fn @returns {T} */
+  function inTransaction(fn) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch { /* connection already broken */ }
+      throw error;
+    }
+  }
+
+  /** Must be called inside inTransaction. @param {string} taskId @param {string} kind @param {unknown} payload */
+  function appendJournal(taskId, kind, payload) {
+    const tip = /** @type {{seq:number, entry_hash:string} | undefined} */ (statements.journalTipRow.get(taskId));
+    const seq = tip ? tip.seq + 1 : 1;
+    const prevHash = tip ? tip.entry_hash : GENESIS_HASH;
+    const entryHash = computeEntryHash(prevHash, taskId, kind, payload);
+    statements.insertJournal.run(taskId, seq, entryHash, prevHash, kind, canonicalJson(payload), iso());
+    return { seq, entry_hash: entryHash, prev_hash: prevHash };
+  }
+
+  /** Must be called inside inTransaction. @param {Record<string, any>} task @param {string} journalEntryHash */
+  function advanceCheckpoint(task, journalEntryHash) {
+    const checkpoint = computeCheckpoint(
+      journalEntryHash,
+      /** @type {string} */ (task.changed_file_manifest_hash),
+      /** @type {string} */ (task.task_spec_hash),
+    );
+    statements.updateTaskCheckpoint.run(checkpoint, task.changed_file_manifest_hash, iso(), task.task_id);
+    return checkpoint;
+  }
+
+  /**
+   * Shared idempotency core for actions and batches (plan §5.1/§5.3):
+   * replay returns the original record, diverging payload conflicts, and a
+   * checkpoint mismatch is rejected before any write.
+   * @param {object} input
+   * @param {string} input.taskId
+   * @param {string} input.id
+   * @param {string} input.requestHash
+   * @param {string} input.expectedCheckpoint
+   * @param {string | null} input.resultHash
+   * @param {string} input.journalKind
+   * @param {{get: (taskId: string, id: string) => unknown}} input.selectExisting
+   * @param {{run: (...args: any[]) => unknown}} input.insertRecord
+   * @param {string} input.idField
+   */
+  function recordIdempotent({
+    taskId, id, requestHash, expectedCheckpoint, resultHash, journalKind,
+    selectExisting, insertRecord, idField,
+  }) {
+    return inTransaction(() => {
+      const task = /** @type {Record<string, any> | undefined} */ (statements.selectTask.get(taskId));
+      if (!task) throw new TaskLedgerError('TASK_NOT_FOUND', `unknown task: ${taskId}`);
+      const existing = /** @type {Record<string, any> | undefined} */ (selectExisting.get(taskId, id));
+      if (existing) {
+        return existing.request_hash === requestHash
+          ? { status: 'replayed', record: existing, checkpoint: task.current_checkpoint }
+          : { status: 'conflict', code: 'ACTION_CONFLICT', record: existing, checkpoint: task.current_checkpoint };
+      }
+      if (task.current_checkpoint !== expectedCheckpoint) {
+        return { status: 'stale', code: 'STALE_CHECKPOINT', checkpoint: task.current_checkpoint };
+      }
+      const timestamp = iso();
+      const journal = appendJournal(taskId, journalKind, { [idField]: id, request_hash: requestHash, result_hash: resultHash });
+      const checkpoint = advanceCheckpoint(task, journal.entry_hash);
+      insertRecord.run(taskId, id, requestHash, expectedCheckpoint, resultHash ?? null, checkpoint, 'completed', timestamp, timestamp);
+      return { status: 'recorded', record: selectExisting.get(taskId, id), checkpoint };
+    });
+  }
+
+  /** @param {string} taskId */
+  function readJournalTip(taskId) {
+    const tip = /** @type {{seq:number, entry_hash:string} | undefined} */ (statements.journalTipRow.get(taskId));
+    return tip ? { tip_hash: tip.entry_hash, seq: tip.seq } : { tip_hash: GENESIS_HASH, seq: 0 };
+  }
+
+  return {
+    createTask(record) {
+      const required = ['task_id', 'task_key', 'spec_revision', 'task_spec_hash', 'workspace_identity_hash', 'base_revision', 'profile'];
+      for (const field of required) {
+        if (record[field] === undefined || record[field] === null) {
+          throw new TaskLedgerError('TASK_CONFLICT', `task record missing required field: ${field}`);
+        }
+      }
+      return inTransaction(() => {
+        const existing = /** @type {Record<string, any> | undefined} */ (statements.selectTaskByIdentity.get(
+          record.task_key, record.workspace_identity_hash, record.base_revision,
+        ));
+        if (existing) {
+          return /** @type {Record<string, any>} */ (existing).task_spec_hash === record.task_spec_hash
+            ? { status: 'existing', task: existing }
+            : { status: 'conflict', code: 'TASK_CONFLICT', task: existing };
+        }
+        const timestamp = iso();
+        const insert = statements.insertTask.run(
+          record.task_id,
+          record.task_key,
+          record.spec_revision,
+          record.task_spec_hash,
+          record.parent_task_id ?? null,
+          canonicalJson(record.seed_artifact_hashes ?? []),
+          record.workspace_identity_hash,
+          record.workspace_snapshot_hash ?? null,
+          record.base_revision,
+          'created',
+          record.profile,
+          // Placeholder; replaced by the real checkpoint below before commit.
+          GENESIS_HASH,
+          EMPTY_CHANGED_MANIFEST_HASH,
+          bridgeInstanceId,
+          timestamp,
+          timestamp,
+          record.expires_at ?? null,
+        );
+        if (Number(insert.changes) !== 1) throw new TaskLedgerError('TASK_CONFLICT', 'task insert lost an identity race');
+        const journal = appendJournal(record.task_id, 'task_created', {
+          task_key: record.task_key,
+          spec_revision: record.spec_revision,
+          task_spec_hash: record.task_spec_hash,
+          seed_artifact_hashes: record.seed_artifact_hashes ?? [],
+        });
+        const task = /** @type {Record<string, any>} */ (statements.selectTask.get(record.task_id));
+        advanceCheckpoint(task, journal.entry_hash);
+        return { status: 'created', task: /** @type {Record<string, any>} */ (statements.selectTask.get(record.task_id)) };
+      });
+    },
+
+    getTask(taskId) {
+      return /** @type {Record<string, any> | null} */ (statements.selectTask.get(taskId) ?? null);
+    },
+
+    findTaskByIdentity(taskKey, workspaceIdentityHash, baseRevision) {
+      return /** @type {Record<string, any> | null} */ (
+        statements.selectTaskByIdentity.get(taskKey, workspaceIdentityHash, baseRevision) ?? null
+      );
+    },
+
+    recordAction(input) {
+      return recordIdempotent({
+        taskId: input.task_id,
+        id: input.action_id,
+        requestHash: input.request_hash,
+        expectedCheckpoint: input.expected_checkpoint,
+        resultHash: input.result_hash ?? null,
+        journalKind: 'action',
+        selectExisting: statements.selectAction,
+        insertRecord: statements.insertAction,
+        idField: 'action_id',
+      });
+    },
+
+    recordBatch(input) {
+      return recordIdempotent({
+        taskId: input.task_id,
+        id: input.batch_id,
+        requestHash: input.request_hash,
+        expectedCheckpoint: input.expected_checkpoint,
+        resultHash: input.result_hash ?? null,
+        journalKind: 'batch',
+        selectExisting: statements.selectBatch,
+        insertRecord: statements.insertBatch,
+        idField: 'batch_id',
+      });
+    },
+
+    transitionState(taskId, { to, from, terminalReason, kind = 'state_transition', payload = {} }) {
+      if (!TASK_STATES.includes(/** @type {any} */ (to))) {
+        throw new TaskLedgerError('INVALID_TRANSITION', `unknown target state: ${to}`);
+      }
+      if (TERMINAL_TASK_STATES.includes(/** @type {any} */ (to)) && !terminalReason) {
+        throw new TaskLedgerError('INVALID_TRANSITION', `terminal state ${to} requires a terminal_reason`);
+      }
+      return inTransaction(() => {
+        const task = /** @type {Record<string, any> | undefined} */ (statements.selectTask.get(taskId));
+        if (!task) throw new TaskLedgerError('TASK_NOT_FOUND', `unknown task: ${taskId}`);
+        if (TERMINAL_TASK_STATES.includes(task.state)) {
+          return { status: 'terminal', code: 'STALE_STATE', state: task.state };
+        }
+        if (from && !from.includes(task.state)) {
+          return { status: 'stale', code: 'STALE_STATE', state: task.state };
+        }
+        const journal = appendJournal(taskId, kind, { from: task.state, to, ...(payload ? { payload } : {}) });
+        // Every journal append advances the checkpoint so the stored value
+        // always re-derives from (journal tip, manifest, spec) — §5.2.
+        advanceCheckpoint(task, journal.entry_hash);
+        statements.updateTaskState.run(to, terminalReason ?? null, iso(), taskId);
+        return { status: 'transitioned', state: to, task: statements.selectTask.get(taskId) };
+      });
+    },
+
+    journalTip(taskId) {
+      return readJournalTip(taskId);
+    },
+
+    /** Independent re-derivation; a mismatch means journal/manifest drift. */
+    verifyCheckpoint(taskId) {
+      const task = /** @type {Record<string, any> | undefined} */ (statements.selectTask.get(taskId));
+      if (!task) throw new TaskLedgerError('TASK_NOT_FOUND', `unknown task: ${taskId}`);
+      const tip = readJournalTip(taskId);
+      return computeCheckpoint(tip.tip_hash, task.changed_file_manifest_hash, task.task_spec_hash) === task.current_checkpoint;
+    },
+
+    markInterruptedOnBoot() {
+      const result = statements.markInterrupted.run(iso());
+      return Number(result.changes);
+    },
+
+    acquireLease(taskId, owner) {
+      return inTransaction(() => {
+        const result = statements.acquireLeaseStmt.run(owner, iso(), taskId);
+        if (Number(result.changes) !== 1) throw new TaskLedgerError('TASK_NOT_FOUND', `unknown task: ${taskId}`);
+        const task = /** @type {Record<string, any>} */ (statements.selectTask.get(taskId));
+        return { acquired: task.lease_owner === owner, lease_epoch: task.lease_epoch };
+      });
+    },
+
+    close() {
+      db.close();
+    },
+  };
+}
