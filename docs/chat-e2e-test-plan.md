@@ -13,9 +13,9 @@
 
 ## 当前状态
 
-- 当前里程碑：M3 已完成（代码项），M4/M5（未开始）
+- 当前里程碑：M4 已完成（代码项 + 本机资格通过），M5 代码项已完成，待实机验收
 - 执行中的任务：无
-- 最近更新：2026-07-31 M3 全部代码项完成（命令策略 + 执行器 + 证据绑定；生产接线保持禁用待 M4），469 项测试全绿；real Claude canary 待实机执行；下一任务：M4 Sandbox 资格
+- 最近更新：2026-07-31 M5 Codex E2E 确定性集成测试完成（全旅程：create→run→result→Codex 侧应用 patch→目标复测→request_changes 返工→版本漂移→cancel→重启兼容），476 项测试全绿；real Claude canary / real Codex trace 待实机执行
 
 ## 里程碑任务
 
@@ -79,26 +79,36 @@
 
 ### M4：SandboxBackend 资格
 
-- [ ] macOS/Codex permission profile 或其他独立后端
-- [ ] 文件、网络、Unix socket、HOME、进程 hostile fixtures
-- [ ] backend identity hash
-- [ ] 未通过时 `patch_test` 保持隐藏
+- [x] macOS/Codex permission profile 或其他独立后端
+  （`mcp/sandbox-backend.mjs`：sandbox-exec Seatbelt 后端，deny-default SBPL profile；写仅放行 task HOME + writable_paths 静态前缀，路径 realpath 化）
+- [x] 文件、网络、Unix socket、HOME、进程 hostile fixtures
+  （5 个 hostile fixture——越界写/网络连接/Unix socket/DNS/HOME 逃逸——本机全部拒绝；进程树回收由 command-runner 既有测试覆盖）
+- [x] backend identity hash
+  （backend_id+platform+arch 域哈希绑定；资格报告 7 天过期，不匹配即失效）
+- [x] 未通过时 `patch_test` 保持隐藏
+  （`loadSandboxQualification` 门控 runTask 的 commandExecutor 注入；无资格 → patch_test 命令动作 ACTION_TYPE_DISABLED；`scripts/verify-sandbox-qualification.mjs` 实机探针 exit 0）
 
 ### M5：Codex E2E
 
-- [ ] 新 Codex 任务 create → run → result
-- [ ] Codex 应用候选 patch、目标工作区复测
-- [ ] request_changes 返工、cancel、版本漂移
-- [ ] 插件更新后的缓存/数据兼容
+- [x] 新 Codex 任务 create → run → result
+  （`test/integration/task-e2e.test.mjs`：fake Claude 确定性驱动全生产路径——ledger/clone/gate/patch 事务/证据绑定）
+- [x] Codex 应用候选 patch、目标工作区复测
+  （独立 clone 目标工作区，`git apply --check` + 应用 + 复测断言；首个候选复测失败、主工作区全程零变化）
+- [x] request_changes 返工、cancel、版本漂移
+  （request_changes 反馈注入后二次 run 产出通过复测的候选；stale expected_checkpoint → STALE_CHECKPOINT；cancel 幂等且终态后 run → STALE_STATE）
+- [x] 插件更新后的缓存/数据兼容
+  （关闭并重开 ledger 模拟插件重启/更新：boot recovery 不破坏终态、checkpoint 重派生校验通过、journal 哈希链保留、taskStatus 可发现）
+- [ ] real Claude canary（待实机：真实模型跑一个 patch_only 小任务）
+- [ ] real Codex new-task trace（待实机：真实 Codex 会话走 create→run→result→应用→复测）
 
 ## 每阶段共同验收门槛（方案 §15）
 
-- [ ] unit test
-- [ ] fake Claude deterministic integration
-- [ ] real Claude canary
-- [ ] real Codex new-task trace
-- [ ] release evidence
-- [ ] capability gate
+- [x] unit test（M0–M5 各阶段单测全绿，累计 476 项）
+- [x] fake Claude deterministic integration（M1–M3 fake 模型测试 + M5 全旅程 E2E）
+- [ ] real Claude canary（待实机执行）
+- [ ] real Codex new-task trace（待实机执行）
+- [x] release evidence（verify-release / verify-runtime-qualification / verify-sandbox-qualification 探针）
+- [x] capability gate（node:sqlite 门控、sandbox 资格门控、bypass 扫描 lint）
 
 ## 执行日志
 
@@ -113,3 +123,5 @@
 | 2026-07-31 | M2 任务 1-2：unified diff parser（zero-fuzz）+ 原子补丁事务（全量回滚）；gate/turn-loop/ledger 接线（sole-action 规则、recordPatchAction、candidate_patch_v1）；443 项测试全绿 |
 | 2026-07-31 | M2 任务 3-4：seed_patches hash 校验 + snapshot 前应用、写路径相交 TASK_SCOPE_CONFLICT；claude_task_continue（request_changes/spec_revision 链、测试修改批准、scope 批准）；451 项测试全绿 |
 | 2026-07-31 | M3：命令策略 loader（hash 绑定 + 冻结定义）、argv/cwd/env 白名单校验、进程组执行器（超时/取消/输出上限/残留回收）、越界写侦探式 fail-closed、§8 证据进 result bundle；469 项测试全绿 |
+| 2026-07-31 | M4：Seatbelt sandbox 后端（deny-default SBPL、realpath 化、node 运行时最小放行）+ 5 个 hostile fixture 本机全部拒绝 + backend identity hash 资格门控（7 天过期）；475 项测试全绿 |
+| 2026-07-31 | M5：Codex E2E 确定性集成测试——create→run→result→独立 clone 应用候选 patch→复测失败→request_changes 返工→复测通过→STALE_CHECKPOINT 版本漂移→cancel 幂等/终态→重启后 ledger/journal/checkpoint 兼容；476 项测试全绿；real Claude canary 与 real Codex trace 待实机 |
