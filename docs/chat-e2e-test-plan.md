@@ -13,9 +13,9 @@
 
 ## 当前状态
 
-- 当前里程碑：M0（进行中）
+- 当前里程碑：M0 已完成，M1（未开始）
 - 执行中的任务：无
-- 最近更新：2026-07-30 M0 任务 2 完成（SQLite ledger），下一任务：create/status/cancel/result 工具
+- 最近更新：2026-07-30 M0 全部完成（schema + ledger + 四工具 + 验收测试），397 项测试全绿
 
 ## 里程碑任务
 
@@ -24,10 +24,13 @@
 - [x] TaskSpecV1 / ActionV1 / BatchV1 / ResultBundleV1 JSON Schema（含 spec_revision、seed_patches 字段）
   （`mcp/schema/task-protocol.mjs`，15 项单测通过）
 - [x] SQLite task/action/checkpoint ledger（唯一约束幂等、transaction 一致性、单 writer lease schema 预留、WAL）
-  （`mcp/task-ledger.mjs`，8 项单测通过；含 journal 哈希链与 checkpoint 派生、CAS 状态迁移、崩溃恢复 interrupted）
-- [ ] `claude_task_create` / `claude_task_status` / `claude_task_cancel` / `claude_task_result` 工具（不调用模型、不创建 clone）
-- [ ] interrupted 恢复：Bridge 启动时非终态任务转 interrupted
-- [ ] 验收：并发、崩溃恢复、action/batch 幂等、stale checkpoint 测试通过
+  （`mcp/task-ledger.mjs`，9 项单测通过；含 journal 哈希链与 checkpoint 派生、CAS 状态迁移、崩溃恢复 interrupted）
+- [x] `claude_task_create` / `claude_task_status` / `claude_task_cancel` / `claude_task_result` 工具（不调用模型、不创建 clone）
+  （`mcp/task-tools.mjs`；capability gate 于 node:sqlite，受保护路径硬拒绝，git 仓库与 base_revision 校验）
+- [x] interrupted 恢复：Bridge 启动时非终态任务转 interrupted
+  （`openManagedTaskLedger` 首次打开时执行 boot recovery）
+- [x] 验收：并发、崩溃恢复、action/batch 幂等、stale checkpoint 测试通过
+  （双连接身份竞争、崩溃重开、重放/冲突/stale 共 397 项测试全绿）
 
 ### M1：`plan_only`
 
@@ -85,3 +88,4 @@
 |---|---|
 | 2026-07-30 | 初始化任务状态文件，设置 /loop 每 30 分钟检查 |
 | 2026-07-30 | 修复 setup-probe 时间炸弹测试（S0 报告 7 天 max_age 过期）；提交 R1 强化工作与方案 v2；完成 M0 任务 1（协议 schema + 15 项单测），381 项测试全绿 |
+| 2026-07-30 | 完成 M0 任务 2-4 与验收：SQLite ledger（幂等/CAS/崩溃恢复/lease）、四个 claude_task_* 工具（capability gated）、interrupted 恢复；397 项测试全绿，M0 关闭 |
