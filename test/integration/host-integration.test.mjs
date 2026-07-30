@@ -78,7 +78,12 @@ test('claude_setup success sends tools/list_changed notification', async () => {
       },
     });
 
-    const proc = startServer({ CODEX_CC_REPORTS_ROOT: reportsRoot });
+    const proc = startServer({
+      CODEX_CC_REPORTS_ROOT: reportsRoot,
+      // Keep this integration test hermetic now that the production server can
+      // discover ~/.local/bin/claude from a Host-minimal PATH.
+      CLAUDE_EXECUTABLE: resolve(tmpRoot, 'missing-claude'),
+    });
     try {
       send(proc, { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'test', version: '1' } } });
       await readResponses(proc, (r) => r.id === 1);

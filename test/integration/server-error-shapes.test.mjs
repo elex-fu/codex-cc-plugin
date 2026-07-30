@@ -128,6 +128,31 @@ test('invalid CODEX_CC_HOST_ID fails server startup before accepting requests', 
   assert.match(stderr, /invalid CODEX_CC_HOST_ID/);
 });
 
+test('consult timeout accepts one hour and rejects values above the configured maximum', async (t) => {
+  const accepted = startServer({ CODEX_CC_CONSULT_TIMEOUT_MS: '3600000' });
+  t.after(() => accepted.kill('SIGKILL'));
+  send(accepted, {
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'initialize',
+    params: {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'timeout-boundary-test', version: '1' },
+    },
+  });
+  const response = JSON.parse(await readLine(accepted));
+  assert.equal(response.id, 1);
+
+  const rejected = startServer({ CODEX_CC_CONSULT_TIMEOUT_MS: '3600001' });
+  let stderr = '';
+  rejected.stderr.setEncoding('utf8');
+  rejected.stderr.on('data', (chunk) => { stderr += chunk; });
+  const exitCode = await new Promise((resolveExit) => rejected.once('close', resolveExit));
+  assert.notEqual(exitCode, 0);
+  assert.match(stderr, /invalid CODEX_CC_CONSULT_TIMEOUT_MS/);
+});
+
 test('consult without qualification returns CAPABILITY_UNAVAILABLE with reason_code', async (t) => {
   const proc = startServer();
   t.after(() => { try { proc.kill('SIGKILL'); } catch {} });

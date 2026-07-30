@@ -39,8 +39,8 @@ jobs:
       - name: Audit tests
         run: npm run test:audit
 
-      - name: Release verification
-        run: node scripts/verify-release.mjs
+      - name: Artifact release verification
+        run: node scripts/verify-release.mjs --artifact-only
 
       - name: Upload release evidence
         if: always()

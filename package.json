@@ -10,6 +10,8 @@
     "test": "node --test",
     "test:unit": "node --test test/unit/",
     "verify:artifact": "node --test test/integration/artifact-runtime.test.mjs",
+    "verify:release": "node scripts/verify-release.mjs",
+    "verify:release:artifact": "node scripts/verify-release.mjs --artifact-only",
     "verify:report": "node scripts/verify-report.mjs",
     "verify:through": "node scripts/verify-through.mjs",
     "test:audit:round1": "node --test audit/round1-foundation.audit.mjs",

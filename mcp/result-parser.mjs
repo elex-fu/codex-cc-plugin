@@ -100,6 +100,22 @@ export function computeResultHash(raw) {
 }
 
 /**
+ * Replace the model-supplied hash with a bridge-computed integrity hash.
+ * Claude is untrusted structured-output generation, not a cryptographic
+ * oracle; the bridge owns the hash that Codex later verifies.
+ *
+ * @param {Record<string, unknown>} raw
+ */
+export function sealConsultResult(raw) {
+  const core = { ...raw };
+  delete core.result_hash;
+  return Object.freeze({
+    ...core,
+    result_hash: computeResultHash(core),
+  });
+}
+
+/**
  * Build a normalized consult result envelope.
  * @param {Object} opts
  * @param {string} opts.requestId

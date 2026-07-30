@@ -88,7 +88,7 @@ test('full qualification performs exactly two bounded model phases and publishes
     assert.equal(result.model_invocations, 2);
     assert.deepEqual(calls.map((entry) => Array.isArray(entry) ? entry[0] : entry), ['bindings', 'setup', 'consult', 'bindings']);
     assert.deepEqual(calls[1], ['setup', false]);
-    assert.deepEqual(calls[2], ['consult', 60_000, '0.10']);
+    assert.deepEqual(calls[2], ['consult', 120_000, '0.10']);
     assert.equal(resolvePublishedReportsRoot(join(root, 'qualification')), result.reports_root);
 
     for (const stage of ['S0', 'S1', 'S2']) {

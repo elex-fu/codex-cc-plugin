@@ -16,12 +16,22 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  evaluateRuntimeRelease,
+  RELEASE_MODES,
+} from './lib/release-policy.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const projectRoot = resolve(here, '..');
 const outDir = resolve(projectRoot, '.tmp', 'release');
 
 const RUNNER_HASH = `sha256:${createHash('sha256').update(readFileSync(fileURLToPath(import.meta.url))).digest('hex')}`;
+const mode = process.argv.includes('--artifact-only')
+  ? RELEASE_MODES.ARTIFACT_ONLY
+  : RELEASE_MODES.FULL;
+if (process.argv.length > 2 && (process.argv.length !== 3 || mode !== RELEASE_MODES.ARTIFACT_ONLY)) {
+  throw new Error('usage: verify-release.mjs [--artifact-only]');
+}
 
 function run(cmd, args, opts = {}) {
   return execFileSync(cmd, args, {
@@ -55,6 +65,8 @@ async function main() {
     marketplace_manifest_hash: null,
     report_hash: null,
     setup_status: null,
+    release_mode: mode,
+    release_status: null,
     exit_code: null,
     finished_at: null,
   };
@@ -113,22 +125,31 @@ async function main() {
     return finish(1);
   }
 
-  if (hasBinary('claude') && hasBinary('codex')) {
+  const binariesAvailable = hasBinary('claude') && hasBinary('codex');
+  if (mode === RELEASE_MODES.ARTIFACT_ONLY) {
+    const decision = evaluateRuntimeRelease({ mode, binariesAvailable });
+    evidence.release_status = decision.release_status;
+    recordStep('probe-claude', decision.probe_step_status, 'explicit artifact-only verification; runtime qualification not claimed');
+  } else if (binariesAvailable) {
     try {
-      const probeOut = run(process.execPath, ['scripts/probe-claude.mjs']);
+      const probeOut = run(process.execPath, ['scripts/verify-runtime-qualification.mjs']);
       const probeReport = JSON.parse(probeOut);
       evidence.setup_status = probeReport.status;
-      evidence.report_hash = probeReport.report_hash;
-      recordStep('probe-claude', probeReport.status === 'qualified' ? 'passed' : 'provisional', probeReport);
-      if (probeReport.status === 'blocked') {
-        return finish(1);
-      }
+      evidence.report_hash = probeReport.report_hash ?? probeReport.report_hashes?.S2 ?? null;
+      const decision = evaluateRuntimeRelease({ mode, binariesAvailable, probeStatus: probeReport.status });
+      evidence.release_status = decision.release_status;
+      recordStep('probe-claude', decision.probe_step_status, probeReport);
+      if (decision.exit_code !== 0) return finish(decision.exit_code);
     } catch (err) {
+      evidence.release_status = 'blocked';
       recordStep('probe-claude', 'failed', String(err.stderr || err.message));
       return finish(1);
     }
   } else {
+    const decision = evaluateRuntimeRelease({ mode, binariesAvailable });
+    evidence.release_status = decision.release_status;
     recordStep('probe-claude', 'skipped', 'claude or codex binary not found on PATH');
+    return finish(decision.exit_code);
   }
 
   const distributionManifest = {
@@ -140,6 +161,8 @@ async function main() {
     marketplace_manifest_hash: evidence.marketplace_manifest_hash,
     report_hash: evidence.report_hash,
     setup_status: evidence.setup_status,
+    release_mode: evidence.release_mode,
+    release_status: evidence.release_status,
     steps: evidence.steps.map((s) => ({ name: s.name, status: s.status })),
   };
 

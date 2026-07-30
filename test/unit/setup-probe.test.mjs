@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { dirname } from 'node:path';
 import {
+  SUPPORTED_CLAUDE_ENVELOPE_VERSIONS,
   resolveExecutableIdentity,
   probeClaudeAuth,
   probeClaudeSurface,
@@ -45,8 +46,13 @@ function makeNodeBinary(dir, name, js) {
   return makeFakeBinary(dir, name, wrapper);
 }
 
-function makeS0Report(outDir, bindings) {
+function makeS0Report(outDir, bindings, now = new Date().toISOString()) {
   const RUNNER = { id: 'setup-test-runner', version: '1', entrypoint_hash: `sha256:${'a'.repeat(64)}` };
+  // Report freshness is evaluator-enforced (S0 max_age_ms = 7 days): the
+  // default `now` must track the real clock or the S1 dependency check
+  // marks the downstream report stale once the fixed date ages out.
+  const start = now;
+  const end = new Date(Date.parse(now) + 1000).toISOString();
   const evidence = {
     'V-S0-01': { result_hash: `sha256:${'a'.repeat(64)}` },
     'V-S0-02': { error_code: 'RUNTIME_PROTOCOL_ERROR' },
@@ -61,7 +67,7 @@ function makeS0Report(outDir, bindings) {
     env: { hostId: 'local', runtimeProfile: 'stateless-r1' },
     runner: RUNNER,
     bindings,
-    now: '2026-07-22T00:00:00.000Z',
+    now,
   });
   for (const [id, ev] of Object.entries(evidence)) {
     const fixtureHash = `sha256:${'f'.repeat(64)}`;
@@ -69,8 +75,8 @@ function makeS0Report(outDir, bindings) {
       probe_id: `S0-${id.toLowerCase().replace(/_/g, '-')}`,
       runner_hash: RUNNER.entrypoint_hash,
       fixture_hash: fixtureHash,
-      start_time: '2026-07-22T00:00:00.000Z',
-      end_time: '2026-07-22T00:00:01.000Z',
+      start_time: start,
+      end_time: end,
       outcome: 'passed',
       sanitized_log: [],
       evidence: ev,
@@ -86,6 +92,21 @@ test('parseClaudeEnvelope extracts structured_output from 2.1.206 envelope', () 
   assert.equal(parsed.status, 'success');
   assert.equal(parsed.value.status, 'completed');
   assert.equal(parsed.value.nonce, 'x7k9m2p4q8r1t6w3');
+});
+
+test('parseClaudeEnvelope accepts the observed Claude Code 2.1.216 envelope', () => {
+  const fixture = loadFixture('claude-2.1.216-success.json');
+  const parsed = parseClaudeEnvelope(JSON.stringify(fixture));
+  assert.equal(parsed.status, 'success');
+  assert.deepEqual(parsed.value, { status: 'ok', nonce: 'codex-cc-216' });
+  assert.deepEqual(SUPPORTED_CLAUDE_ENVELOPE_VERSIONS, ['2.1.206', '2.1.216']);
+});
+
+test('parseClaudeEnvelope rejects an explicit unknown CLI envelope version', () => {
+  const fixture = loadFixture('claude-2.1.216-success.json');
+  const parsed = parseClaudeEnvelope(JSON.stringify({ ...fixture, cli_version: '2.1.999' }));
+  assert.equal(parsed.status, 'unsupported_version');
+  assert.equal(parsed.value, null);
 });
 
 test('parseClaudeEnvelope returns null for unversioned direct JSON', () => {

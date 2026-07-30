@@ -12,7 +12,11 @@ import {
   publishQualificationGeneration,
 } from './qualification-store.mjs';
 import { verifyThrough } from './report-verifier.mjs';
-import { CONSULT_OUTPUT_SCHEMA, validateConsultResult } from './result-parser.mjs';
+import {
+  CONSULT_OUTPUT_SCHEMA,
+  sealConsultResult,
+  validateConsultResult,
+} from './result-parser.mjs';
 import { runOneShotConsult } from './runtime-adapter.mjs';
 import {
   DOMAIN_QUALIFICATION_EVIDENCE,
@@ -32,7 +36,7 @@ const RUNNER = Object.freeze({
   version: '1',
   entrypoint_hash: hashDomain(DOMAIN_QUALIFICATION_FIXTURE, runnerSource.toString('utf8')),
 });
-const SEALED_TIMEOUT_MS = 60_000;
+const SEALED_TIMEOUT_MS = 120_000;
 const SEALED_MAX_BUDGET_USD = '0.10';
 const SEALED_MAX_STDOUT_BYTES = 262_144;
 const SEALED_MAX_STDERR_BYTES = 32_768;
@@ -235,6 +239,7 @@ export async function runQualification(config, {
       dependencyReports: [s0],
       outDir: probeRoot,
       env: { hostId: config.hostId, runtimeProfile: config.runtimeProfile },
+      runner: RUNNER,
       dryRunCanary: false,
       signal: config.signal,
     });
@@ -261,7 +266,7 @@ export async function runQualification(config, {
       context: { constraints: ['Use only source_id qualification-source and line 1.'] },
       sources,
       profile: 'review',
-      model: 'sonnet',
+      model: 'haiku',
       turnId: 'qualification-turn',
     });
     config.signal?.throwIfAborted();
@@ -271,8 +276,8 @@ export async function runQualification(config, {
       capsule: runtimeCapsule,
       serializedCapsule: serializeCapsule(capsule),
       outputSchema: CONSULT_OUTPUT_SCHEMA,
-      model: 'sonnet',
-      effort: 'medium',
+      model: 'haiku',
+      effort: 'low',
       maxBudgetUsd: SEALED_MAX_BUDGET_USD,
       timeoutMs: SEALED_TIMEOUT_MS,
       maxStdoutBytes: SEALED_MAX_STDOUT_BYTES,
@@ -282,7 +287,7 @@ export async function runQualification(config, {
     if (!consult || consult.status !== 'success' || !consult.value || typeof consult.value !== 'object') {
       throw new Error('sealed S2 qualification consult failed');
     }
-    const raw = /** @type {Record<string,unknown>} */ (consult.value);
+    const raw = sealConsultResult(/** @type {Record<string,unknown>} */ (consult.value));
     const validation = validateConsultResult(raw, sources);
     if (!validation.valid) throw new Error('sealed S2 qualification consult failed structured validation');
     const s2 = await finalizeStage(

@@ -87,10 +87,10 @@ function deriveSourceBindings(pluginRoot) {
  * @param {number} startedAt
  * @param {number} finishedAt
  */
-function makeReceipt(id, evidence, fixtureHash, startedAt, finishedAt) {
+function makeReceipt(id, evidence, fixtureHash, startedAt, finishedAt, runnerHash = runnerEntrypointHash()) {
   const body = {
     probe_id: `S1-${id.toLowerCase().replace(/_/g, '-')}`,
-    runner_hash: runnerEntrypointHash(),
+    runner_hash: runnerHash,
     fixture_hash: fixtureHash,
     start_time: new Date(startedAt).toISOString(),
     end_time: new Date(finishedAt).toISOString(),
@@ -145,6 +145,7 @@ function makeReceipt(id, evidence, fixtureHash, startedAt, finishedAt) {
  * @property {string} [pluginRoot]
  * @property {Record<string, string>} [bindings]
  * @property {Record<string, unknown>[]} [dependencyReports]
+ * @property {{id:string,version:string,entrypoint_hash:string}} [runner]
  * @property {Record<string, unknown>} [env]
  * @property {boolean} [dryRunCanary]
  * @property {AbortSignal} [signal]
@@ -337,17 +338,27 @@ export async function probeClaudeAuth(executablePath, { spawn = spawnProcess, si
   };
 }
 
+export const SUPPORTED_CLAUDE_ENVELOPE_VERSIONS = Object.freeze([
+  '2.1.206',
+  '2.1.216',
+]);
+
 /**
- * Parse the Claude CLI JSON envelope (observed in 2.1.206 one-shot mode).
+ * Parse the Claude CLI JSON envelope (observed in 2.1.206 and 2.1.216 one-shot mode).
  * The envelope wraps the actual structured output in either `structured_output`
  * or a stringified `result` field.  This parser is fail-closed: any ambiguity
  * returns null and lets the caller record a protocol failure.
  *
+ * Current Claude result envelopes do not consistently include the CLI version.
+ * The executable version is independently bound by S1 qualification. If an
+ * envelope does include a version, it must be one of the versions whose shape
+ * has been captured and tested here.
+ *
  * @param {string} stdout
- * @param {{allowedVersions?: string[]}} [opts]
+ * @param {{allowedVersions?: readonly string[]}} [opts]
  * @returns {{status: string, value: unknown, envelope: object} | null}
  */
-export function parseClaudeEnvelope(stdout, { allowedVersions = ['2.1.206'] } = {}) {
+export function parseClaudeEnvelope(stdout, { allowedVersions = SUPPORTED_CLAUDE_ENVELOPE_VERSIONS } = {}) {
   const trimmed = (stdout || '').trim();
   if (!trimmed) return null;
 
@@ -363,7 +374,7 @@ export function parseClaudeEnvelope(stdout, { allowedVersions = ['2.1.206'] } = 
     if (envelopeVersion && !allowedVersions.includes(envelopeVersion)) {
       return { status: 'unsupported_version', value: null, envelope };
     }
-    // 2.1.206 one-shot JSON envelope.
+    // Observed 2.1.206 / 2.1.216 one-shot JSON envelope.
     if (envelope.type === 'result' && envelope.subtype === 'success' && envelope.is_error !== true) {
       if (envelope.structured_output != null) {
         return { status: 'success', value: envelope.structured_output, envelope };
@@ -798,6 +809,7 @@ export async function runClaudeSetup(/** @type {SetupConfig} */ {
   pluginRoot,
   bindings,
   dependencyReports,
+  runner,
   env = {},
   dryRunCanary = false,
   signal,
@@ -874,7 +886,9 @@ export async function runClaudeSetup(/** @type {SetupConfig} */ {
     env,
     bindings: writerBindings,
     dependencyReports,
+    ...(runner ? { runner } : {}),
   });
+  const receiptRunnerHash = runner?.entrypoint_hash ?? runnerEntrypointHash();
 
   /** @param {string} id */
   const fixtureHash = (id) => `sha256:${createHash('sha256').update(`setup-probe:${id}:v1`).digest('hex')}`;
@@ -882,7 +896,7 @@ export async function runClaudeSetup(/** @type {SetupConfig} */ {
   writer.addCheck({ id: 'V-S1-01', status: claudeIdentity.status === 'ok' ? 'passed' : 'failed',
     reason: /** @type {string | undefined} */ (claudeIdentity.status === 'ok' ? undefined : claudeIdentity.error?.message),
     ...(claudeIdentity.status === 'ok' ? {
-      receipt: makeReceipt('V-S1-01', { version: claudeIdentity.version, source: claudeIdentity.source }, fixtureHash('V-S1-01'), startedAt, Date.now()),
+      receipt: makeReceipt('V-S1-01', { version: claudeIdentity.version, source: claudeIdentity.source }, fixtureHash('V-S1-01'), startedAt, Date.now(), receiptRunnerHash),
     } : {}),
     fixtureHash: fixtureHash('V-S1-01'),
   });
@@ -899,7 +913,7 @@ export async function runClaudeSetup(/** @type {SetupConfig} */ {
     writer.addCheck({ id: 'V-S1-02', status: ap.status === 'authenticated' ? 'passed' : 'failed',
       reason: ap.status === 'authenticated' ? undefined : 'Claude is not authenticated',
       ...(ap.status === 'authenticated' ? {
-        receipt: makeReceipt('V-S1-02', { method: ap.authMethod }, fixtureHash('V-S1-02'), startedAt, Date.now()),
+        receipt: makeReceipt('V-S1-02', { method: ap.authMethod }, fixtureHash('V-S1-02'), startedAt, Date.now(), receiptRunnerHash),
       } : {}),
       fixtureHash: fixtureHash('V-S1-02'),
     });
@@ -907,7 +921,7 @@ export async function runClaudeSetup(/** @type {SetupConfig} */ {
     writer.addCheck({ id: 'V-S1-03', status: sp.status === 'ok' ? 'passed' : 'failed',
       reason: sp.status === 'ok' ? undefined : 'claude --help failed',
       ...(sp.status === 'ok' ? {
-        receipt: makeReceipt('V-S1-03', { present_flags: /** @type {string[]} */ (sp.presentFlags).length }, fixtureHash('V-S1-03'), startedAt, Date.now()),
+        receipt: makeReceipt('V-S1-03', { present_flags: /** @type {string[]} */ (sp.presentFlags).length }, fixtureHash('V-S1-03'), startedAt, Date.now(), receiptRunnerHash),
       } : {}),
       fixtureHash: fixtureHash('V-S1-03'),
     });
@@ -920,7 +934,7 @@ export async function runClaudeSetup(/** @type {SetupConfig} */ {
       writer.addCheck({ id: 'V-S1-04', status: cr.status === 'success' ? 'passed' : 'failed',
         reason: cr.status === 'success' ? undefined : `canary failed: exit=${cr.exitCode}, timedOut=${cr.timedOut}`,
         ...(cr.status === 'success' ? {
-          receipt: makeReceipt('V-S1-04', { nonce_hash: cr.nonceHash }, fixtureHash('V-S1-04'), startedAt, Date.now()),
+          receipt: makeReceipt('V-S1-04', { nonce_hash: cr.nonceHash }, fixtureHash('V-S1-04'), startedAt, Date.now(), receiptRunnerHash),
         } : {}),
         fixtureHash: fixtureHash('V-S1-04'),
       });
@@ -929,7 +943,7 @@ export async function runClaudeSetup(/** @type {SetupConfig} */ {
     writer.addCheck({ id: 'V-S1-05', status: oauthProfile.status,
       reason: oauthProfile.status === 'passed' ? undefined : oauthProfile.reason,
       ...(oauthProfile.status === 'passed' ? {
-        receipt: makeReceipt('V-S1-05', { authenticated: oauthProfile.authenticated, canary_success: oauthProfile.canary_success }, fixtureHash('V-S1-05'), startedAt, Date.now()),
+        receipt: makeReceipt('V-S1-05', { authenticated: oauthProfile.authenticated, canary_success: oauthProfile.canary_success }, fixtureHash('V-S1-05'), startedAt, Date.now(), receiptRunnerHash),
       } : {}),
       fixtureHash: fixtureHash('V-S1-05'),
     });

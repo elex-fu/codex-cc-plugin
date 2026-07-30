@@ -1,7 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { runOneShotConsult } from '../../mcp/runtime-adapter.mjs';
-import { validateConsultResult, buildConsultResult, computeResultHash } from '../../mcp/result-parser.mjs';
+import {
+  runOneShotConsult,
+  serializeClaudeJsonSchema,
+} from '../../mcp/runtime-adapter.mjs';
+import {
+  validateConsultResult,
+  buildConsultResult,
+  computeResultHash,
+  sealConsultResult,
+} from '../../mcp/result-parser.mjs';
 import { buildCapsule } from '../../mcp/capsule.mjs';
 
 function completedOutput(overrides = {}) {
@@ -20,6 +28,20 @@ function completedOutput(overrides = {}) {
 function successEnvelope(structuredOutput) {
   return JSON.stringify({ type: 'result', subtype: 'success', structured_output: structuredOutput });
 }
+
+test('Claude CLI schema boundary removes unsupported Draft 2020-12 annotation only', () => {
+  const serialized = serializeClaudeJsonSchema({
+    $schema: 'https://json-schema.org/draft/2020-12/schema',
+    $id: 'urn:test',
+    type: 'object',
+    required: ['status'],
+  });
+  assert.deepEqual(JSON.parse(serialized), {
+    $id: 'urn:test',
+    type: 'object',
+    required: ['status'],
+  });
+});
 
 test('runOneShotConsult returns success with parsed envelope', async () => {
   const capsule = buildCapsule({ task: 't', sources: [] });
@@ -227,4 +249,15 @@ test('buildConsultResult rejects mismatched result_hash', () => {
   const result = buildConsultResult({ requestId: 'req-hash', validation, raw: { ...raw } });
   assert.equal(result.status, 'failed');
   assert.equal(result.error.code, 'INVALID_STRUCTURED_OUTPUT');
+});
+
+test('bridge sealing replaces rather than trusts the model-supplied result hash', () => {
+  const modelOutput = {
+    ...completedOutput(),
+    result_hash: `sha256:${'0'.repeat(64)}`,
+  };
+  const sealed = sealConsultResult(modelOutput);
+  assert.notEqual(sealed.result_hash, modelOutput.result_hash);
+  assert.equal(sealed.result_hash, computeResultHash(sealed));
+  assert.equal(validateConsultResult(sealed, []).valid, true);
 });

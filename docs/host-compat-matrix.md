@@ -1,6 +1,6 @@
 # Host Compatibility Matrix
 
-- Date: 2026-07-15
+- Date: 2026-07-27
 - Source of truth: `mcp/host-compat-matrix.mjs` (machine-readable), this file (human-readable)
 - Rule (V-S3-05): **a capability qualified on one Host must NOT be inferred on
   another Host.** Each row below carries its own independently-observed status.
@@ -15,13 +15,18 @@
 | `blocked` | probe failed or a hard gate (e.g. HG-CLAW) not satisfied |
 | `untested` | no probe run yet |
 
-## Matrix (as of 2026-07-15, Codex Host = local macOS dev box)
+## Matrix (as of 2026-07-27, Codex Host = local macOS dev box)
 
 | Host | discovery | result_encoding | startup | cancel | shutdown |
 |---|---|---|---|---|---|
-| codex_cli | provisional | provisional | provisional | untested | untested |
+| codex_cli | qualified (0.146.0) | qualified (0.146.0) | qualified (0.146.0) | untested | untested |
 | codex_desktop | untested | untested | untested | untested | untested |
 | claw | blocked_on_HG-CLAW | blocked_on_HG-CLAW | blocked_on_HG-CLAW | blocked_on_HG-CLAW | blocked_on_HG-CLAW |
+
+The Codex CLI qualifications above were observed through a new-task
+install → `claude_setup` → `claude_consult` lifecycle using Claude Code
+2.1.216. Cancellation and shutdown remain unqualified because this run did not
+exercise an in-flight cancellation or Host termination.
 
 ## Capability definitions
 

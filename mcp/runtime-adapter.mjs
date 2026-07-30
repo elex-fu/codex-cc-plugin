@@ -19,6 +19,30 @@ const DEFAULT_TIMEOUT_MS = 180_000;
 const DEFAULT_MAX_BUDGET_USD = '0.5';
 
 /**
+ * Claude Code 2.1.216 validates the schema body but its bundled validator does
+ * not register the Draft 2020-12 meta-schema URI. Keep the authoritative
+ * schema declaration for local validation and remove only that annotation at
+ * the CLI boundary.
+ *
+ * @param {object|string|undefined} schema
+ */
+export function serializeClaudeJsonSchema(schema) {
+  let parsed = schema;
+  if (typeof schema === 'string') {
+    try {
+      parsed = JSON.parse(schema);
+    } catch {
+      return schema;
+    }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return JSON.stringify(parsed);
+  }
+  const { $schema: _metaSchema, ...cliSchema } = /** @type {Record<string,unknown>} */ (parsed);
+  return JSON.stringify(cliSchema);
+}
+
+/**
  * A capsule object from capsule.mjs. We only read `blocks` and `model` here,
  * but the structure carries additional deterministic fields (capsule_hash,
  * schema_version, …). We describe it as a record so a fully-built capsule is
@@ -129,7 +153,7 @@ export async function runOneShotConsult({
     '--output-format',
     'json',
     '--json-schema',
-    typeof outputSchema === 'string' ? outputSchema : JSON.stringify(outputSchema),
+    serializeClaudeJsonSchema(outputSchema),
     '--model',
     model,
     '--effort',

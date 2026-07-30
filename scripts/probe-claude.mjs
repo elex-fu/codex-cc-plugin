@@ -53,7 +53,7 @@ async function main() {
     stage_id: report.stage_id,
     status: report.status,
     report_hash: report.report_hash,
-    file: resolve(outDir, report.fileName),
+    file: resolve(outDir, 'S1-report.json'),
     capabilities: report.setupReport?.capabilities,
     next_steps: report.setupReport?.next_steps,
   }, null, 2));

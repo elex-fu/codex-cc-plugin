@@ -55,7 +55,7 @@ Returns `{status, request_id, session{policy:"ephemeral"}, result{summary, findi
 
 1. **Skill trigger discipline** — delegates only when the user explicitly asks for a Claude second opinion and approves the source set.
 2. **Workspace policy** — request-scoped mode (default) or admin-configured roots (`ALLOWED_WORKSPACE_ROOTS`); every call is narrowed to its own canonical root.
-3. **Source sealing** (`source-policy-v2`) — relative paths only; no absolute paths, `..`, symlinks, hard links, or cross-device reads; deny list (`.env*`, `*.pem`, `id_rsa`, `.git/*`, `.claude`, `.codex`, `.aws`, …); TOCTOU-verified bounded reads; UTF-8 text only; budgets ≤20 sources / ≤1 MB each / ≤3.5 MB total.
+3. **Source sealing** (`source-policy-v2`) — relative paths only; no absolute paths, `..`, symlinks, hard links, or cross-device reads; deny list (`.env*`, `*.pem`, `id_rsa`, `id_ed25519`, `*.key`, `*.p12`, `*.pfx`, `credentials.json`, `credentials.*`, `.git/objects`, `.git/config`, `.claude`, `.codex`, `.aws`, …); TOCTOU-verified bounded reads; UTF-8 text only; budgets ≤20 sources / ≤1 MB each / ≤3.5 MB total.
 4. **Secret canary** — content-level scan; one secret-like source denies the entire request.
 5. **Capability gate** — S0–S2 qualification reports verified through a hash chain (freshness, host/profile match) **plus live re-derived bindings** (source tree, lockfile, Claude executable identity, CLI surface, capsule schema, source policy). Re-evaluated immediately before every use; results are never cached as authorization tickets.
 6. **Sub-agent confinement** — Claude spawned with `--tools ''`, empty MCP config, hooks/memory/git instructions disabled, ephemeral `mkdtemp` cwd, env whitelist (`PATH/HOME/USER/TMPDIR/LANG/TERM`), `--max-budget-usd 0.5`, 180 s timeout, POSIX process-group supervision (SIGTERM → grace → SIGKILL, group-absence proof).
@@ -70,9 +70,9 @@ This plugin implements **best-effort trusted workspace isolation** (`source-poli
 ## Requirements
 
 - Node.js ≥ 20
-- POSIX platform with process-group support (macOS / Linux)
+- POSIX platform with process-group support (macOS / darwin — the only qualified OS per S0/S3 manifests)
 - [Claude Code CLI](https://claude.ai/code) installed and authenticated for non-interactive use
-- Codex CLI (verified against 0.132.0) or Codex Desktop
+- Codex CLI (verified against 0.146.0-alpha.3.1; legacy surface tests cover 0.132.0) or Codex Desktop
 
 ## Installation
 
@@ -104,10 +104,13 @@ Until `claude_setup` qualification succeeds, `claude_consult` reports `CAPABILIT
 | `CODEX_CC_MAX_CONCURRENT` | `1` | Consult concurrency (1–4) |
 | `CODEX_CC_MAX_QUEUE` | `8` | Queued requests (0–64) |
 | `CODEX_CC_QUEUE_TIMEOUT_MS` | `30000` | Max time a request may wait in queue |
+| `CODEX_CC_CONSULT_TIMEOUT_MS` | `3600000` | Claude consult deadline; maximum `3600000` (1 hour) |
 | `CODEX_CC_SHUTDOWN_TIMEOUT_MS` | `15000` | Graceful shutdown deadline |
 | `CODEX_CC_MAX_FRAME_BYTES` | `33554432` | JSONL transport frame limit |
 | `CODEX_CC_REPORTS_ROOT` | *(auto)* | Direct S0/S1/S2 report directory override |
-| `PLUGIN_DATA` / `CODEX_HOME` | `~/.codex` | Runtime qualification state root (never inside installed plugin bytes) |
+| `CODEX_CC_RUNTIME_PROFILE` | `stateless-r1` | Runtime profile selector |
+| `CLAUDE_PLUGIN_DATA` | *(auto)* | Alternate plugin data root (conflicts with `PLUGIN_DATA` if both set) |
+| `PLUGIN_DATA` / `CODEX_HOME` | `~/.codex` | Runtime qualification state root (resolved to `$CODEX_HOME/plugins/data/claude-delegator`; never inside installed plugin bytes) |
 
 ## Qualification stages
 
@@ -116,7 +119,7 @@ Until `claude_setup` qualification succeeds, `claude_consult` reports `CAPABILIT
 | S0 | Offline verification base (schemas, transport, supervisor, canary) | implemented |
 | S1 | `claude_setup` environment qualification (identity/auth/surface probe) | implemented |
 | S2 | Ephemeral sealed consult (the runtime path above) | implemented |
-| S3 | Plugin distribution (artifact, marketplace, real CLI install lifecycle) | implemented (CLI automated) |
+| S3 | Plugin distribution (artifact, marketplace, real CLI install lifecycle) | verification automated (not a live capability gate; `claude_setup` publishes S0–S2 only) |
 | S4–S12 | Typed review loops, resumable sessions, patch candidates, managed test execution, implement-test-repair | not implemented |
 
 Host compatibility is tracked per-host in `docs/host-compat-matrix.md` — a capability qualified on one host is never inferred on another.
@@ -129,13 +132,13 @@ npm test                 # unit + integration suites (node --test)
 npm run test:unit        # unit only
 npm run test:audit       # historical P0/P1 regression audits
 npm run typecheck        # tsc --noEmit (strict checkJs)
-npm run lint             # eslint over mcp/scripts/audit/test
+npm run lint             # local banned-pattern rules (eslint when installed, else built-in rules)
+npm run verify:release   # full gate; requires real authenticated Claude + Codex and qualified S0-S2
 npm run verify:artifact  # packed-artifact runtime verification
 npm run verify:report -- reports/stages/S2/S2-report.json  # single report verification
 npm run verify:through -- S2                             # S0→S2 chain verification
-```
-npm run typecheck        # tsc --noEmit (strict checkJs)
-npm run lint             # local banned-pattern rules
+npm run test:audit:round1  # P0 regression audit (foundation)
+npm run test:audit:round2  # P1 regression audit (boundaries)
 ```
 
 ## Project layout
@@ -143,7 +146,7 @@ npm run lint             # local banned-pattern rules
 ```
 .codex-plugin/plugin.json   plugin descriptor
 .mcp.json                   MCP server registration (node mcp/server.mjs)
-mcp/                        MCP server implementation (34 modules + schema/)
+mcp/                        MCP server implementation (35 modules + schema/)
   server.mjs                entry: lifecycle, dispatch, consult pipeline
   capability-gate.mjs       runtime authorization (fail-closed)
   sources.mjs               sealed source resolution boundary

@@ -34,7 +34,15 @@ import {
   verifyExtractedArtifact,
 } from './lib/plugin-artifact.mjs';
 
-const CACHEBUSTER_HELPER = '/Users/wuzhou/.codex/skills/.system/plugin-creator/scripts/update_plugin_cachebuster.py';
+const CACHEBUSTER_HELPER = resolve(
+  homedir(),
+  '.codex',
+  'skills',
+  '.system',
+  'plugin-creator',
+  'scripts',
+  'update_plugin_cachebuster.py',
+);
 const MARKETPLACE = 'codex-cc-local';
 const PLUGIN = 'claude-delegator';
 

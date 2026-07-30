@@ -8,7 +8,12 @@ import { fileURLToPath } from 'node:url';
 import { resolveSources, SOURCE_POLICY_V2 } from './sources.mjs';
 import { buildCapsule, serializeCapsule } from './capsule.mjs';
 import { runOneShotConsult } from './runtime-adapter.mjs';
-import { validateConsultResult, buildConsultResult, CONSULT_OUTPUT_SCHEMA } from './result-parser.mjs';
+import {
+  validateConsultResult,
+  buildConsultResult,
+  CONSULT_OUTPUT_SCHEMA,
+  sealConsultResult,
+} from './result-parser.mjs';
 import { scanForSecrets } from './secret-canary.mjs';
 import { CONSULT_INPUT_SCHEMA, LIMITS, validateConsultInput } from './schema/consult-schema.mjs';
 import { evaluateCapability } from './capability-gate.mjs';
@@ -22,11 +27,15 @@ import { resolveRuntimeState } from './runtime-state.mjs';
 import { resolvePublishedReportsRoot } from './qualification-store.mjs';
 import { runQualification } from './qualification-runner.mjs';
 import { authorizeWorkspace, resolveWorkspacePolicy } from './workspace-policy.mjs';
+import { lookPath } from './bin-resolver.mjs';
 
 /** @typedef {import('./schema/consult-schema.mjs').ConsultInput} ConsultInput */
 /** @typedef {{code?:string,message?:string}} UnknownError */
 
-const CLAUDE_EXECUTABLE = process.env.CLAUDE_EXECUTABLE || 'claude';
+const CLAUDE_EXECUTABLE = process.env.CLAUDE_EXECUTABLE
+  || lookPath('claude')
+  || lookPath('claude', '')
+  || 'claude';
 const WORKSPACE_POLICY = resolveWorkspacePolicy(process.env);
 const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const RUNTIME_STATE = resolveRuntimeState();
@@ -51,6 +60,7 @@ const MAX_QUEUE = integerConfig('CODEX_CC_MAX_QUEUE', 8, 0, 64);
 const QUEUE_TIMEOUT_MS = integerConfig('CODEX_CC_QUEUE_TIMEOUT_MS', 30_000, 1, 300_000);
 const SHUTDOWN_TIMEOUT_MS = integerConfig('CODEX_CC_SHUTDOWN_TIMEOUT_MS', 15_000, 1_000, 120_000);
 const MAX_FRAME_BYTES = integerConfig('CODEX_CC_MAX_FRAME_BYTES', 33_554_432, 1_048_576, 67_108_864);
+const CONSULT_TIMEOUT_MS = integerConfig('CODEX_CC_CONSULT_TIMEOUT_MS', 3_600_000, 1_000, 3_600_000);
 
 const SERVER_INFO = Object.freeze({ name: 'claude-delegator', version: '0.1.0' });
 const SERVER_CAPABILITIES = Object.freeze({ tools: { listChanged: true } });
@@ -238,6 +248,7 @@ async function handleConsult(input, { signal }) {
     outputSchema: CONSULT_OUTPUT_SCHEMA,
     model,
     effort,
+    timeoutMs: CONSULT_TIMEOUT_MS,
     signal,
   });
   if (adapterResult.status !== 'success') {
@@ -246,14 +257,17 @@ async function handleConsult(input, { signal }) {
     return { body: failure, isError: true };
   }
 
+  const sealedResult = sealConsultResult(
+    /** @type {Record<string,unknown>} */ (adapterResult.value),
+  );
   const validation = validateConsultResult(
-    adapterResult.value,
+    sealedResult,
     /** @type {Parameters<typeof validateConsultResult>[1]} */ (resolvedSources),
   );
   const result = buildConsultResult({
     requestId,
     validation,
-    raw: /** @type {Record<string,unknown>} */ (adapterResult.value),
+    raw: sealedResult,
     usage: adapterResult.usage,
     sourcePolicy: {
       version: SOURCE_POLICY_V2.version,
