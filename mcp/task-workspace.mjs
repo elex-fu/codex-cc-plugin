@@ -22,6 +22,7 @@ import { spawnSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
 
 import { hashDomain } from './schema/canonical.mjs';
+import { parseUnifiedDiff, applyPatchTransaction, PatchRejection } from './patch-transaction.mjs';
 
 export const DOMAIN_WORKSPACE_SNAPSHOT = 'workspace-snapshot';
 
@@ -33,6 +34,7 @@ export const CLONE_REJECTION_REASONS = Object.freeze([
   'LFS_UNMATERIALIZED',
   'SYMLINK_PRESENT',
   'SPECIAL_FILE_PRESENT',
+  'SEED_PATCH_INVALID',
 ]);
 
 export class CloneRejection extends Error {
@@ -133,9 +135,10 @@ function computeSnapshotHash(cloneDir, files) {
  * @param {string} input.taskId
  * @param {string} input.canonicalRoot - trusted, realpath'd source repo
  * @param {string} input.baseRevision - full commit SHA
+ * @param {Array<{artifact_hash:string, content:string}>} [input.seedPatches] - hash-verified seed patches, applied in order before the snapshot (plan §6 step 6)
  * @returns {{cloneDir:string, snapshotHash:string, fileCount:number}}
  */
-export function createIsolatedClone({ tasksDir, taskId, canonicalRoot, baseRevision }) {
+export function createIsolatedClone({ tasksDir, taskId, canonicalRoot, baseRevision, seedPatches = [] }) {
   const taskDir = resolve(tasksDir, taskId);
   const cloneDir = resolve(taskDir, 'clone');
   if (existsSync(cloneDir)) {
@@ -153,6 +156,23 @@ export function createIsolatedClone({ tasksDir, taskId, canonicalRoot, baseRevis
   const attributesPath = join(cloneDir, '.gitattributes');
   if (existsSync(attributesPath) && readFileSync(attributesPath, 'utf8').includes('filter=lfs')) {
     throw new CloneRejection('LFS_UNMATERIALIZED', 'clone uses git LFS; unmaterialized objects are not supported');
+  }
+
+  // Plan §6 step 6: seed patches are Codex-supplied, hash-bound inputs.
+  // They are applied (zero-fuzz, in order) BEFORE the snapshot so the
+  // sealed snapshot covers the seeded tree, not the bare base revision.
+  // Seed targets are trusted upstream artifacts, so the allowed_paths gate
+  // does not apply — the artifact_hash binding is the authorization.
+  for (const seed of seedPatches) {
+    try {
+      const parsed = parseUnifiedDiff(seed.content);
+      applyPatchTransaction({ cloneDir, files: parsed, authorizePath: () => true, workDir: resolve(taskDir, 'seed-tmp') });
+    } catch (error) {
+      if (error instanceof PatchRejection) {
+        throw new CloneRejection('SEED_PATCH_INVALID', `seed patch ${seed.artifact_hash} rejected: ${error.code} — ${error.message}`);
+      }
+      throw error;
+    }
   }
 
   const files = collectRegularFiles(cloneDir);

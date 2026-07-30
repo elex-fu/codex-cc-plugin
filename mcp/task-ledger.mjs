@@ -188,6 +188,7 @@ export function computeCheckpoint(journalTipHash, changedFileManifestHash, taskS
  * @property {(record: Record<string, any>) => {status:'created'|'existing'|'conflict', task: Record<string, any>}} createTask
  * @property {(taskId: string) => Record<string, any> | null} getTask
  * @property {(taskKey: string, workspaceIdentityHash: string, baseRevision: string) => Record<string, any> | null} findTaskByIdentity
+ * @property {(workspaceIdentityHash: string) => Array<Record<string, any>>} listActiveTasksByWorkspace
  * @property {(input: Record<string, any>) => Record<string, any>} recordAction
  * @property {(input: Record<string, any>) => Record<string, any>} recordPatchAction
  * @property {(input: Record<string, any>) => Record<string, any>} recordBatch
@@ -253,6 +254,9 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
     selectTask: db.prepare('SELECT * FROM tasks WHERE task_id = ?'),
     selectTaskByIdentity: db.prepare(
       'SELECT * FROM tasks WHERE task_key = ? AND workspace_identity_hash = ? AND base_revision = ?',
+    ),
+    selectActiveTasksByWorkspace: db.prepare(
+      "SELECT * FROM tasks WHERE workspace_identity_hash = ? AND state NOT IN ('accepted', 'abandoned', 'cancelled')",
     ),
     updateTaskCheckpoint: db.prepare(
       'UPDATE tasks SET current_checkpoint = ?, changed_file_manifest_hash = ?, updated_at = ? WHERE task_id = ?',
@@ -440,6 +444,15 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
       return /** @type {Record<string, any> | null} */ (
         statements.selectTaskByIdentity.get(taskKey, workspaceIdentityHash, baseRevision) ?? null
       );
+    },
+
+    /**
+     * Non-terminal tasks in one workspace — the parallel write-scope
+     * intersection check (plan §6: TASK_SCOPE_CONFLICT) reads this set.
+     * @param {string} workspaceIdentityHash
+     */
+    listActiveTasksByWorkspace(workspaceIdentityHash) {
+      return /** @type {Array<Record<string, any>>} */ (statements.selectActiveTasksByWorkspace.all(workspaceIdentityHash));
     },
 
     recordAction(input) {

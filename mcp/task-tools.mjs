@@ -37,12 +37,14 @@ export const R2_TASK_ERROR_CODES = Object.freeze([
   'TASK_SPEC_INVALID',
   'TASK_NOT_FOUND',
   'TASK_CONFLICT',
+  'TASK_SCOPE_CONFLICT',
   'BASE_REVISION_MISMATCH',
   'STALE_CHECKPOINT',
   'STALE_STATE',
   'ACTION_CONFLICT',
   'TASK_SCOPE_DENIED',
   'TASK_CANCELLED',
+  'SEED_ARTIFACT_INVALID',
   'MODEL_UNAVAILABLE',
   'INTERNAL_ERROR',
 ]);
@@ -112,7 +114,53 @@ function seedArtifactViolation(pathSpec, seedPatchPaths) {
   return null;
 }
 
-/** The four M0 tool descriptors advertised through tools/list. */
+/**
+ * Load and hash-verify a seed patch artifact (plan §6 step 6). The patch
+ * file is Codex-controlled input resolved inside the workspace; the
+ * declared artifact_hash is the authorization binding.
+ * @param {string} canonicalRoot @param {{artifact_hash:string, patch_path:string}} seed
+ * @returns {{ok:true, content:string} | {ok:false, message:string}}
+ */
+function loadSeedPatch(canonicalRoot, seed) {
+  const segments = seed.patch_path.split('/').filter((s) => s !== '' && s !== '.');
+  if (segments.some((s) => s === '..') || seed.patch_path.startsWith('/')) {
+    return { ok: false, message: `seed patch_path escapes the workspace: ${seed.patch_path}` };
+  }
+  const absolute = resolve(canonicalRoot, ...segments);
+  let content;
+  try {
+    if (!statSync(absolute).isFile()) throw new Error('not a file');
+    content = readFileSync(absolute, 'utf8');
+  } catch {
+    return { ok: false, message: `seed patch file is not readable: ${seed.patch_path}` };
+  }
+  const actual = `sha256:${createHash('sha256').update(content).digest('hex')}`;
+  if (actual !== seed.artifact_hash) {
+    return { ok: false, message: `seed artifact hash mismatch for ${seed.patch_path}: declared ${seed.artifact_hash}, actual ${actual}` };
+  }
+  return { ok: true, content };
+}
+
+/**
+ * Conservative write-scope overlap test for parallel tasks (plan §6):
+ * compares static glob prefixes; any ambiguity counts as overlap so the
+ * check fails closed (TASK_SCOPE_CONFLICT), never silently allows.
+ * @param {string[]} first @param {string[]} second
+ */
+export function writeScopesOverlap(first, second) {
+  for (const a of first) {
+    for (const b of second) {
+      const pa = staticPrefix(a);
+      const pb = staticPrefix(b);
+      if (pa === '' || pb === '' || pa === pb || pa.startsWith(`${pb}/`) || pb.startsWith(`${pa}/`)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** The task tool descriptors advertised through tools/list. */
 export const TASK_TOOL_SCHEMAS = Object.freeze((() => {
   const createInput = /** @type {Record<string, any>} */ (structuredClone(TASK_SPEC_SCHEMA));
   // Wire input follows plan §4.2: schema_version and spec_revision are
@@ -299,10 +347,46 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory }) {
         return { body: taskFailure(repo.code, repo.message, requestId), isError: true };
       }
 
+      // Plan §6 step 6: seed artifacts are hash-verified before anything
+      // is created; a mismatch fails creation before any side effect.
+      /** @type {Array<{artifact_hash:string, content:string}>} */
+      const seedPatches = [];
+      for (const seed of /** @type {Array<{artifact_hash:string, patch_path:string}>} */ (typed.seed_patches)) {
+        const loaded = loadSeedPatch(repo.canonicalRoot, seed);
+        if (!loaded.ok) {
+          return { body: taskFailure('SEED_ARTIFACT_INVALID', loaded.message, requestId), isError: true };
+        }
+        seedPatches.push({ artifact_hash: seed.artifact_hash, content: loaded.content });
+      }
+
       const taskSpecHash = hashDomain(DOMAIN_TASK_SPEC, typed);
       const workspaceIdentityHash = hashDomain(DOMAIN_WORKSPACE_IDENTITY, {
         canonical_root: repo.canonicalRoot,
       });
+
+      // Parallel write-scope intersection (plan §6): another active task in
+      // the same workspace whose allowed_paths could overlap fails closed.
+      if (typed.allowed_paths.length > 0) {
+        const active = ledger.listActiveTasksByWorkspace(workspaceIdentityHash);
+        for (const other of active) {
+          // Same identity is idempotent replay, handled by createTask below.
+          if (other.task_key === typed.task_key && other.base_revision === typed.base_revision) continue;
+          let otherAllowed = /** @type {string[]} */ ([]);
+          try {
+            otherAllowed = JSON.parse(/** @type {string} */ (other.task_spec_json)).allowed_paths ?? [];
+          } catch { /* unparsable peer spec: treat as no overlap info → conflict below only if paths exist */ }
+          if (otherAllowed.length > 0 && writeScopesOverlap(typed.allowed_paths, otherAllowed)) {
+            return {
+              body: taskFailure(
+                'TASK_SCOPE_CONFLICT',
+                `allowed_paths intersect active task ${other.task_id} (${other.task_key}) in the same workspace`,
+                requestId,
+              ),
+              isError: true,
+            };
+          }
+        }
+      }
       const outcome = ledger.createTask({
         task_id: `task_${randomUUID().replace(/-/g, '')}`,
         task_key: typed.task_key,
@@ -331,6 +415,7 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory }) {
             taskId: outcome.task.task_id,
             canonicalRoot: repo.canonicalRoot,
             baseRevision: typed.base_revision,
+            seedPatches,
           });
           const seal = ledger.sealSnapshot(outcome.task.task_id, clone.snapshotHash);
           if (seal.status === 'conflict') {
@@ -343,8 +428,9 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory }) {
               to: 'failed',
               payload: { clone_rejection: error.reason },
             });
+            const code = error.reason === 'SEED_PATCH_INVALID' ? 'SEED_ARTIFACT_INVALID' : 'TASK_SPEC_INVALID';
             return {
-              body: taskFailure('TASK_SPEC_INVALID', `isolated clone rejected: ${error.reason}`, requestId),
+              body: taskFailure(code, `isolated clone rejected: ${error.reason} — ${error.message}`, requestId),
               isError: true,
             };
           }
