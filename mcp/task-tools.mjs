@@ -29,6 +29,8 @@ import { CloneRejection, createIsolatedClone } from './task-workspace.mjs';
 import { loadCommandPolicy, resolveTaskCommands } from './command-policy.mjs';
 import { ModelTurnError } from './task-model.mjs';
 import { runTurnLoop, commitApprovedPatch, PatchCommitError } from './turn-runner.mjs';
+import { runRegisteredCommand } from './command-runner.mjs';
+import { buildSeatbeltProfile, loadSandboxQualification } from './sandbox-backend.mjs';
 
 export const DOMAIN_TASK_SPEC = 'task-spec';
 export const DOMAIN_WORKSPACE_IDENTITY = 'workspace-identity';
@@ -791,6 +793,23 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory }) {
       const maxTurns = Number.isSafeInteger(input?.max_turns)
         ? Math.min(Math.max(/** @type {number} */ (input.max_turns), 1), 200)
         : 50;
+      // M4 capability gate: the patch_test command executor exists only
+      // while a fresh sandbox qualification matches this host's backend
+      // identity. Unqualified → undefined → commands reject disabled.
+      let commandExecutor;
+      if (spec.profile === 'patch_test') {
+        const qualification = loadSandboxQualification(resolve(tasksDir, '..'));
+        if (qualification.qualified) {
+          commandExecutor = async (/** @type {Record<string, any>} */ invocation) => runRegisteredCommand(/** @type {any} */ ({
+            ...invocation,
+            sandboxProfile: buildSeatbeltProfile({
+              cloneDir: invocation.cloneDir,
+              homeDir: invocation.homeDir,
+              writablePaths: /** @type {string[]} */ (invocation.definition.writable_paths ?? []),
+            }),
+          }));
+        }
+      }
       try {
         const outcome = await runTurnLoop({
           ledger,
@@ -799,6 +818,7 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory }) {
           invokeModel,
           signal: context.signal,
           maxTurnsThisRun: maxTurns,
+          commandExecutor,
         });
         const body = {
           status: 'completed',

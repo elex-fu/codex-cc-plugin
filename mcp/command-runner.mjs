@@ -106,10 +106,11 @@ function sleep(ms) {
  * @param {string} input.commandDefinitionHash
  * @param {string} input.inputCheckpointHash - checkpoint before execution
  * @param {AbortSignal} [input.signal]
+ * @param {string} [input.sandboxProfile] - M4: SBPL profile; when present the command runs under sandbox-exec
  * @returns {Promise<{evidence: Record<string, unknown>, stdout: string, stderr: string, scopeDiff: {changed:string[], created:string[], deleted:string[]}}>}
  */
 export async function runRegisteredCommand({
-  cloneDir, homeDir, commandId, definition, commandDefinitionHash, inputCheckpointHash, signal,
+  cloneDir, homeDir, commandId, definition, commandDefinitionHash, inputCheckpointHash, signal, sandboxProfile,
 }) {
   const argv = /** @type {string[]} */ (definition.argv);
   const executable = resolveExecutable(/** @type {string} */ (argv[0]));
@@ -129,7 +130,11 @@ export async function runRegisteredCommand({
   const before = hashCloneTree(cloneDir);
   const startedAt = Date.now();
 
-  const child = spawn(executable, argv.slice(1), {
+  // M4: with a qualified sandbox the spawn is wrapped preventively; the
+  // detective diff below stays on as the second barrier either way.
+  const spawnCommand = sandboxProfile !== undefined ? 'sandbox-exec' : executable;
+  const spawnArgs = sandboxProfile !== undefined ? ['-p', sandboxProfile, executable, ...argv.slice(1)] : argv.slice(1);
+  const child = spawn(spawnCommand, spawnArgs, {
     cwd,
     env,
     shell: false,
@@ -252,6 +257,7 @@ export async function runRegisteredCommand({
     stdout_truncated: stdoutTruncated,
     stderr_truncated: stderrTruncated,
     residual_processes: residual,
+    sandbox_backend: sandboxProfile !== undefined ? 'sandbox-exec-seatbelt' : null,
   };
   return { evidence, stdout, stderr, scopeDiff };
 }
