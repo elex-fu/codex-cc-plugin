@@ -133,10 +133,10 @@ function normalizeBudget(budgetUsed) {
 /**
  * Read the latest continue_decision journal entry and shape the resume
  * context: coordinator feedback goes into the brief; an approved patch
- * replaces the first prompt with the recorded patch result so the model
- * sees exactly what was committed on its behalf.
+ * returns a prompt payload carrying the recorded patch result so the
+ * model sees exactly what was committed on its behalf.
  * @param {import('./task-ledger.mjs').TaskLedger} ledger @param {string} taskId
- * @returns {{feedback?: string[], promptOverride?: string}}
+ * @returns {{feedback?: string[], promptPayload?: Record<string, unknown>}}
  */
 function resumeContext(ledger, taskId) {
   const decisionEntry = ledger.recentJournal(taskId, 8).find((entry) => entry.kind === 'continue_decision');
@@ -146,11 +146,11 @@ function resumeContext(ledger, taskId) {
     const payload = outer.payload ?? {};
     if (payload.decision === 'approve_test_modification' && payload.patch_result !== undefined) {
       return {
-        promptOverride: JSON.stringify({
+        promptPayload: {
           turn_results: [payload.patch_result],
           approved_control_point: 'test_modification',
           current_checkpoint: payload.checkpoint,
-        }),
+        },
       };
     }
     return { feedback: Array.isArray(payload.feedback) ? payload.feedback : [] };
@@ -285,7 +285,30 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
   }
 
   const resume = resumeContext(ledger, taskId);
-  let prompt = resume.promptOverride ?? buildInitialPrompt(spec, task.current_checkpoint, resume);
+
+  // §2.2: every model invocation is a FRESH, stateless one-shot — context
+  // lives only in the prompt. A bare results/error injection leaves the
+  // model with no idea what the task is (observed live: the model read
+  // the target file on turn 1, then request_scope'd on turn 2 claiming
+  // "no task context received"). Every post-first-turn prompt therefore
+  // re-carries the task brief alongside the payload.
+  const taskBrief = {
+    task_id: taskId,
+    objective: spec.objective,
+    profile: task.profile,
+    read_paths: spec.read_paths,
+    allowed_paths: spec.allowed_paths ?? [],
+    acceptance_criteria: spec.acceptance_criteria,
+    ...(task.profile === 'patch_test' ? { command_ids: spec.command_ids ?? [] } : {}),
+  };
+  /** @param {Record<string, unknown>} payload */
+  function injectPrompt(payload) {
+    return JSON.stringify({ task: taskBrief, ...payload });
+  }
+
+  let prompt = resume.promptPayload
+    ? injectPrompt({ ...resume.promptPayload, note: 'the control point was approved and your patch committed; continue the task per this brief' })
+    : buildInitialPrompt(spec, task.current_checkpoint, resume);
   let turnsThisRun = 0;
 
   for (;;) {
@@ -340,7 +363,7 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
         });
         return stop('failed', { terminal_reason: 'MODEL_OUTPUT_INVALID', malformed_consecutive: malformedConsecutive, malformed_total: malformedTotal });
       }
-      prompt = JSON.stringify({
+      prompt = injectPrompt({
         turn_error: 'MALFORMED_BATCH',
         message: malformedReason,
         malformed_consecutive: malformedConsecutive,
@@ -361,14 +384,14 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
     const existingBatch = ledger.getBatch(taskId, batch.batch_id);
     if (existingBatch) {
       if (existingBatch.request_hash !== requestHash) {
-        prompt = JSON.stringify({
+        prompt = injectPrompt({
           turn_error: 'ACTION_CONFLICT',
           message: `batch_id ${batch.batch_id} was already used with a different payload`,
           current_checkpoint: current.current_checkpoint,
         });
         continue;
       }
-      prompt = JSON.stringify({
+      prompt = injectPrompt({
         turn_results: JSON.parse(/** @type {string} */ (existingBatch.result_json)),
         replayed: true,
         current_checkpoint: existingBatch.resulting_checkpoint,
@@ -378,7 +401,7 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
 
     // --- optimistic concurrency (plan §5.3) ---------------------------
     if (batch.expected_checkpoint !== current.current_checkpoint) {
-      prompt = JSON.stringify({
+      prompt = injectPrompt({
         turn_error: 'STALE_CHECKPOINT',
         message: 'expected_checkpoint does not match; re-issue the batch with the current checkpoint',
         current_checkpoint: current.current_checkpoint,
@@ -392,7 +415,7 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
     // no sibling action can have consumed the pre-patch state.
     const soleActions = batch.actions.filter((/** @type {Record<string,any>} */ a) => SOLE_ACTION_TYPES.has(a.type));
     if (soleActions.length > 0 && batch.actions.length > 1) {
-      prompt = JSON.stringify({
+      prompt = injectPrompt({
         turn_error: 'BATCH_REJECTED',
         message: 'finish, request_scope and apply_patch must each be the sole action of their batch',
         current_checkpoint: current.current_checkpoint,
@@ -451,7 +474,7 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
       actionResults.push({ action_id: action.action_id, ok: true, result: gated.result, result_hash: resultHash });
     }
     if (batchRejected !== null) {
-      prompt = JSON.stringify({
+      prompt = injectPrompt({
         turn_error: 'BATCH_REJECTED',
         message: `action ${batchRejected.action_id} rejected: ${batchRejected.rejection.code} — ${batchRejected.rejection.message}`,
         partial_results: actionResults,
@@ -528,7 +551,7 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
         ? coverage.filter((claim) => claim.evidence_hash === undefined).map((claim) => claim.criterion_id)
         : [];
       if (missing.length > 0 || unbound.length > 0 || missingEvidence.length > 0) {
-        prompt = JSON.stringify({
+        prompt = injectPrompt({
           turn_error: 'FINISH_REJECTED',
           message: 'finish validation failed',
           missing_acceptance_criteria: missing,
@@ -548,7 +571,7 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
         result_payload: { type: 'finish', ...finishAction.arguments },
       });
       if (recorded.status !== 'recorded' && recorded.status !== 'replayed') {
-        prompt = JSON.stringify({ turn_error: recorded.code ?? 'STALE_CHECKPOINT', current_checkpoint: recorded.checkpoint });
+        prompt = injectPrompt({ turn_error: recorded.code ?? 'STALE_CHECKPOINT', current_checkpoint: recorded.checkpoint });
         continue;
       }
       ledger.transitionState(taskId, {
@@ -580,11 +603,11 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
       result_payload: actionResults,
     });
     if (batchRecord.status === 'stale') {
-      prompt = JSON.stringify({ turn_error: 'STALE_CHECKPOINT', current_checkpoint: batchRecord.checkpoint });
+      prompt = injectPrompt({ turn_error: 'STALE_CHECKPOINT', current_checkpoint: batchRecord.checkpoint });
       continue;
     }
     if (batchRecord.status !== 'recorded') {
-      prompt = JSON.stringify({ turn_error: batchRecord.code ?? 'ACTION_CONFLICT', current_checkpoint: current.current_checkpoint });
+      prompt = injectPrompt({ turn_error: batchRecord.code ?? 'ACTION_CONFLICT', current_checkpoint: current.current_checkpoint });
       continue;
     }
     let checkpoint = /** @type {string} */ (batchRecord.checkpoint);
@@ -633,7 +656,7 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
       checkpoint = /** @type {string} */ (recorded.checkpoint);
     }
     persistBudget({ actions: budget.actions + batch.actions.length });
-    prompt = JSON.stringify({ turn_results: actionResults, current_checkpoint: checkpoint });
+    prompt = injectPrompt({ turn_results: actionResults, current_checkpoint: checkpoint });
   }
 }
 
