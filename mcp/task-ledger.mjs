@@ -192,6 +192,7 @@ export function computeCheckpoint(journalTipHash, changedFileManifestHash, taskS
  * @property {(input: Record<string, any>) => Record<string, any>} recordBatch
  * @property {(taskId: string, input: {to:string, from?:string[], terminalReason?:string, kind?:string, payload?:unknown}) => Record<string, any>} transitionState
  * @property {(taskId: string) => {tip_hash:string, seq:number}} journalTip
+ * @property {(taskId: string, snapshotHash: string) => Record<string, any>} sealSnapshot
  * @property {(taskId: string) => boolean} verifyCheckpoint
  * @property {() => number} markInterruptedOnBoot
  * @property {(taskId: string, owner: string) => {acquired:boolean, lease_epoch:number}} acquireLease
@@ -234,6 +235,9 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
     ),
     updateTaskCheckpoint: db.prepare(
       'UPDATE tasks SET current_checkpoint = ?, changed_file_manifest_hash = ?, updated_at = ? WHERE task_id = ?',
+    ),
+    updateTaskSnapshot: db.prepare(
+      'UPDATE tasks SET workspace_snapshot_hash = ?, updated_at = ? WHERE task_id = ? AND workspace_snapshot_hash IS NULL',
     ),
     updateTaskState: db.prepare(
       'UPDATE tasks SET state = ?, terminal_reason = ?, updated_at = ? WHERE task_id = ?',
@@ -457,6 +461,28 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
 
     journalTip(taskId) {
       return readJournalTip(taskId);
+    },
+
+    /**
+     * Bind the isolated-clone snapshot to the task exactly once and advance
+     * the checkpoint (plan §6 step 7). Repeat seals are idempotent no-ops
+     * when the hash matches, conflicts otherwise.
+     * @param {string} taskId @param {string} snapshotHash
+     */
+    sealSnapshot(taskId, snapshotHash) {
+      return inTransaction(() => {
+        const task = /** @type {Record<string, any> | undefined} */ (statements.selectTask.get(taskId));
+        if (!task) throw new TaskLedgerError('TASK_NOT_FOUND', `unknown task: ${taskId}`);
+        if (task.workspace_snapshot_hash !== null) {
+          return task.workspace_snapshot_hash === snapshotHash
+            ? { status: 'existing', checkpoint: task.current_checkpoint }
+            : { status: 'conflict', code: 'TASK_CONFLICT', checkpoint: task.current_checkpoint };
+        }
+        const journal = appendJournal(taskId, 'snapshot_sealed', { workspace_snapshot_hash: snapshotHash });
+        statements.updateTaskSnapshot.run(snapshotHash, iso(), taskId);
+        const checkpoint = advanceCheckpoint(task, journal.entry_hash);
+        return { status: 'sealed', checkpoint };
+      });
     },
 
     /** Independent re-derivation; a mismatch means journal/manifest drift. */

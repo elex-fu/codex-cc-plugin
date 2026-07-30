@@ -31,7 +31,7 @@ function makeGitRepo() {
 function makeContext() {
   const stateRoot = mkdtempSync(join(tmpdir(), 'task-tools-state-'));
   const ledger = openManagedTaskLedger(stateRoot);
-  const handlers = createTaskToolHandlers({ ledger });
+  const handlers = createTaskToolHandlers({ ledger, tasksDir: join(stateRoot, 'tasks') });
   return { ledger, handlers, stateRoot };
 }
 
@@ -78,7 +78,7 @@ test('create → status → cancel → result happy path', skip, () => {
   assert.equal(created.body.status, 'created');
   assert.equal(created.body.state, 'created');
   assert.equal(created.body.next_action, 'run');
-  assert.equal(created.body.workspace_snapshot_hash, null);
+  assert.match(/** @type {string} */ (created.body.workspace_snapshot_hash), /^sha256:[0-9a-f]{64}$/);
   assert.match(/** @type {string} */ (created.body.task_spec_hash), /^sha256:[0-9a-f]{64}$/);
   assert.match(/** @type {string} */ (created.body.current_checkpoint), /^sha256:[0-9a-f]{64}$/);
 
@@ -87,7 +87,7 @@ test('create → status → cancel → result happy path', skip, () => {
   assert.equal(status.isError, false);
   assert.equal(status.body.state, 'created');
   assert.equal(status.body.checkpoint_consistent, true);
-  assert.equal(status.body.journal_seq, 1);
+  assert.equal(status.body.journal_seq, 2); // task_created + snapshot_sealed
 
   const result = handlers.taskResult({ task_id: taskId });
   assert.equal(result.isError, false);
@@ -190,7 +190,7 @@ test('openManagedTaskLedger runs boot recovery for non-terminal tasks', skip, ()
   const repo = makeGitRepo();
   const stateRoot = mkdtempSync(join(tmpdir(), 'task-tools-boot-'));
   const first = openManagedTaskLedger(stateRoot);
-  const handlers = createTaskToolHandlers({ ledger: first });
+  const handlers = createTaskToolHandlers({ ledger: first, tasksDir: join(stateRoot, 'tasks') });
   const created = handlers.createTask(specFor(repo));
   first.close();
 

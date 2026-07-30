@@ -25,6 +25,7 @@ import {
 } from './schema/task-protocol.mjs';
 import { openTaskLedger } from './task-ledger.mjs';
 import { TOOL_RESULT_OUTPUT_SCHEMA } from './tool-result-projection.mjs';
+import { CloneRejection, createIsolatedClone } from './task-workspace.mjs';
 
 export const DOMAIN_TASK_SPEC = 'task-spec';
 export const DOMAIN_WORKSPACE_IDENTITY = 'workspace-identity';
@@ -237,9 +238,9 @@ function taskView(task, extra = {}) {
 /**
  * Handler factory. The ledger is injected so tests never touch process
  * state; the server wires a lazily opened plugin-data ledger.
- * @param {{ledger: import('./task-ledger.mjs').TaskLedger}} deps
+ * @param {{ledger: import('./task-ledger.mjs').TaskLedger, tasksDir: string}} deps
  */
-export function createTaskToolHandlers({ ledger }) {
+export function createTaskToolHandlers({ ledger, tasksDir }) {
   return {
     /** @param {Record<string, unknown>} input */
     createTask(input) {
@@ -297,6 +298,36 @@ export function createTaskToolHandlers({ ledger }) {
           body: taskFailure('TASK_CONFLICT', 'task identity already exists with a different TaskSpec hash', requestId),
           isError: true,
         };
+      }
+      if (outcome.status === 'created') {
+        // Plan §6: the isolated clone is part of task creation. A rejection
+        // (submodule/LFS/symlink/special file) fails the whole creation and
+        // the task record is marked failed with the rejection as evidence.
+        try {
+          const clone = createIsolatedClone({
+            tasksDir,
+            taskId: outcome.task.task_id,
+            canonicalRoot: repo.canonicalRoot,
+            baseRevision: typed.base_revision,
+          });
+          const seal = ledger.sealSnapshot(outcome.task.task_id, clone.snapshotHash);
+          if (seal.status === 'conflict') {
+            return { body: taskFailure('TASK_CONFLICT', 'snapshot seal conflict', requestId), isError: true };
+          }
+          outcome.task = /** @type {Record<string, any>} */ (ledger.getTask(outcome.task.task_id));
+        } catch (error) {
+          if (error instanceof CloneRejection) {
+            ledger.transitionState(outcome.task.task_id, {
+              to: 'failed',
+              payload: { clone_rejection: error.reason },
+            });
+            return {
+              body: taskFailure('TASK_SPEC_INVALID', `isolated clone rejected: ${error.reason}`, requestId),
+              isError: true,
+            };
+          }
+          throw error;
+        }
       }
       return {
         body: {

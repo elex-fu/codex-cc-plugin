@@ -363,7 +363,10 @@ function main() {
     if (!isTaskLedgerSupported()) return null;
     if (!taskToolState) {
       const ledger = openManagedTaskLedger(RUNTIME_STATE.state_root);
-      taskToolState = { ledger, handlers: createTaskToolHandlers({ ledger }) };
+      taskToolState = {
+        ledger,
+        handlers: createTaskToolHandlers({ ledger, tasksDir: resolve(RUNTIME_STATE.state_root, 'tasks') }),
+      };
     }
     return taskToolState.handlers;
   }
