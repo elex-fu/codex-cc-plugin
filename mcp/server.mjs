@@ -28,6 +28,12 @@ import { resolvePublishedReportsRoot } from './qualification-store.mjs';
 import { runQualification } from './qualification-runner.mjs';
 import { authorizeWorkspace, resolveWorkspacePolicy } from './workspace-policy.mjs';
 import { lookPath } from './bin-resolver.mjs';
+import { isTaskLedgerSupported } from './task-ledger.mjs';
+import {
+  TASK_TOOL_SCHEMAS,
+  createTaskToolHandlers,
+  openManagedTaskLedger,
+} from './task-tools.mjs';
 
 /** @typedef {import('./schema/consult-schema.mjs').ConsultInput} ConsultInput */
 /** @typedef {{code?:string,message?:string}} UnknownError */
@@ -347,6 +353,28 @@ function main() {
   let shutdownPromise;
   let exitCode = 0;
 
+  // R2 managed-task tools: capability-gated on node:sqlite (plan §16 —
+  // tools appear only when the ledger backend is qualified). The ledger is
+  // opened lazily so hosts that never use R2 pay nothing, and boot recovery
+  // (non-terminal → interrupted) runs exactly once on first open.
+  /** @type {{ledger: import('./task-ledger.mjs').TaskLedger, handlers: ReturnType<typeof createTaskToolHandlers>} | null} */
+  let taskToolState = null;
+  function taskHandlers() {
+    if (!isTaskLedgerSupported()) return null;
+    if (!taskToolState) {
+      const ledger = openManagedTaskLedger(RUNTIME_STATE.state_root);
+      taskToolState = { ledger, handlers: createTaskToolHandlers({ ledger }) };
+    }
+    return taskToolState.handlers;
+  }
+
+  const TASK_TOOL_HANDLERS = Object.freeze({
+    claude_task_create: 'createTask',
+    claude_task_status: 'taskStatus',
+    claude_task_cancel: 'taskCancel',
+    claude_task_result: 'taskResult',
+  });
+
   /** @param {Record<string,unknown>} response @param {string} [controlKey] */
   function sendResponse(response, controlKey) {
     const promise = writer.send(response);
@@ -373,14 +401,24 @@ function main() {
   async function runData(message, signal) {
     if (message.method === 'tools/list') {
       const gate = await consultCapability(signal);
-      const tools = gate.available
+      const r1Tools = gate.available
         ? [CLAUDE_SETUP_TOOL_SCHEMA, BRIDGE_STATUS_TOOL_SCHEMA, CONSULT_TOOL_SCHEMA]
         : [CLAUDE_SETUP_TOOL_SCHEMA, BRIDGE_STATUS_TOOL_SCHEMA];
+      const tools = isTaskLedgerSupported() ? [...r1Tools, ...TASK_TOOL_SCHEMAS] : r1Tools;
       return { jsonrpc: '2.0', id: message.id, result: { tools } };
     }
     const params = /** @type {Record<string,unknown>} */ (message.params ?? {});
     const call = parseToolCall(params);
     if (!call) return protocolError(message.id, -32602, 'Invalid tool call params');
+    const taskHandlerName = /** @type {Record<string,string>} */ (TASK_TOOL_HANDLERS)[call.name];
+    if (taskHandlerName) {
+      const handlers = taskHandlers();
+      if (!handlers) return protocolError(message.id, -32601, 'tool not found');
+      const outcome = /** @type {(input: Record<string,unknown>) => {body:Record<string,unknown>,isError:boolean}} */ (
+        /** @type {Record<string, unknown>} */ (handlers)[taskHandlerName]
+      )(call.args);
+      return { jsonrpc: '2.0', id: message.id, result: projectToolResult(outcome.body, { isError: outcome.isError }) };
+    }
     if (call.name === 'claude_setup') {
       const outcome = await handleSetup(call.args, { signal });
       return { jsonrpc: '2.0', id: message.id, result: projectToolResult(outcome.body, { isError: outcome.isError }) };
@@ -505,7 +543,7 @@ function main() {
         void sendResponse({ jsonrpc: '2.0', id, result }, key);
         return;
       }
-      if (!call || !['claude_setup', 'claude_consult'].includes(call.name)) {
+      if (!call || ![...Object.keys(TASK_TOOL_HANDLERS), 'claude_setup', 'claude_consult'].includes(call.name)) {
         void sendResponse(protocolError(id, -32601, 'tool not found'));
         return;
       }
@@ -555,6 +593,7 @@ function main() {
         exitCode = 1;
       } finally {
         clearTimeout(deadline);
+        try { taskToolState?.ledger.close(); } catch { /* best-effort close */ }
         lifecycle.close();
       }
       process.exit(exitCode);

@@ -15,6 +15,7 @@ import { resolve } from 'node:path';
 import { deriveCurrentBindings } from '../../mcp/capability-bindings.mjs';
 import { verifyProjectedToolResult } from '../../mcp/tool-result-projection.mjs';
 import { createQualifiedBundle } from '../helpers/qualification-bundle.mjs';
+import { expectedAdvertisedTools } from '../helpers/r2-tools.mjs';
 
 const projectRoot = resolve(import.meta.dirname, '..', '..');
 const tmpRoot = resolve(projectRoot, '.tmp', 'server-lifecycle');
@@ -197,7 +198,7 @@ test('server enforces initialization state and advertises structured status/cons
   client.send({ jsonrpc: '2.0', id: 3, method: 'tools/list', params: {} });
   const listed = await client.waitFor((message) => message.id === 3);
   const names = listed.result.tools.map((tool) => tool.name);
-  assert.deepEqual(names, ['claude_setup', 'claude_bridge_status', 'claude_consult']);
+  assert.deepEqual(names, expectedAdvertisedTools(['claude_setup', 'claude_bridge_status', 'claude_consult']));
   for (const tool of listed.result.tools) {
     assert.deepEqual(tool.outputSchema.required, ['tool_result_schema_version', 'result_hash']);
   }
@@ -371,7 +372,7 @@ test('full setup transaction publishes to the gate state root and unlocks consul
 
   client.send({ jsonrpc: '2.0', id: 61, method: 'tools/list', params: {} });
   const before = await client.waitFor((message) => message.id === 61);
-  assert.deepEqual(before.result.tools.map((tool) => tool.name), ['claude_setup', 'claude_bridge_status']);
+  assert.deepEqual(before.result.tools.map((tool) => tool.name), expectedAdvertisedTools(['claude_setup', 'claude_bridge_status']));
 
   client.send({
     jsonrpc: '2.0', id: 62, method: 'tools/call', params: {
@@ -387,7 +388,7 @@ test('full setup transaction publishes to the gate state root and unlocks consul
 
   client.send({ jsonrpc: '2.0', id: 63, method: 'tools/list', params: {} });
   const afterSetup = await client.waitFor((message) => message.id === 63, 10_000);
-  assert.deepEqual(afterSetup.result.tools.map((tool) => tool.name), ['claude_setup', 'claude_bridge_status', 'claude_consult']);
+  assert.deepEqual(afterSetup.result.tools.map((tool) => tool.name), expectedAdvertisedTools(['claude_setup', 'claude_bridge_status', 'claude_consult']));
 
   client.send({ jsonrpc: '2.0', id: 64, method: 'tools/call', params: {
     name: 'claude_consult', arguments: { task: 'after-setup', workspace_root: workspace, sources: [] },

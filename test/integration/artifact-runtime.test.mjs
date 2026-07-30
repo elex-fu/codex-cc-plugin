@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { createQualifiedBundle } from '../helpers/qualification-bundle.mjs';
+import { expectedAdvertisedTools } from '../helpers/r2-tools.mjs';
 
 const execFileAsync = promisify(execFile);
 const here = dirname(fileURLToPath(import.meta.url));
@@ -160,7 +161,7 @@ test('unpacked server is setup-only and rejects direct consult without reports',
   assert.equal(initialized.result.serverInfo.name, 'claude-delegator');
 
   const listed = await client.request({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
-  assert.deepEqual(listed.result.tools.map((tool) => tool.name), ['claude_setup', 'claude_bridge_status']);
+  assert.deepEqual(listed.result.tools.map((tool) => tool.name), expectedAdvertisedTools(['claude_setup', 'claude_bridge_status']));
 
   const called = await client.request({
     jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'claude_consult', arguments: {} },

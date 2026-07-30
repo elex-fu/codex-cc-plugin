@@ -224,6 +224,21 @@ test('WAL mode and ledger sidecar files are used', skip, () => {
   assert.equal(files.includes('ledger.db'), true);
 });
 
+test('concurrent writers race for the same task identity exactly once', skip, () => {
+  const path = ledgerPath('race');
+  const a = openTaskLedger(path);
+  const b = openTaskLedger(path);
+  // Interleaved creates from two connections: exactly one wins, the other
+  // observes the identity as existing — never a duplicate row.
+  const results = [a, b].map((ledger) => ledger.createTask(taskRecord()));
+  const statuses = results.map((r) => r.status).sort();
+  assert.deepEqual(statuses, ['created', 'existing']);
+  assert.equal(a.findTaskByIdentity('auth-rate-limit-core', SHA_B, 'c'.repeat(40)).task_id,
+    b.findTaskByIdentity('auth-rate-limit-core', SHA_B, 'c'.repeat(40)).task_id);
+  a.close();
+  b.close();
+});
+
 test('unavailable runtime fails closed with a stable code', { skip: supported ? 'runtime supported' : {} }, () => {
   assert.throws(
     () => openTaskLedger(ledgerPath('unavailable')),

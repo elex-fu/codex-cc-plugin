@@ -1,0 +1,389 @@
+/**
+ * R2 managed-task MCP tools (plan §4): create / status / cancel / result.
+ *
+ * M0 scope: validate TaskSpecs, persist them in the task ledger, expose
+ * state and cancellation. No model is invoked, no clone is created — run /
+ * continue arrive with the Turn Protocol milestone. Because M0 creates no
+ * clone, `workspace_snapshot_hash` (plan §6 step 7) stays null until M1;
+ * the field is present from the start so the wire shape never changes.
+ *
+ * Error catalog: plan §13 lives here, NOT in the R1 `errors.mjs` registry —
+ * the R1 registry hash is bound into published S0 qualifications and must
+ * not drift when R2 evolves. Messages never contain source bodies, patches,
+ * prompts or credentials (plan §13).
+ */
+
+import { mkdirSync, realpathSync, statSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { resolve } from 'node:path';
+
+import { hashDomain } from './schema/canonical.mjs';
+import {
+  TASK_SPEC_SCHEMA,
+  validateTaskSpec,
+} from './schema/task-protocol.mjs';
+import { openTaskLedger } from './task-ledger.mjs';
+import { TOOL_RESULT_OUTPUT_SCHEMA } from './tool-result-projection.mjs';
+
+export const DOMAIN_TASK_SPEC = 'task-spec';
+export const DOMAIN_WORKSPACE_IDENTITY = 'workspace-identity';
+
+/** Plan §13 codes the M0 tools can emit, plus lookup failures. */
+export const R2_TASK_ERROR_CODES = Object.freeze([
+  'TASK_SPEC_INVALID',
+  'TASK_NOT_FOUND',
+  'TASK_CONFLICT',
+  'BASE_REVISION_MISMATCH',
+  'STALE_CHECKPOINT',
+  'STALE_STATE',
+  'ACTION_CONFLICT',
+  'TASK_SCOPE_DENIED',
+  'TASK_CANCELLED',
+  'INTERNAL_ERROR',
+]);
+
+/** Repository-relative paths Claude must never reach (plan §6). */
+const PROTECTED_POLICY_FILE = '.codex/claude-tasks.json';
+const PROTECTED_POLICY_DIR = '.codex';
+const PROTECTED_GIT_DIR = '.git';
+
+/**
+ * Static prefix of a glob up to the first wildcard, cut at a path boundary.
+ * @param {string} glob
+ */
+function staticPrefix(glob) {
+  const wildcard = glob.search(/[*?[\]{]/);
+  const head = wildcard === -1 ? glob : glob.slice(0, wildcard);
+  const slash = head.lastIndexOf('/');
+  return slash === -1 ? (head.includes('.') ? head : '') : head.slice(0, slash);
+}
+
+/**
+ * Conservative protected-path check: a path spec is rejected whenever its
+ * static prefix could cover the command policy file, the policy directory
+ * or `.git` (plan §6 — hard rejection, no discipline reliance).
+ * @param {string} pathSpec @returns {string | null} violation reason
+ */
+export function protectedPathViolation(pathSpec) {
+  const prefix = staticPrefix(pathSpec);
+  const candidates = [
+    { protectedPath: PROTECTED_POLICY_FILE, label: 'command policy file' },
+    { protectedPath: PROTECTED_GIT_DIR, label: '.git directory' },
+  ];
+  for (const { protectedPath, label } of candidates) {
+    if (prefix === '' && !pathSpec.includes('/')) {
+      // Top-level glob like `*` or `src` — covers nothing protected unless
+      // it literally is the protected name.
+      if (pathSpec === protectedPath || pathSpec === '*') return `covers ${label}`;
+    }
+    if (
+      protectedPath === prefix
+      || protectedPath.startsWith(`${prefix}/`)
+      || prefix.startsWith(`${protectedPath}/`)
+    ) {
+      return `covers ${label}`;
+    }
+  }
+  // The whole policy directory is off-limits because the policy file lives
+  // inside it and per-file glob reasoning is not auditable.
+  if (prefix === PROTECTED_POLICY_DIR || prefix.startsWith(`${PROTECTED_POLICY_DIR}/`)) {
+    return 'covers command policy directory';
+  }
+  return null;
+}
+
+/**
+ * @param {string} pathSpec
+ * @param {string[]} seedPatchPaths
+ * @returns {string | null}
+ */
+function seedArtifactViolation(pathSpec, seedPatchPaths) {
+  const prefix = staticPrefix(pathSpec);
+  for (const seedPath of seedPatchPaths) {
+    if (seedPath === prefix || seedPath.startsWith(`${prefix}/`)) {
+      return 'covers a seed_patches artifact';
+    }
+  }
+  return null;
+}
+
+/** The four M0 tool descriptors advertised through tools/list. */
+export const TASK_TOOL_SCHEMAS = Object.freeze((() => {
+  const createInput = /** @type {Record<string, any>} */ (structuredClone(TASK_SPEC_SCHEMA));
+  // Wire input follows plan §4.2: schema_version and spec_revision are
+  // server-managed (v1 / monotonic), never caller-supplied.
+  const properties = /** @type {Record<string, unknown>} */ (createInput.properties);
+  delete properties.schema_version;
+  delete properties.spec_revision;
+  createInput.required = createInput.required.filter((/** @type {string} */ key) => key !== 'schema_version' && key !== 'spec_revision');
+  return [
+    Object.freeze({
+      name: 'claude_task_create',
+      description: 'Validate a TaskSpecV1 and create an isolated managed development task (no model use, no clone in M0).',
+      outputSchema: TOOL_RESULT_OUTPUT_SCHEMA,
+      inputSchema: Object.freeze(createInput),
+    }),
+    Object.freeze({
+      name: 'claude_task_status',
+      description: 'Query managed task state, budget use and the current checkpoint.',
+      outputSchema: TOOL_RESULT_OUTPUT_SCHEMA,
+      inputSchema: Object.freeze({
+        type: 'object',
+        properties: { task_id: { type: 'string' } },
+        required: ['task_id'],
+        additionalProperties: false,
+      }),
+    }),
+    Object.freeze({
+      name: 'claude_task_cancel',
+      description: 'Cancel a managed task and reclaim it; cancellation is terminal and never auto-retried.',
+      outputSchema: TOOL_RESULT_OUTPUT_SCHEMA,
+      inputSchema: Object.freeze({
+        type: 'object',
+        properties: {
+          task_id: { type: 'string' },
+          expected_checkpoint: { type: 'string' },
+        },
+        required: ['task_id'],
+        additionalProperties: false,
+      }),
+    }),
+    Object.freeze({
+      name: 'claude_task_result',
+      description: 'Fetch the candidate patch bundle and verification evidence for a managed task.',
+      outputSchema: TOOL_RESULT_OUTPUT_SCHEMA,
+      inputSchema: Object.freeze({
+        type: 'object',
+        properties: { task_id: { type: 'string' } },
+        required: ['task_id'],
+        additionalProperties: false,
+      }),
+    }),
+  ];
+})());
+
+/** @param {string} code @param {string} message @param {string} requestId */
+function taskFailure(code, message, requestId) {
+  if (!R2_TASK_ERROR_CODES.includes(/** @type {any} */ (code))) {
+    throw new Error(`unknown R2 task error code: ${code}`);
+  }
+  return { status: 'failed', request_id: requestId, error: { code, message } };
+}
+
+/**
+ * Verify the workspace is a real git repository containing base_revision
+ * (plan §6 steps 1–2). Fixed argv, no shell, no network.
+ * @param {string} workspaceRoot @param {string} baseRevision
+ * @returns {{ok:true, canonicalRoot:string} | {ok:false, code:string, message:string}}
+ */
+export function verifyWorkspaceRepo(workspaceRoot, baseRevision) {
+  let canonicalRoot;
+  try {
+    canonicalRoot = realpathSync(workspaceRoot);
+    if (!statSync(canonicalRoot).isDirectory()) throw new Error('not a directory');
+    statSync(resolve(canonicalRoot, '.git'));
+  } catch {
+    return { ok: false, code: 'TASK_SPEC_INVALID', message: 'workspace_root is not an existing git repository' };
+  }
+  const probe = spawnSync(
+    'git',
+    ['rev-parse', '--verify', '--quiet', `${baseRevision}^{commit}`],
+    { cwd: canonicalRoot, encoding: 'utf8', timeout: 10_000 },
+  );
+  if (probe.status !== 0) {
+    return { ok: false, code: 'BASE_REVISION_MISMATCH', message: 'base_revision is not a commit in workspace_root' };
+  }
+  return { ok: true, canonicalRoot };
+}
+
+/**
+ * Open the ledger under the plugin state root and run boot recovery once:
+ * every non-terminal task from a previous Bridge process becomes
+ * `interrupted` and waits for an explicit Codex decision (plan §4.1).
+ * @param {string} stateRoot @param {{now?: () => number, bridgeInstanceId?: string}} [options]
+ */
+export function openManagedTaskLedger(stateRoot, options = {}) {
+  const tasksDir = resolve(stateRoot, 'tasks');
+  mkdirSync(tasksDir, { recursive: true });
+  const ledger = openTaskLedger(resolve(tasksDir, 'ledger.db'), options);
+  ledger.markInterruptedOnBoot();
+  return ledger;
+}
+
+/**
+ * @param {Record<string, any>} task @param {Record<string, any>} [extra]
+ */
+function taskView(task, extra = {}) {
+  return {
+    task_id: task.task_id,
+    task_key: task.task_key,
+    spec_revision: task.spec_revision,
+    task_spec_hash: task.task_spec_hash,
+    base_revision: task.base_revision,
+    workspace_identity_hash: task.workspace_identity_hash,
+    workspace_snapshot_hash: task.workspace_snapshot_hash,
+    state: task.state,
+    profile: task.profile,
+    current_checkpoint: task.current_checkpoint,
+    budget_used: JSON.parse(/** @type {string} */ (task.budget_used)),
+    terminal_reason: task.terminal_reason,
+    created_at: task.created_at,
+    updated_at: task.updated_at,
+    ...extra,
+  };
+}
+
+/**
+ * Handler factory. The ledger is injected so tests never touch process
+ * state; the server wires a lazily opened plugin-data ledger.
+ * @param {{ledger: import('./task-ledger.mjs').TaskLedger}} deps
+ */
+export function createTaskToolHandlers({ ledger }) {
+  return {
+    /** @param {Record<string, unknown>} input */
+    createTask(input) {
+      const requestId = randomUUID();
+      if (!input || typeof input !== 'object' || Array.isArray(input)) {
+        return { body: taskFailure('TASK_SPEC_INVALID', 'input must be an object', requestId), isError: true };
+      }
+      if ('schema_version' in input || 'spec_revision' in input) {
+        return { body: taskFailure('TASK_SPEC_INVALID', 'schema_version and spec_revision are server-managed', requestId), isError: true };
+      }
+      const spec = { ...input, schema_version: 1, spec_revision: 1 };
+      const validation = validateTaskSpec(spec);
+      if (!validation.valid) {
+        const reasons = validation.errors.map((e) => `${e.instance_path}: ${e.message}`).join('; ');
+        return { body: taskFailure('TASK_SPEC_INVALID', `TaskSpec validation failed: ${reasons}`, requestId), isError: true };
+      }
+
+      const typed = /** @type {Record<string, any>} */ (spec);
+      const seedPaths = typed.seed_patches.map(/** @param {{patch_path:string}} s */ (s) => s.patch_path);
+      for (const [field, pathSpecs] of [['allowed_paths', typed.allowed_paths], ['read_paths', typed.read_paths]]) {
+        for (const pathSpec of /** @type {string[]} */ (pathSpecs)) {
+          const violation = protectedPathViolation(pathSpec)
+            ?? (field === 'allowed_paths' ? seedArtifactViolation(pathSpec, seedPaths) : null);
+          if (violation) {
+            return {
+              body: taskFailure('TASK_SPEC_INVALID', `${field} entry "${pathSpec}" ${violation}`, requestId),
+              isError: true,
+            };
+          }
+        }
+      }
+
+      const repo = verifyWorkspaceRepo(typed.workspace_root, typed.base_revision);
+      if (!repo.ok) {
+        return { body: taskFailure(repo.code, repo.message, requestId), isError: true };
+      }
+
+      const taskSpecHash = hashDomain(DOMAIN_TASK_SPEC, typed);
+      const workspaceIdentityHash = hashDomain(DOMAIN_WORKSPACE_IDENTITY, {
+        canonical_root: repo.canonicalRoot,
+      });
+      const outcome = ledger.createTask({
+        task_id: `task_${randomUUID().replace(/-/g, '')}`,
+        task_key: typed.task_key,
+        spec_revision: typed.spec_revision,
+        task_spec_hash: taskSpecHash,
+        seed_artifact_hashes: typed.seed_patches.map(/** @param {{artifact_hash:string}} s */ (s) => s.artifact_hash),
+        workspace_identity_hash: workspaceIdentityHash,
+        base_revision: typed.base_revision,
+        profile: typed.profile,
+        expires_at: new Date(Date.now() + typed.budgets.max_wall_time_ms * 4).toISOString(),
+      });
+      if (outcome.status === 'conflict') {
+        return {
+          body: taskFailure('TASK_CONFLICT', 'task identity already exists with a different TaskSpec hash', requestId),
+          isError: true,
+        };
+      }
+      return {
+        body: {
+          status: outcome.status,
+          request_id: requestId,
+          ...taskView(outcome.task, { next_action: 'run' }),
+        },
+        isError: false,
+      };
+    },
+
+    /** @param {Record<string, unknown>} input */
+    taskStatus(input) {
+      const requestId = randomUUID();
+      const taskId = typeof input?.task_id === 'string' ? input.task_id : null;
+      const task = taskId ? ledger.getTask(taskId) : null;
+      if (!task) {
+        return { body: taskFailure('TASK_NOT_FOUND', 'unknown task_id', requestId), isError: true };
+      }
+      const tip = ledger.journalTip(task.task_id);
+      return {
+        body: {
+          status: 'completed',
+          request_id: requestId,
+          ...taskView(task, {
+            journal_seq: tip.seq,
+            checkpoint_consistent: ledger.verifyCheckpoint(task.task_id),
+          }),
+        },
+        isError: false,
+      };
+    },
+
+    /** @param {Record<string, unknown>} input */
+    taskCancel(input) {
+      const requestId = randomUUID();
+      const taskId = typeof input?.task_id === 'string' ? input.task_id : null;
+      const task = taskId ? ledger.getTask(taskId) : null;
+      if (!task) {
+        return { body: taskFailure('TASK_NOT_FOUND', 'unknown task_id', requestId), isError: true };
+      }
+      if (typeof input?.expected_checkpoint === 'string' && input.expected_checkpoint !== task.current_checkpoint) {
+        return {
+          body: taskFailure('STALE_CHECKPOINT', 'expected_checkpoint does not match the current checkpoint', requestId),
+          isError: true,
+        };
+      }
+      if (task.state === 'cancelled') {
+        // Cancel is idempotent: retrying a cancelled task is a no-op, never
+        // an error (plan §13 — TASK_CANCELLED is not auto-retried).
+        return { body: { status: 'completed', request_id: requestId, ...taskView(task) }, isError: false };
+      }
+      const transition = ledger.transitionState(task.task_id, {
+        to: 'cancelled',
+        terminalReason: 'TASK_CANCELLED',
+        payload: { requested_by: 'codex' },
+      });
+      if (transition.status !== 'transitioned') {
+        return {
+          body: taskFailure('STALE_STATE', `task is already terminal: ${transition.state}`, requestId),
+          isError: true,
+        };
+      }
+      return { body: { status: 'completed', request_id: requestId, ...taskView(transition.task) }, isError: false };
+    },
+
+    /** @param {Record<string, unknown>} input */
+    taskResult(input) {
+      const requestId = randomUUID();
+      const taskId = typeof input?.task_id === 'string' ? input.task_id : null;
+      const task = taskId ? ledger.getTask(taskId) : null;
+      if (!task) {
+        return { body: taskFailure('TASK_NOT_FOUND', 'unknown task_id', requestId), isError: true };
+      }
+      const tip = ledger.journalTip(task.task_id);
+      return {
+        body: {
+          status: 'completed',
+          request_id: requestId,
+          ...taskView(task, {
+            journal_hash: tip.tip_hash,
+            // M0: no run loop exists yet, so no candidate artifact can exist.
+            candidate: null,
+          }),
+        },
+        isError: false,
+      };
+    },
+  };
+}

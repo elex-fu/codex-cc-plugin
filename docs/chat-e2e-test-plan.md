@@ -15,7 +15,7 @@
 
 - 当前里程碑：M0（进行中）
 - 执行中的任务：无
-- 最近更新：2026-07-30 M0 任务 1 完成（协议 schema），下一任务：SQLite ledger
+- 最近更新：2026-07-30 M0 任务 2 完成（SQLite ledger），下一任务：create/status/cancel/result 工具
 
 ## 里程碑任务
 
@@ -23,7 +23,8 @@
 
 - [x] TaskSpecV1 / ActionV1 / BatchV1 / ResultBundleV1 JSON Schema（含 spec_revision、seed_patches 字段）
   （`mcp/schema/task-protocol.mjs`，15 项单测通过）
-- [ ] SQLite task/action/checkpoint ledger（唯一约束幂等、transaction 一致性、单 writer lease schema 预留、WAL）
+- [x] SQLite task/action/checkpoint ledger（唯一约束幂等、transaction 一致性、单 writer lease schema 预留、WAL）
+  （`mcp/task-ledger.mjs`，8 项单测通过；含 journal 哈希链与 checkpoint 派生、CAS 状态迁移、崩溃恢复 interrupted）
 - [ ] `claude_task_create` / `claude_task_status` / `claude_task_cancel` / `claude_task_result` 工具（不调用模型、不创建 clone）
 - [ ] interrupted 恢复：Bridge 启动时非终态任务转 interrupted
 - [ ] 验收：并发、崩溃恢复、action/batch 幂等、stale checkpoint 测试通过

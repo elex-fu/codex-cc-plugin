@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { deriveCurrentBindings } from '../../mcp/capability-bindings.mjs';
 import { createQualifiedBundle } from '../helpers/qualification-bundle.mjs';
 import { resolveWorkspacePolicy } from '../../mcp/workspace-policy.mjs';
+import { expectedAdvertisedTools } from '../helpers/r2-tools.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const projectRoot = resolve(here, '..', '..');
@@ -137,7 +138,7 @@ test('server responds to initialize and defaults to setup-only tools/list', asyn
   send(proc, { jsonrpc: '2.0', id: 2, method: 'tools/list' });
   const listRaw = await readLine(proc);
   const list = JSON.parse(listRaw);
-  assert.deepEqual(list.result.tools.map((tool) => tool.name), ['claude_setup', 'claude_bridge_status']);
+  assert.deepEqual(list.result.tools.map((tool) => tool.name), expectedAdvertisedTools(['claude_setup', 'claude_bridge_status']));
 
   proc.kill();
 });

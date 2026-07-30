@@ -1,7 +1,7 @@
 # R2：Codex 调度 Claude 执行确定性开发任务技术方案
 
 > 日期：2026-07-27  
-> 修订：2026-07-30（v2：新增 Turn Protocol、批量动作、checkpoint 精确定义、clone 隔离修正、scope 身份语义、测试修改控制点、seed artifact、interrupted 恢复）  
+> 修订：2026-07-30（v3：闭合 review decision、Turn/Batch 事务、TaskSpec 权限修订、checkpoint genesis、seed 身份、target drift 责任和分档资格绑定）
 > 状态：Proposed  
 > 前置基线：R1 `claude_setup` / `claude_consult` 已在 Codex CLI 0.146.0、Claude Code 2.1.216 实机通过  
 > 目标：Codex 负责设计、拆分、调度和验收；Claude 在隔离副本中完成边界确定的编码、测试与返工  
@@ -35,6 +35,11 @@ R2 不应直接给 Claude 开放宿主工作区的 Bash、Edit、Read 工具。�
 - 任一结果都能绑定到具体 checkpoint、补丁 hash、测试命令 hash 和环境指纹。
 - 超时、取消、崩溃后不残留子进程，也不能把半完成补丁误报为成功。
 - 相同 TaskSpec 和相同基线具有稳定任务身份，重试不会重复应用动作。
+
+本文的“确定性”指 Bridge 执行语义、状态转换、幂等重放和证据链可复现，不承诺
+概率模型逐字输出相同。TaskSpec 必须固定已解析的 Claude model ID、effort 和
+Claude executable identity；同一 action/batch ID 的不同输出由 payload hash 冲突
+检测拦截，模型产生的新合法动作则按 journal 顺序记录。
 
 ### 2.2 非目标
 
@@ -83,7 +88,7 @@ Codex 的职责：
 
 ## 4. MCP 产品接口
 
-R2 对 Codex 暴露六个工具。工具数量保持小而完整，避免把内部动作代理直接暴露给
+R2 对 Codex 暴露七个工具。工具数量保持小而完整，避免把内部动作代理直接暴露给
 Codex。
 
 | 工具 | 用途 | 是否改变主工作区 |
@@ -93,6 +98,7 @@ Codex。
 | `claude_task_status` | 查询状态、预算和最新 checkpoint | 否 |
 | `claude_task_result` | 获取候选补丁与验证证据 | 否 |
 | `claude_task_continue` | 携带 Codex 反馈继续返工 | 否 |
+| `claude_task_decide` | 接受或放弃当前候选工件 | 否 |
 | `claude_task_cancel` | 取消并回收任务进程 | 否 |
 
 不提供 `apply_to_workspace`。候选补丁由 Codex 使用自己的文件能力显式应用。
@@ -103,16 +109,19 @@ Codex。
 stateDiagram-v2
     [*] --> created
     created --> running
+    created --> cancelled
     running --> awaiting_review
     running --> failed
     running --> cancelled
-    running --> blocked
+    running --> blocked: approval/version gate
     running --> interrupted: bridge restart
     awaiting_review --> running: request_changes
     awaiting_review --> accepted: Codex accepts
     awaiting_review --> abandoned: Codex abandons
     failed --> running: retry safe action
+    failed --> cancelled
     blocked --> running: updated authorized input
+    blocked --> cancelled
     interrupted --> running: codex resume
     interrupted --> cancelled
     accepted --> [*]
@@ -120,12 +129,17 @@ stateDiagram-v2
     cancelled --> [*]
 ```
 
-`accepted` 只表示 Codex 接受该候选工件，不表示 Bridge 已修改主工作区。
+`accepted` 只表示 Codex 通过 `claude_task_decide(decision="accept")` 接受该候选
+工件，不表示 Bridge 已修改主工作区。`abandoned` 由同一工具的
+`decision="abandon"` 产生。两种决策都必须携带 `expected_checkpoint` 和
+`candidate_artifact_hash`，只能从 `awaiting_review` 执行，并作为不可变 journal
+事件落盘。
 
-`interrupted` 由 Bridge 启动恢复流程产生：Bridge 进程重启后，所有非终态任务的
-Claude 子进程已成为孤儿，任务统一转为 `interrupted`，由 Codex 显式选择 resume
-（从最后一致 checkpoint 重新进入动作循环）或 cancel。Bridge 不自动续跑，避免
-恢复语义不清时的重复动作。
+`interrupted` 由 Bridge 启动恢复流程产生：Bridge 进程重启后，所有持有过执行
+lease 的非终态任务都先转为 `interrupted`。启动恢复必须先按持久化的进程组标识
+执行存活检查和 TERM→KILL 回收，并记录零残留证据；无法证明回收完成时保持
+`interrupted` 且禁止 resume。回收完成后由 Codex 显式选择 resume（从最后一致
+checkpoint 重新进入动作循环）或 cancel。Bridge 不自动续跑，避免重复动作。
 
 ### 4.2 `claude_task_create`
 
@@ -138,6 +152,11 @@ Claude 子进程已成为孤儿，任务统一转为 `interrupted`，由 Codex �
   "base_revision": "40-char-commit-sha",
   "objective": "Implement per-account login rate limiting.",
   "profile": "patch_test",
+  "model_policy": {
+    "resolved_model_id": "qualified-model-id",
+    "effort": "medium",
+    "claude_executable_identity": "sha256:..."
+  },
   "allowed_paths": [
     "src/auth/**",
     "test/auth/**"
@@ -162,7 +181,8 @@ Claude 子进程已成为孤儿，任务统一转为 `interrupted`，由 Codex �
     "max_patch_bytes": 262144
   },
   "depends_on": [],
-  "seed_patches": []
+  "seed_patches": [],
+  "spec_revision": 1
 }
 ```
 
@@ -184,8 +204,11 @@ Claude 子进程已成为孤儿，任务统一转为 `interrupted`，由 Codex �
 `run` 不是无限后台代理。它最多运行到以下控制点之一：
 
 - Claude 请求需要 Codex 批准的新范围；
-- 候选补丁修改既有测试断言或 `read_paths` 中的测试文件，等待 Codex 批准；
-- 达到预算阈值；
+- 候选补丁修改 `allowed_paths` 中已有测试文件的断言或预期结果，任务进入
+  `blocked`，`blocked_reason="TEST_MODIFICATION_APPROVAL_REQUIRED"`，等待
+  Codex 批准；仅位于 `read_paths` 而不在 `allowed_paths` 的测试文件仍不可修改；
+- 达到预算阈值，进入 `blocked`，`blocked_reason="BUDGET_EXHAUSTED"`，等待 Codex
+  提交预算修订或取消；
 - 产生候选补丁并完成声明的测试；
 - 发生稳定失败；
 - 被取消；
@@ -219,26 +242,58 @@ Codex 返工输入必须结构化：
       "summary": "Successful login does not reset the counter.",
       "artifact_hash": "sha256:..."
     }
-  ],
-  "additional_command_ids": []
+  ]
 }
 ```
 
-反馈不能隐式扩大 allowed paths。需要扩大范围时，Codex 必须创建修订后的 TaskSpec。
-范围修订采用显式版本语义，而不是更换任务身份：
+反馈不能隐式改变任何授权或验收边界。`allowed_paths`、`read_paths`、
+`command_ids`、`budgets`、`acceptance_criteria`、`profile` 或 `model_policy`
+任一变化，都必须由 Codex 提交完整的修订后 TaskSpec。范围修订采用显式版本语义，
+而不是更换任务身份：
 
 - TaskSpec 增加 `spec_revision`（从 1 开始单调递增）；
-- 任务身份 `(task_key, workspace_identity_hash, base_revision)` 保持不变，
-  action journal 延续；
+- 任务身份 `(task_key, workspace_identity_hash, base_revision, seed_set_hash)` 保持
+  不变，action journal 延续；任何 seed 集合变化都必须创建新任务；
 - 每次修订生成新的 `task_spec_hash`，journal 记录一条 `spec_revision` 授权事件，
   包含新旧 spec hash 和 Codex 决策摘要；
 - Claude 在 `blocked` 期间不执行任何动作，直到 Bridge 收到新修订并回到
   `running`。
 
+`claude_task_continue` 还承载控制点决策，但不能承载最终 accept/abandon：
+
+- `decision="request_changes"`：仅从 `awaiting_review` 回到 `running`；
+- `decision="approve_test_change"` / `"reject_test_change"`：处理
+  `blocked_reason="TEST_MODIFICATION_APPROVAL_REQUIRED"`；批准后提交 pending patch，
+  拒绝后删除 pending artifact，并将拒绝原因回注 Claude，两者随后回到 `running`；
+- `decision="resume"`：仅在 `interrupted` 已有零残留进程证据时恢复；
+- `decision="retry"`：仅允许从 `failed` 恢复文档明确标记为 retryable 的动作；
+- `revised_task_spec`：处理 `blocked_reason="SCOPE_APPROVAL_REQUIRED"`、
+  `"BUDGET_EXHAUSTED"`、`"VERSION_DRIFT"` 中可通过新资格/新 spec 恢复的情形，
+  或其他授权、预算、验收边界变化，并执行上述 revision 规则。
+
+### 4.5 `claude_task_decide`
+
+输入：
+
+```json
+{
+  "task_id": "task_...",
+  "expected_checkpoint": "sha256:...",
+  "candidate_artifact_hash": "sha256:...",
+  "decision": "accept",
+  "summary": "Patch and evidence independently verified by Codex."
+}
+```
+
+`decision` 只允许 `accept | abandon`。Bridge 校验 candidate、checkpoint 和当前
+`task_spec_hash` 一致后，写入决策事件并进入对应终态；该工具不接收 patch 内容，
+也不修改主工作区。
+
 ## 5. Claude 内部动作协议
 
-Claude 仍不获得原生工具。每一轮输出一个动作批次（`BatchV1`），批次内为有序
-`ActionV1` 列表。单动作结构：
+Claude 仍不获得原生工具。每一轮只输出一个 `TurnOutputV1`。普通执行轮携带一个
+动作批次（`BatchV1`），批次内为有序 `ActionV1` 列表；完成和范围请求是 turn
+级控制消息，不混入动作批次。单动作结构：
 
 ```json
 {
@@ -263,8 +318,17 @@ Claude 仍不获得原生工具。每一轮输出一个动作批次（`BatchV1`�
 | `search` | 在已授权 read paths 中做固定字符串/受限正则搜索 |
 | `apply_patch` | 校验并原子应用 unified diff |
 | `run_registered_command` | 按 command ID 运行固定命令 |
-| `finish` | 提交完成声明、AC 映射和已知风险 |
-| `request_scope` | 请求 Codex 扩大范围，Bridge 不自动批准 |
+
+`TurnOutputV1` 是以下三种互斥结构之一：
+
+```text
+{kind: "batch", batch: BatchV1}
+{kind: "finish", expected_checkpoint, acceptance_coverage, risks}
+{kind: "request_scope", expected_checkpoint, requested_changes, reason}
+```
+
+`finish` 经 5.5 校验后进入 `awaiting_review`。`request_scope` 只产生
+`blocked_reason="SCOPE_APPROVAL_REQUIRED"`，Bridge 不自动批准。
 
 禁止：
 
@@ -286,22 +350,28 @@ Claude 仍不获得原生工具。每一轮输出一个动作批次（`BatchV1`�
 
 ### 5.2 Checkpoint 定义
 
-checkpoint 同时用作并发控制令牌和证据锚点，必须精确定义，不允许依赖全树重算：
+checkpoint 同时用作并发控制令牌和证据锚点，必须精确定义，不允许依赖全树重算。
+创建任务时先构造 genesis：
 
 ```text
+seed_set_hash = sha256(canonical_ordered_seed_artifact_hashes)
+genesis_hash = sha256(workspace_snapshot_hash || base_revision || seed_set_hash)
+journal_tip_hash[0] = genesis_hash
 checkpoint_hash = sha256(journal_tip_hash || changed_file_manifest_hash || task_spec_hash)
 ```
 
 - `journal_tip_hash`：action journal 最后一条记录的链式 hash；
 - `changed_file_manifest_hash`：自 base revision 以来所有被修改文件
   （路径 + 内容 hash）的规范序列化 hash；
-- 初始 checkpoint 由创建时的 `workspace_snapshot_hash` 派生（见第 6 节）。
+- 初始 `changed_file_manifest_hash` 是 seed 应用完成后的工作树相对
+  `base_revision` 的规范化变更清单 hash；无 seed 时为空清单 hash；
+- 初始 checkpoint 和所有后续 checkpoint 均使用同一公式，不存在特殊分支。
 
 每次 `apply_patch` 只更新 manifest 中受影响的条目，成本与改动大小成正比，
 与仓库大小无关。`expected_checkpoint` 校验、测试证据绑定和结果工件全部
 引用该定义。
 
-### 5.3 批量动作
+### 5.3 批量动作与事务边界
 
 单动作/轮会让真实任务（数十次读取加多次补丁与测试）在预算内无法完成，
 因此一轮输出一个批次：
@@ -318,9 +388,22 @@ checkpoint_hash = sha256(journal_tip_hash || changed_file_manifest_hash || task_
 
 - 批次上限 32 个动作，按序执行；
 - 乐观并发控制在批次级：批次内动作不再携带 `expected_checkpoint`；
-- 任一动作校验失败，整批拒绝，checkpoint 不变；已产生的 read/search
-  结果随拒绝原因一并返回（只读结果无状态副作用，无需回滚）；
-- `apply_patch` 或 `run_registered_command` 失败时，其后的动作不执行；
+- 每个批次只能是以下一种类型：
+  - observation batch：仅含 `read` / `search`；
+  - patch batch：仅含 `apply_patch`；
+  - command batch：恰好一个 `run_registered_command`；
+- Bridge 在执行前完成整批 schema、权限、预算和 checkpoint 静态校验；任一静态
+  校验失败，整批不执行且 checkpoint 不变；
+- observation batch 按序读取同一输入 checkpoint，结果整体写入 journal 后推进
+  checkpoint；
+- patch batch 在临时树中按序 zero-fuzz 应用全部 patch；任一 patch 失败则删除
+  临时树、隔离 clone 和 checkpoint 均不变；全部成功才一次性原子提交文件集合、
+  journal 和 changed-file manifest；
+- patch batch 若触发测试修改控制点，则不提交临时树，而是将待批准 patch 作为
+  hash 绑定的 pending artifact 保存并进入 `blocked`；Codex 批准后 Bridge 先重新
+  校验 `expected_checkpoint`，再原子提交，拒绝时删除 pending artifact；
+- command batch 不与 patch 混合。命令失败不回滚此前已提交的 patch；证据绑定
+  `input_checkpoint_hash`，命令结果落 journal 后产生 `resulting_checkpoint_hash`；
 - `(task_id, batch_id)` 幂等：相同批次重放返回原结果；相同 batch_id、
   不同 payload 返回 `ACTION_CONFLICT`。
 
@@ -330,7 +413,7 @@ Runner（Bridge 内）按以下循环驱动 Claude：
 
 1. 向 Claude resume 注入上一轮批次中每个动作的结构化结果
    （成功数据或带校验原因的拒绝）；
-2. Claude 输出下一批次，或 `finish`，或 `request_scope`；
+2. Claude 输出下一份 `TurnOutputV1`；
 3. Bridge 校验并执行，落盘 journal，推进 checkpoint；
 4. 到达控制点（见 4.3）则暂停并向 Codex 返回。
 
@@ -408,7 +491,8 @@ Bridge 在 TaskSpec 校验时硬编码拒绝以下路径出现在 `allowed_paths
 5. 校验旧内容与当前 checkpoint 一致：严格精确匹配（zero-fuzz），
    禁止 offset/fuzz 应用；context 行任一不匹配则整个 patch 拒绝；
 6. 在临时副本完整应用，逐字节比对预期结果；
-7. 运行语法级快速检查；
+7. 运行 Bridge 内部、不执行项目代码的编码与文本结构检查；语言工具或项目脚本只能
+   通过 `patch_test` 的 registered command 执行；
 8. 原子替换隔离 clone 中的目标文件；
 9. 生成新 checkpoint、diff hash 和 changed-file manifest。
 
@@ -463,14 +547,16 @@ Bridge 在 TaskSpec 校验时硬编码拒绝以下路径出现在 `allowed_paths
 - HOME 指向任务私有目录。
 - 过滤凭据和代理环境变量。
 - 整个进程组受超时、取消和输出上限管理。
-- 命令执行绑定 `checkpoint_hash + command_definition_hash + environment_hash`。
+- 命令执行绑定
+  `input_checkpoint_hash + command_definition_hash + environment_hash`。
 
 测试证据：
 
 ```json
 {
   "command_id": "auth-unit",
-  "checkpoint_hash": "sha256:...",
+  "input_checkpoint_hash": "sha256:...",
+  "resulting_checkpoint_hash": "sha256:...",
   "command_definition_hash": "sha256:...",
   "exit_code": 0,
   "duration_ms": 8421,
@@ -546,6 +632,8 @@ Bridge 不负责跨任务自动合并。依赖任务通过 `seed_patches` 链式
   已 accepted 的 candidate artifact；
 - clone 创建后、snapshot 计算前按序应用，每个 seed 的 artifact hash 记录
   进 journal 并参与初始 checkpoint 派生；
+- `seed_set_hash` 是有序 seed artifact hash 列表的规范化 hash，并参与 task identity；
+  `workspace_snapshot_hash` 是 seed 应用后全树 snapshot hash；
 - seed 应用失败返回 `SEED_ARTIFACT_INVALID`，任务创建失败；
 - `seed_patches` 依赖补丁事务能力，随 M2 启用。
 
@@ -580,12 +668,17 @@ Codex 必须：
 4. 重新运行必要测试。
 5. 检查路径范围、无关改动和安全影响。
 6. 决定：
-   - `accept`；
    - `request_changes`；
-   - `abandon`。
-7. 接受后由 Codex 写入目标工作区，并在目标环境再次验证。
+   - `abandon`；
+   - 进入目标工作区验证。
+7. 进入验证时，Codex 先确认目标 revision 未漂移，再写入目标工作区并复测；通过后
+   调用 `claude_task_decide(decision="accept")`，失败则恢复目标工作区并
+   `request_changes` 或 `abandon`。
 
-目标工作区已漂移时返回 `TARGET_DIVERGED`，不能自动做三方合并。
+目标工作区漂移由 Codex 在第 3、7 步执行本地 revision/diff 前置检查时检测；Bridge
+既不读取也不修改目标 checkout，因此不声称返回该错误。Codex 检测到漂移后必须停止
+应用，基于新 revision 创建 repair task，不能自动做三方合并。该事件记为 Codex
+调度结果 `TARGET_DIVERGED`，不属于 Bridge MCP 错误面。
 
 ## 12. 数据模型
 
@@ -600,7 +693,10 @@ parent_task_id?
 seed_artifact_hashes?
 workspace_identity_hash
 base_revision
+seed_set_hash
+workspace_snapshot_hash
 state
+blocked_reason?
 profile
 current_checkpoint
 claude_session_id?
@@ -615,6 +711,7 @@ terminal_reason?
 
 ```text
 task_id
+batch_id
 action_id
 request_hash
 expected_checkpoint
@@ -623,6 +720,23 @@ resulting_checkpoint
 state
 started_at / finished_at
 ```
+
+### 12.3 BatchRecord
+
+```text
+task_id
+batch_id
+batch_type
+request_hash
+expected_checkpoint
+result_hash
+resulting_checkpoint
+state
+started_at / finished_at
+```
+
+`BatchRecord` 的 `(task_id, batch_id)` 唯一约束实现批次重放幂等；ActionRecord
+记录批次内逐动作证据，但事务提交和 checkpoint 推进以 BatchRecord 为边界。
 
 持久层首选 SQLite：
 
@@ -651,7 +765,6 @@ started_at / finished_at
 | `TEST_FAILED` | 带证据 request_changes |
 | `TEST_RESULT_UNKNOWN` | 重新运行测试 |
 | `BUDGET_EXHAUSTED` | Codex 决定追加预算或终止 |
-| `TARGET_DIVERGED` | 基于新 revision 创建 repair task |
 | `TASK_CANCELLED` | 不自动重试 |
 | `TASK_SCOPE_CONFLICT` | 调整任务拆分，使并行任务写路径不相交 |
 | `SEED_ARTIFACT_INVALID` | 确认上游 artifact 状态后重建任务 |
@@ -667,18 +780,18 @@ turn feedback 回注给 Claude（见 5.4），不直接作为 MCP 错误返回 C
 
 ### M0：协议和账本
 
-- TaskSpecV1、ActionV1、ResultBundleV1 schema；
-- SQLite task/action/checkpoint ledger；
-- create/status/cancel/result 工具；
+- TaskSpecV1、TurnOutputV1、BatchV1、ActionV1、ResultBundleV1 schema；
+- SQLite task/batch/action/checkpoint ledger；
+- create/status/cancel/result/decide 工具及状态转换；
 - 不调用模型、不创建 clone。
 
-验收：并发、崩溃恢复、action 幂等和 stale checkpoint 测试通过。
+验收：并发、崩溃恢复、batch/action 幂等和 stale checkpoint 测试通过。
 
 ### M1：`plan_only`
 
 - 隔离 clone（`--no-local`、snapshot hash、受保护路径校验）；
 - read/search 动作；
-- Turn Protocol 驱动循环：批次执行、结果回注、malformed 纠错、
+- run/continue 工具和 Turn Protocol 驱动循环：批次执行、结果回注、malformed 纠错、
   finish 强制校验；
 - budget、cancel、interrupted 恢复；
 - Codex result bundle。
@@ -726,16 +839,16 @@ turn feedback 回注给 Claude（见 5.4），不直接作为 MCP 错误返回 C
 | 类别 | 必测 |
 |---|---|
 | Schema | 缺字段、额外字段、预算、enum、Unicode 和大小边界 |
-| Task ledger | 幂等、CAS、lease、崩溃恢复、终态不可复活 |
+| Task ledger | 幂等、CAS、lease、崩溃恢复、终态不可复活、accept/abandon 前置状态与 artifact 绑定 |
 | Snapshot | dirty tree、symlink、hard link、submodule、LFS、revision 漂移、clone object store 共享（验证 `--no-local`） |
 | Read/search | allowlist、路径逃逸、结果预算、敏感路径 |
 | Patch | 越界、重复文件、binary、mode、partial apply、checkpoint drift |
 | Command | 未注册命令、argv 注入、cwd 逃逸、env 泄漏、超时和取消 |
 | Policy | allowed/read paths 命中策略文件、`.git`、插件目录一律拒绝 |
-| Control point | 测试断言修改触发暂停批准、scope 修订版本链 |
+| Control point | 测试断言修改进入明确 blocked reason、批准/拒绝、scope/command/budget/AC/profile 修订版本链 |
 | Sandbox | HOME、网络、socket、父/孙进程、后台守护进程 |
 | Model | malformed action、未知 action、重复 action、伪造 checkpoint |
-| Turn protocol | malformed 连续/累计上限、批次部分失败回滚、批次重放幂等、finish AC 缺漏 |
+| Turn protocol | malformed 连续/累计上限、三类批次互斥、patch 批次原子回滚、command 不与 patch 混合、批次重放幂等、finish AC 缺漏 |
 | Host | CLI/Desktop 工具发现、status 并发、cancel、shutdown |
 | E2E | implement、test、request_changes、accept、target diverged |
 
@@ -751,15 +864,16 @@ turn feedback 回注给 Claude（见 5.4），不直接作为 MCP 错误返回 C
 ## 16. 发布和回滚
 
 - R1 `claude_consult` 保持独立，不受 R2 状态影响。
-- R2 工具按 capability gate 动态出现。
-- 每个能力档位绑定：
-  - plugin artifact hash；
-  - Claude executable identity；
-  - TaskSpec/Action schema hash；
-  - command policy hash；
-  - SandboxBackend identity；
-  - Host identity。
-- 任一绑定漂移时隐藏写入/执行工具，已有任务变为 `blocked_version_drift`。
+- status/result/cancel/continue/decide 等控制工具对已有任务保持可发现，确保失败、
+  漂移和回滚时仍可检查或终止；`claude_task_create` 可选 profile 及
+  `claude_task_run` 的具体动作能力由 capability gate 动态收窄。
+- 所有能力档位共同绑定 plugin artifact、Claude executable、TaskSpec/Turn/Action
+  schema 和 Host identity；
+- `patch_only` 额外绑定 clone backend、patch parser 和 artifact schema identity；
+- `patch_test` 再额外绑定 command policy hash 和 SandboxBackend identity；
+- 任一与当前档位相关的绑定漂移时，禁止对应写入/执行动作和新建该 profile 的任务；
+  控制工具保持可用，已有任务统一进入 `blocked`，并设置
+  `blocked_reason="VERSION_DRIFT"`。
 - 插件回滚不删除任务工件；旧 schema 只读可导出，不能继续执行。
 - 清理由显式 TTL job 完成，禁止猜测 Claude session 路径后递归删除。
 
@@ -770,6 +884,7 @@ turn feedback 回注给 Claude（见 5.4），不直接作为 MCP 错误返回 C
 - Codex 能拆任务；
 - Claude 能在独立 clone 中读取和生成候选补丁；
 - Codex 能查看 diff、要求返工、接受或放弃；
+- Codex 通过 `claude_task_decide` 记录接受或放弃决策；
 - 不运行项目代码；
 - 不自动写入主工作区。
 
@@ -790,8 +905,8 @@ turn feedback 回注给 Claude（见 5.4），不直接作为 MCP 错误返回 C
 6. Claude 在同一 task 上返工。
 7. 注册测试通过，任务进入 `awaiting_review`。
 8. Codex 检查候选 patch，在验证副本复测。
-9. Codex 显式应用到目标工作区。
-10. Codex 目标环境复测通过并接受任务。
+9. Codex 确认目标 revision 未漂移后，显式应用到目标工作区。
+10. Codex 目标环境复测通过，并调用 `claude_task_decide(decision="accept")`。
 11. 全程确认：
     - Bridge 未直接修改主工作区；
     - 无未授权路径访问；
@@ -800,6 +915,8 @@ turn feedback 回注给 Claude（见 5.4），不直接作为 MCP 错误返回 C
     - 无残留进程；
     - 测试断言修改触发过控制点暂停并由 Codex 批准；
     - Bridge 重启后任务可安全恢复或终止；
+    - 模拟目标 revision 漂移时由 Codex 停止应用并创建 repair task，Bridge 不误报
+      自己检测过目标工作区；
     - 任务费用和耗时在预算内；
     - 所有状态和工件可由 hash 独立验证。
 

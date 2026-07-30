@@ -27,19 +27,24 @@
  * absence fails closed instead of degrading to a weaker store.
  */
 
-import { createRequire } from 'node:module';
-
 import { canonicalJson, hashDomain } from './schema/canonical.mjs';
 
-const require = createRequire(import.meta.url);
+/**
+ * Optional capability load: `node:sqlite` is unavailable below Node 22.5.
+ * A literal dynamic import keeps the module packageable (the artifact
+ * builder forbids CommonJS-style loading) while the try/catch makes absence
+ * fail closed instead of crashing the whole server at import time.
+ * @type {typeof import('node:sqlite') | null}
+ */
+let sqlite = null;
+try {
+  sqlite = await import('node:sqlite');
+} catch {
+  sqlite = null;
+}
 
 /** @type {typeof import('node:sqlite').DatabaseSync | null} */
-let DatabaseSync = null;
-try {
-  ({ DatabaseSync } = /** @type {any} */ (require('node:sqlite')));
-} catch {
-  DatabaseSync = null;
-}
+const DatabaseSync = sqlite?.DatabaseSync ?? null;
 
 /** Hash domains local to the ledger (see task-protocol.mjs precedent). */
 export const DOMAIN_TASK_JOURNAL_ENTRY = 'task-journal-entry';
