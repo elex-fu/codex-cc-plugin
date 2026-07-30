@@ -71,6 +71,41 @@ const PROFILE_GATE_TYPES = Object.freeze({
 });
 
 /**
+ * The exact action contract for a profile, as one string per action
+ * shape. Shared by the first-turn brief and every later injection: the
+ * model is stateless, and a contract shown only on turn 1 is forgotten
+ * by turn 2 (observed live: invented {path, content} patch arguments
+ * and a made-up format enum value two turns later).
+ * @param {string} profile @param {string[]} [commandIds]
+ * @returns {string[]}
+ */
+function actionContract(profile, commandIds = []) {
+  const lines = [
+    'reply with exactly one JSON object (BatchV1), no prose:',
+    '{"schema_version":1,"task_id":"<task_id>","batch_id":"bat_<unique>","expected_checkpoint":"<current_checkpoint>","actions":[...]}',
+    'every action needs "action_id":"act_<unique>", "reason" and "schema_version":1',
+    '{"type":"read","arguments":{"path","line_start?","line_end?"}}',
+    '{"type":"search","arguments":{"query","is_regex"?,"paths"?,"max_results?"}}',
+    '{"type":"finish","arguments":{"summary","acceptance_coverage":[{"criterion_id","evidence_hash"}],"known_risks":[]}} as the sole action of its batch;',
+    'finish coverage must name every acceptance criterion and bind each claim to the evidence_hash of a prior action result',
+  ];
+  if (profile !== 'plan_only') {
+    lines.push(
+      '{"type":"apply_patch","arguments":{"format":"unified_diff","patch":"<unified diff>"}} as the sole action of its batch;',
+      'patch targets must stay inside allowed_paths, match current file content exactly (zero-fuzz) and contain no binary/mode/submodule changes;',
+      'modifying an existing test file pauses the task for coordinator approval (control point)',
+    );
+  }
+  if (profile === 'patch_test') {
+    lines.push(
+      '{"type":"run_registered_command","arguments":{"command_id":"<id>"}} as the sole action of its batch;',
+      `registered command_ids for this task: ${JSON.stringify(commandIds)}. Only these ids are accepted`,
+    );
+  }
+  return lines;
+}
+
+/**
  * The protocol brief injected as the first turn's prompt. Deliberately
  * explicit: Claude sees no tool list, only this contract.
  * @param {Record<string, any>} spec @param {string} checkpoint
@@ -79,28 +114,8 @@ const PROFILE_GATE_TYPES = Object.freeze({
 export function buildInitialPrompt(spec, checkpoint, resume = {}) {
   const lines = [
     'You are executing a managed development task. You have NO native tools.',
-    'Each turn, reply with exactly one JSON object (BatchV1), no prose:',
-    '{"schema_version":1,"task_id":"<task_id>","batch_id":"bat_<unique>","expected_checkpoint":"<checkpoint>","actions":[...]}.',
-    'Allowed actions this milestone: {"type":"read","arguments":{"path","line_start?","line_end?"}} and',
-    '{"type":"search","arguments":{"query","is_regex"?,"paths"?,"max_results?"}}; finish with',
-    '{"type":"finish","arguments":{"summary","acceptance_coverage":[{"criterion_id","evidence_hash"}],"known_risks":[]}} as the sole action.',
-    'Every action needs "action_id":"act_<unique>", "reason" and "schema_version":1.',
-    'finish coverage must name every acceptance criterion and bind each claim to the evidence_hash of a prior action result.',
-  ];
-  if (spec.profile !== 'plan_only') {
-    lines.push(
-      '{"type":"apply_patch","arguments":{"patch":"<unified diff>"}} is enabled and must be the sole action of its batch;',
-      'patch targets must stay inside allowed_paths, match current file content exactly (zero-fuzz) and contain no binary/mode/submodule changes.',
-      'Modifying an existing test file pauses the task for coordinator approval (control point).',
-    );
-  }
-  if (spec.profile === 'patch_test') {
-    lines.push(
-      '{"type":"run_registered_command","arguments":{"command_id":"<id>"}} runs a pre-registered command as the sole action of its batch;',
-      `registered command_ids for this task: ${JSON.stringify(spec.command_ids ?? [])}. Only these ids are accepted.`,
-    );
-  }
-  lines.push(
+    'Each turn, reply with exactly one BatchV1 JSON object:',
+    ...actionContract(spec.profile, spec.command_ids ?? []),
     '',
     `task_id: ${spec.__task_id}`,
     `objective: ${spec.objective}`,
@@ -108,7 +123,7 @@ export function buildInitialPrompt(spec, checkpoint, resume = {}) {
     `allowed_paths: ${JSON.stringify(spec.allowed_paths ?? [])}`,
     `acceptance_criteria: ${JSON.stringify(spec.acceptance_criteria)}`,
     `current_checkpoint: ${checkpoint}`,
-  );
+  ];
   if (Array.isArray(resume.feedback) && resume.feedback.length > 0) {
     lines.push('', 'coordinator feedback (request_changes) — address every point before finishing:');
     for (const item of resume.feedback) lines.push(`- ${item}`);
@@ -299,7 +314,7 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
     read_paths: spec.read_paths,
     allowed_paths: spec.allowed_paths ?? [],
     acceptance_criteria: spec.acceptance_criteria,
-    ...(task.profile === 'patch_test' ? { command_ids: spec.command_ids ?? [] } : {}),
+    action_contract: actionContract(task.profile, /** @type {string[]} */ (spec.command_ids ?? [])),
   };
   /** @param {Record<string, unknown>} payload */
   function injectPrompt(payload) {
