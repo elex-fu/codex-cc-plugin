@@ -13,7 +13,7 @@
  * prompts or credentials (plan §13).
  */
 
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
@@ -26,6 +26,7 @@ import {
 import { openTaskLedger } from './task-ledger.mjs';
 import { TOOL_RESULT_OUTPUT_SCHEMA } from './tool-result-projection.mjs';
 import { CloneRejection, createIsolatedClone } from './task-workspace.mjs';
+import { loadCommandPolicy, resolveTaskCommands } from './command-policy.mjs';
 import { ModelTurnError } from './task-model.mjs';
 import { runTurnLoop, commitApprovedPatch, PatchCommitError } from './turn-runner.mjs';
 
@@ -381,6 +382,23 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory }) {
         canonical_root: repo.canonicalRoot,
       });
 
+      // Plan §8: command_ids resolve against the workspace command policy
+      // at creation; the resolved definitions freeze as a task artifact
+      // and the policy hash binds into the journal.
+      /** @type {{policyHash:string, resolved:Array<{command_id:string, definition:Record<string, any>, command_definition_hash:string}>} | null} */
+      let commandBinding = null;
+      if (typed.command_ids.length > 0) {
+        const policy = loadCommandPolicy(repo.canonicalRoot);
+        if (!policy.ok) {
+          return { body: taskFailure(policy.code, policy.message, requestId), isError: true };
+        }
+        const resolution = resolveTaskCommands(policy.policy, typed.command_ids);
+        if ('error' in resolution) {
+          return { body: taskFailure('TASK_SPEC_INVALID', resolution.error, requestId), isError: true };
+        }
+        commandBinding = { policyHash: policy.policyHash, resolved: resolution.resolved };
+      }
+
       // Parallel write-scope intersection (plan §6): another active task in
       // the same workspace whose allowed_paths could overlap fails closed.
       if (typed.allowed_paths.length > 0) {
@@ -437,6 +455,19 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory }) {
           const seal = ledger.sealSnapshot(outcome.task.task_id, clone.snapshotHash);
           if (seal.status === 'conflict') {
             return { body: taskFailure('TASK_CONFLICT', 'snapshot seal conflict', requestId), isError: true };
+          }
+          if (commandBinding !== null) {
+            const artifactsDir = join(tasksDir, outcome.task.task_id, 'artifacts');
+            mkdirSync(artifactsDir, { recursive: true });
+            writeFileSync(
+              join(artifactsDir, 'resolved-commands.json'),
+              JSON.stringify({ policy_hash: commandBinding.policyHash, commands: commandBinding.resolved }, null, 2),
+              'utf8',
+            );
+            ledger.sealCommandPolicy(outcome.task.task_id, {
+              policy_hash: commandBinding.policyHash,
+              resolved: commandBinding.resolved,
+            });
           }
           outcome.task = /** @type {Record<string, any>} */ (ledger.getTask(outcome.task.task_id));
         } catch (error) {
@@ -840,6 +871,20 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory }) {
         const candidatePatchPath = join(tasksDir, task.task_id, 'artifacts', 'candidate.patch');
         const manifestPath = join(tasksDir, task.task_id, 'artifacts', 'manifest.json');
         const patchText = existsSync(candidatePatchPath) ? readFileSync(candidatePatchPath, 'utf8') : '';
+        // §8 test evidence: each recorded command action contributes its
+        // evidence with the resulting checkpoint filled from the ledger row.
+        const testEvidence = ledger.listActions(task.task_id)
+          .map((action) => {
+            try {
+              const payload = JSON.parse(/** @type {string} */ (action.result_json));
+              return payload?.type === 'run_registered_command'
+                ? { ...payload.evidence, resulting_checkpoint_hash: action.resulting_checkpoint }
+                : null;
+            } catch {
+              return null;
+            }
+          })
+          .filter((entry) => entry !== null);
         candidate = {
           artifact_type: 'candidate_patch_v1',
           task_id: task.task_id,
@@ -852,6 +897,7 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory }) {
           patch_hash: `sha256:${createHash('sha256').update(patchText).digest('hex')}`,
           changed_file_manifest: existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, 'utf8')) : {},
           changed_file_manifest_hash: task.changed_file_manifest_hash,
+          test_evidence: testEvidence,
           summary: finish.summary,
           acceptance_coverage: finish.acceptance_coverage,
           known_risks: finish.known_risks,

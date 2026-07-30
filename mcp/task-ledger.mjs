@@ -191,12 +191,14 @@ export function computeCheckpoint(journalTipHash, changedFileManifestHash, taskS
  * @property {(workspaceIdentityHash: string) => Array<Record<string, any>>} listActiveTasksByWorkspace
  * @property {(input: Record<string, any>) => Record<string, any>} recordAction
  * @property {(input: Record<string, any>) => Record<string, any>} recordPatchAction
+ * @property {(input: Record<string, any>) => Record<string, any>} recordCommandAction
  * @property {(input: Record<string, any>) => Record<string, any>} recordBatch
  * @property {(taskId: string, input: {to:string, from?:string[], terminalReason?:string, kind?:string, payload?:unknown}) => Record<string, any>} transitionState
  * @property {(taskId: string) => {tip_hash:string, seq:number}} journalTip
  * @property {(taskId: string, revision: {spec_revision:number, task_spec_hash:string, task_spec:unknown}) => Record<string, any>} reviseTaskSpec
  * @property {(taskId: string, limit?: number) => Array<Record<string, any>>} recentJournal
  * @property {(taskId: string, snapshotHash: string) => Record<string, any>} sealSnapshot
+ * @property {(taskId: string, binding: {policy_hash:string, resolved:Array<{command_id:string, command_definition_hash:string}>}) => Record<string, any>} sealCommandPolicy
  * @property {(taskId: string) => boolean} verifyCheckpoint
  * @property {(taskId: string, budgetUsed: Record<string, unknown>) => void} updateBudgetUsed
  * @property {(taskId: string) => Set<string>} listActionResultHashes
@@ -532,6 +534,47 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
       });
     },
 
+    /**
+     * Record a run_registered_command action and swap the changed-file
+     * manifest (writable_paths effects) in one transaction — the command
+     * analogue of recordPatchAction (plan §8 evidence binding).
+     * @param {Record<string, any>} input
+     */
+    recordCommandAction(input) {
+      return inTransaction(() => {
+        const taskId = input.task_id;
+        const task = /** @type {Record<string, any> | undefined} */ (statements.selectTask.get(taskId));
+        if (!task) throw new TaskLedgerError('TASK_NOT_FOUND', `unknown task: ${taskId}`);
+        const existing = /** @type {Record<string, any> | undefined} */ (statements.selectAction.get(taskId, input.action_id));
+        if (existing) {
+          return existing.request_hash === input.request_hash
+            ? { status: 'replayed', record: existing, checkpoint: task.current_checkpoint }
+            : { status: 'conflict', code: 'ACTION_CONFLICT', record: existing, checkpoint: task.current_checkpoint };
+        }
+        if (task.current_checkpoint !== input.expected_checkpoint) {
+          return { status: 'stale', code: 'STALE_CHECKPOINT', checkpoint: task.current_checkpoint };
+        }
+        const timestamp = iso();
+        const journal = appendJournal(taskId, 'command_executed', {
+          action_id: input.action_id,
+          request_hash: input.request_hash,
+          result_hash: input.result_hash ?? null,
+          command_id: input.command_id,
+          command_definition_hash: input.command_definition_hash,
+          environment_hash: input.environment_hash,
+          exit_code: input.exit_code,
+          changed_file_manifest_hash: input.changed_file_manifest_hash,
+          changed_files: input.changed_files ?? [],
+        });
+        const checkpoint = advanceCheckpoint(task, journal.entry_hash, input.changed_file_manifest_hash);
+        statements.insertAction.run(taskId, input.action_id, input.request_hash, input.expected_checkpoint,
+          input.result_hash ?? null,
+          input.result_payload !== undefined ? canonicalJson(input.result_payload) : null,
+          checkpoint, 'completed', timestamp, timestamp);
+        return { status: 'recorded', record: statements.selectAction.get(taskId, input.action_id), checkpoint };
+      });
+    },
+
     transitionState(taskId, { to, from, terminalReason, kind = 'state_transition', payload = {} }) {
       if (!TASK_STATES.includes(/** @type {any} */ (to))) {
         throw new TaskLedgerError('INVALID_TRANSITION', `unknown target state: ${to}`);
@@ -623,6 +666,29 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
         }
         const journal = appendJournal(taskId, 'snapshot_sealed', { workspace_snapshot_hash: snapshotHash });
         statements.updateTaskSnapshot.run(snapshotHash, iso(), taskId);
+        const checkpoint = advanceCheckpoint(task, journal.entry_hash);
+        return { status: 'sealed', checkpoint };
+      });
+    },
+
+    /**
+     * Bind the resolved command policy to the task exactly once (plan §8):
+     * the policy file hash and every command_definition_hash are
+     * journaled and the checkpoint advances.
+     * @param {string} taskId
+     * @param {{policy_hash:string, resolved:Array<{command_id:string, command_definition_hash:string}>}} binding
+     */
+    sealCommandPolicy(taskId, binding) {
+      return inTransaction(() => {
+        const task = /** @type {Record<string, any> | undefined} */ (statements.selectTask.get(taskId));
+        if (!task) throw new TaskLedgerError('TASK_NOT_FOUND', `unknown task: ${taskId}`);
+        const journal = appendJournal(taskId, 'commands_resolved', {
+          policy_hash: binding.policy_hash,
+          commands: binding.resolved.map((entry) => ({
+            command_id: entry.command_id,
+            command_definition_hash: entry.command_definition_hash,
+          })),
+        });
         const checkpoint = advanceCheckpoint(task, journal.entry_hash);
         return { status: 'sealed', checkpoint };
       });

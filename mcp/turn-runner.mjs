@@ -34,7 +34,7 @@ import { dirname, join } from 'node:path';
 import { executeGatedAction, isTestFilePath, isPathAuthorized } from './action-gate.mjs';
 import { applyPatchTransaction } from './patch-transaction.mjs';
 import { renderCumulativePatch } from './task-workspace.mjs';
-import { validateBatch } from './schema/task-protocol.mjs';
+import { validateBatch, validateAction } from './schema/task-protocol.mjs';
 import { hashDomain } from './schema/canonical.mjs';
 import { TaskLedgerError, DOMAIN_TASK_CHANGED_MANIFEST } from './task-ledger.mjs';
 
@@ -61,7 +61,7 @@ export const TURN_OUTCOMES = Object.freeze([
 const LOOP_CONTROL_TYPES = new Set(['finish', 'request_scope']);
 
 /** Actions that must be the sole action of their batch (§5.3 atomicity). */
-const SOLE_ACTION_TYPES = new Set(['finish', 'request_scope', 'apply_patch']);
+const SOLE_ACTION_TYPES = new Set(['finish', 'request_scope', 'apply_patch', 'run_registered_command']);
 
 /** Action types the gate may execute per profile (M2: patch profiles gain apply_patch). */
 const PROFILE_GATE_TYPES = Object.freeze({
@@ -92,6 +92,12 @@ export function buildInitialPrompt(spec, checkpoint, resume = {}) {
       '{"type":"apply_patch","arguments":{"patch":"<unified diff>"}} is enabled and must be the sole action of its batch;',
       'patch targets must stay inside allowed_paths, match current file content exactly (zero-fuzz) and contain no binary/mode/submodule changes.',
       'Modifying an existing test file pauses the task for coordinator approval (control point).',
+    );
+  }
+  if (spec.profile === 'patch_test') {
+    lines.push(
+      '{"type":"run_registered_command","arguments":{"command_id":"<id>"}} runs a pre-registered command as the sole action of its batch;',
+      `registered command_ids for this task: ${JSON.stringify(spec.command_ids ?? [])}. Only these ids are accepted.`,
     );
   }
   lines.push(
@@ -162,9 +168,10 @@ function resumeContext(ledger, taskId) {
  * @param {(turn: {prompt:string, turnIndex:number, signal?:AbortSignal}) => Promise<string | {text:string, usage?:Record<string, number | null>}>} input.invokeModel
  * @param {AbortSignal} [input.signal]
  * @param {number} [input.maxTurnsThisRun] - run-tool invocation cap, distinct from the spec budget
+ * @param {(inv: {cloneDir:string, homeDir:string, commandId:string, definition:Record<string, any>, commandDefinitionHash:string, inputCheckpointHash:string, signal?:AbortSignal}) => Promise<{evidence:Record<string, any>, stdout:string, stderr:string, scopeDiff:{changed:string[], created:string[], deleted:string[]}}>} [input.commandExecutor] - M3; patch_test only. Absent → run_registered_command is disabled (M4 qualifies the backend).
  * @returns {Promise<{outcome:string, state:string, detail:Record<string, unknown>}>}
  */
-export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal, maxTurnsThisRun = 50 }) {
+export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal, maxTurnsThisRun = 50, commandExecutor }) {
   const taskId = /** @type {string} */ (task.task_id);
   const spec = JSON.parse(/** @type {string} */ (task.task_spec_json));
   spec.__task_id = taskId;
@@ -189,6 +196,82 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
     existingChangedFiles: Object.keys(changedManifest),
     isTestFile: isTestFilePath,
   };
+
+  /** Persist the manifest artifact and return its domain hash. */
+  function commitManifest() {
+    writeFileSync(manifestPath, JSON.stringify(changedManifest), 'utf8');
+    const entries = Object.keys(changedManifest).sort().map((path) => ({ path, content_hash: changedManifest[path] }));
+    return hashDomain(DOMAIN_TASK_CHANGED_MANIFEST, entries);
+  }
+
+  /** @param {string[]} paths */
+  function rehashIntoManifest(paths) {
+    for (const path of paths) {
+      changedManifest[path] = `sha256:${createHash('sha256').update(readFileSync(join(cloneDir, path))).digest('hex')}`;
+    }
+  }
+
+  /**
+   * M3 command path: validate, authorize against the frozen definitions
+   * and execute through the injected backend. Manifest updates reflect
+   * only writable_paths effects — the executor has already fail-closed
+   * on any out-of-scope byte.
+   * @param {Record<string, any>} action
+   * @returns {Promise<{ok:true, result:Record<string, unknown>, commit:Record<string, unknown>} | {ok:false, rejection:{code:string,message:string}}>}
+   */
+  async function executeCommandAction(action) {
+    if (task.profile !== 'patch_test' || typeof commandExecutor !== 'function') {
+      return { ok: false, rejection: { code: 'ACTION_TYPE_DISABLED', message: 'run_registered_command is not enabled on this bridge (backend unqualified)' } };
+    }
+    const validation = validateAction(action);
+    if (!validation.valid) {
+      return { ok: false, rejection: { code: 'ACTION_INVALID', message: validation.errors.map((e) => `${e.instance_path}: ${e.message}`).join('; ') } };
+    }
+    const commandId = /** @type {string} */ (action.arguments.command_id);
+    if (!/** @type {string[]} */ (spec.command_ids).includes(commandId)) {
+      return { ok: false, rejection: { code: 'COMMAND_NOT_REGISTERED', message: `command_id is not in this task's command_ids: ${commandId}` } };
+    }
+    const resolvedPath = join(artifactsDir, 'resolved-commands.json');
+    const resolved = existsSync(resolvedPath)
+      ? /** @type {Array<{command_id:string, definition:Record<string, any>, command_definition_hash:string}>} */ (JSON.parse(readFileSync(resolvedPath, 'utf8')).commands)
+      : [];
+    const entry = resolved.find((candidate) => candidate.command_id === commandId);
+    if (!entry) {
+      return { ok: false, rejection: { code: 'COMMAND_NOT_REGISTERED', message: `no frozen definition for command_id: ${commandId}` } };
+    }
+    const executed = await commandExecutor({
+      cloneDir,
+      homeDir: join(artifactsDir, 'home'),
+      commandId,
+      definition: entry.definition,
+      commandDefinitionHash: entry.command_definition_hash,
+      inputCheckpointHash: /** @type {string} */ (/** @type {Record<string, any>} */ (ledger.getTask(taskId)).current_checkpoint),
+      signal,
+    });
+    for (const path of executed.scopeDiff.deleted) delete changedManifest[path];
+    rehashIntoManifest([...executed.scopeDiff.changed, ...executed.scopeDiff.created]);
+    const manifestHash = commitManifest();
+    const result = {
+      type: 'run_registered_command',
+      command_id: commandId,
+      evidence: executed.evidence,
+      stdout: executed.stdout,
+      stderr: executed.stderr,
+    };
+    return {
+      ok: true,
+      result,
+      commit: {
+        manifest_hash: manifestHash,
+        command_id: commandId,
+        command_definition_hash: entry.command_definition_hash,
+        environment_hash: executed.evidence.environment_hash,
+        exit_code: executed.evidence.exit_code,
+        changed_files: [...executed.scopeDiff.changed, ...executed.scopeDiff.created, ...executed.scopeDiff.deleted],
+      },
+    };
+  }
+
 
   /** @param {Record<string, unknown>} detail @param {string} outcome */
   function stop(outcome, detail) {
@@ -326,6 +409,37 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
     let batchRejected = null;
     for (const action of batch.actions) {
       if (LOOP_CONTROL_TYPES.has(action.type)) continue;
+      if (action.type === 'run_registered_command') {
+        try {
+          const commandOutcome = await executeCommandAction(action);
+          if (!commandOutcome.ok) {
+            batchRejected = { action_id: action.action_id, rejection: commandOutcome.rejection };
+            actionResults.push({ action_id: action.action_id, ok: false, rejection: commandOutcome.rejection });
+            break;
+          }
+          const resultHash = hashDomain(DOMAIN_TURN_ACTION_RESULT, { action_id: action.action_id, result: commandOutcome.result });
+          actionResults.push({ action_id: action.action_id, ok: true, result: commandOutcome.result, result_hash: resultHash, command_commit: commandOutcome.commit });
+        } catch (error) {
+          const named = /** @type {{name?:string, code?:string, message?:string}} */ (error);
+          if (named?.name === 'CommandExecutionError') {
+            if (named.code === 'TASK_CANCELLED') throw error;
+            if (named.code === 'COMMAND_SCOPE_VIOLATION') {
+              // Fail-closed: out-of-scope writes are journaled as the
+              // terminal reason; the result is never committed (§8).
+              ledger.transitionState(taskId, {
+                to: 'failed',
+                payload: { terminal_reason: 'COMMAND_SCOPE_VIOLATION', message: named.message },
+              });
+              return stop('failed', { terminal_reason: 'COMMAND_SCOPE_VIOLATION', message: named.message });
+            }
+            batchRejected = { action_id: action.action_id, rejection: { code: /** @type {string} */ (named.code), message: /** @type {string} */ (named.message) } };
+            actionResults.push({ action_id: action.action_id, ok: false, rejection: { code: named.code, message: named.message } });
+            break;
+          }
+          throw error;
+        }
+        continue;
+      }
       const gated = executeGatedAction({ cloneDir, readPaths, action, enabledTypes: gateTypes, patchContext });
       if (!gated.ok) {
         batchRejected = { action_id: action.action_id, rejection: gated.rejection };
@@ -477,6 +591,7 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
     for (const [index, action] of batch.actions.entries()) {
       const result = /** @type {Record<string, any>} */ (actionResults[index]);
       const patchCommit = /** @type {{manifest_hash:string, patch_hash:string, changed_files:string[]} | undefined} */ (result.patch_commit);
+      const commandCommit = /** @type {{manifest_hash:string, command_id:string, command_definition_hash:string, environment_hash:string, exit_code:number, changed_files:string[]} | undefined} */ (result.command_commit);
       const recorded = patchCommit !== undefined
         ? ledger.recordPatchAction({
           task_id: taskId,
@@ -489,14 +604,29 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
           changed_file_manifest_hash: patchCommit.manifest_hash,
           changed_files: patchCommit.changed_files,
         })
-        : ledger.recordAction({
-          task_id: taskId,
-          action_id: action.action_id,
-          request_hash: hashDomain(DOMAIN_TURN_BATCH_REQUEST, action),
-          expected_checkpoint: checkpoint,
-          result_hash: /** @type {string} */ (result.result_hash),
-          result_payload: result.result,
-        });
+        : commandCommit !== undefined
+          ? ledger.recordCommandAction({
+            task_id: taskId,
+            action_id: action.action_id,
+            request_hash: hashDomain(DOMAIN_TURN_BATCH_REQUEST, action),
+            expected_checkpoint: checkpoint,
+            result_hash: /** @type {string} */ (result.result_hash),
+            result_payload: result.result,
+            command_id: commandCommit.command_id,
+            command_definition_hash: commandCommit.command_definition_hash,
+            environment_hash: commandCommit.environment_hash,
+            exit_code: commandCommit.exit_code,
+            changed_file_manifest_hash: commandCommit.manifest_hash,
+            changed_files: commandCommit.changed_files,
+          })
+          : ledger.recordAction({
+            task_id: taskId,
+            action_id: action.action_id,
+            request_hash: hashDomain(DOMAIN_TURN_BATCH_REQUEST, action),
+            expected_checkpoint: checkpoint,
+            result_hash: /** @type {string} */ (result.result_hash),
+            result_payload: result.result,
+          });
       if (recorded.status !== 'recorded' && recorded.status !== 'replayed') {
         throw new TaskLedgerError('STALE_CHECKPOINT', `action commit lost checkpoint race: ${action.action_id}`);
       }
