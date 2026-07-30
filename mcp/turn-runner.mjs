@@ -74,8 +74,9 @@ const PROFILE_GATE_TYPES = Object.freeze({
  * The protocol brief injected as the first turn's prompt. Deliberately
  * explicit: Claude sees no tool list, only this contract.
  * @param {Record<string, any>} spec @param {string} checkpoint
+ * @param {{feedback?: string[]}} [resume] - latest continue_decision payload
  */
-export function buildInitialPrompt(spec, checkpoint) {
+export function buildInitialPrompt(spec, checkpoint, resume = {}) {
   const lines = [
     'You are executing a managed development task. You have NO native tools.',
     'Each turn, reply with exactly one JSON object (BatchV1), no prose:',
@@ -102,6 +103,10 @@ export function buildInitialPrompt(spec, checkpoint) {
     `acceptance_criteria: ${JSON.stringify(spec.acceptance_criteria)}`,
     `current_checkpoint: ${checkpoint}`,
   );
+  if (Array.isArray(resume.feedback) && resume.feedback.length > 0) {
+    lines.push('', 'coordinator feedback (request_changes) — address every point before finishing:');
+    for (const item of resume.feedback) lines.push(`- ${item}`);
+  }
   return lines.join('\n');
 }
 
@@ -117,6 +122,35 @@ function normalizeBudget(budgetUsed) {
     cost_usd: Number(budgetUsed.cost_usd ?? 0),
     wall_time_ms: Number(budgetUsed.wall_time_ms ?? 0),
   };
+}
+
+/**
+ * Read the latest continue_decision journal entry and shape the resume
+ * context: coordinator feedback goes into the brief; an approved patch
+ * replaces the first prompt with the recorded patch result so the model
+ * sees exactly what was committed on its behalf.
+ * @param {import('./task-ledger.mjs').TaskLedger} ledger @param {string} taskId
+ * @returns {{feedback?: string[], promptOverride?: string}}
+ */
+function resumeContext(ledger, taskId) {
+  const decisionEntry = ledger.recentJournal(taskId, 8).find((entry) => entry.kind === 'continue_decision');
+  if (!decisionEntry) return {};
+  try {
+    const outer = JSON.parse(/** @type {string} */ (decisionEntry.payload_json));
+    const payload = outer.payload ?? {};
+    if (payload.decision === 'approve_test_modification' && payload.patch_result !== undefined) {
+      return {
+        promptOverride: JSON.stringify({
+          turn_results: [payload.patch_result],
+          approved_control_point: 'test_modification',
+          current_checkpoint: payload.checkpoint,
+        }),
+      };
+    }
+    return { feedback: Array.isArray(payload.feedback) ? payload.feedback : [] };
+  } catch {
+    return {};
+  }
 }
 
 /**
@@ -167,7 +201,8 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
     ledger.updateBudgetUsed(taskId, budget);
   }
 
-  let prompt = buildInitialPrompt(spec, task.current_checkpoint);
+  const resume = resumeContext(ledger, taskId);
+  let prompt = resume.promptOverride ?? buildInitialPrompt(spec, task.current_checkpoint, resume);
   let turnsThisRun = 0;
 
   for (;;) {
@@ -470,4 +505,133 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
     persistBudget({ actions: budget.actions + batch.actions.length });
     prompt = JSON.stringify({ turn_results: actionResults, current_checkpoint: checkpoint });
   }
+}
+
+/** Approval-flow commit failure with a stable R2 error code. */
+export class PatchCommitError extends Error {
+  /** @param {string} code @param {string} message */
+  constructor(code, message) {
+    super(message);
+    this.name = 'PatchCommitError';
+    this.code = code;
+  }
+}
+
+/**
+ * Commit a previously blocked (§4.3 test-modification) patch batch after
+ * Codex approval. Runs the same gate plan + atomic transaction + ledger
+ * commit as the live loop, minus the control point: approval IS the
+ * control point resolution. Nothing here trusts the persisted batch
+ * beyond bytes — it is re-validated, re-planned and committed under the
+ * CURRENT checkpoint, so any drift since the block fails closed.
+ * @param {object} input
+ * @param {import('./task-ledger.mjs').TaskLedger} input.ledger
+ * @param {Record<string, any>} input.task - ledger row
+ * @param {string} input.cloneDir
+ * @param {Record<string, any>} input.batch - the persisted pending BatchV1
+ * @returns {{checkpoint:string, changed_files:string[], patch_hash:string, action_result:Record<string, unknown>}}
+ */
+export function commitApprovedPatch({ ledger, task, cloneDir, batch }) {
+  const taskId = /** @type {string} */ (task.task_id);
+  const spec = JSON.parse(/** @type {string} */ (task.task_spec_json));
+  const validation = validateBatch(batch);
+  if (!validation.valid) {
+    throw new PatchCommitError('ACTION_INVALID', `pending batch no longer validates: ${validation.errors.map((e) => e.message).join('; ')}`);
+  }
+  if (batch.task_id !== taskId || batch.actions.length !== 1 || batch.actions[0].type !== 'apply_patch') {
+    throw new PatchCommitError('ACTION_INVALID', 'pending batch must be a sole apply_patch action for this task');
+  }
+  const artifactsDir = join(dirname(cloneDir), 'artifacts');
+  mkdirSync(artifactsDir, { recursive: true });
+  const manifestPath = join(artifactsDir, 'manifest.json');
+  /** @type {Record<string, string>} */
+  const changedManifest = existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, 'utf8')) : {};
+  const allowedPaths = /** @type {string[]} */ (spec.allowed_paths ?? []);
+  const patchAction = /** @type {Record<string, any>} */ (batch.actions[0]);
+  const gated = executeGatedAction({
+    cloneDir,
+    readPaths: /** @type {string[]} */ (spec.read_paths),
+    action: patchAction,
+    enabledTypes: new Set(['apply_patch']),
+    patchContext: {
+      allowedPaths,
+      maxPatchBytes: Number(spec.budgets.max_patch_bytes),
+      maxChangedFiles: Number(spec.budgets.max_changed_files),
+      existingChangedFiles: Object.keys(changedManifest),
+      isTestFile: () => false, // approval already resolved the control point
+    },
+  });
+  if (!gated.ok) {
+    throw new PatchCommitError(gated.rejection.code, gated.rejection.message);
+  }
+  const plan = /** @type {{files: import('./patch-transaction.mjs').FilePatch[], testFilesTouched: string[]}} */ (gated.plan);
+  const applied = applyPatchTransaction({
+    cloneDir,
+    files: plan.files,
+    authorizePath: (/** @type {string} */ path) => isPathAuthorized(path, allowedPaths),
+    isTestFile: isTestFilePath,
+    workDir: join(artifactsDir, 'tmp'),
+  });
+  for (const path of applied.deletedFiles) delete changedManifest[path];
+  for (const path of applied.changedFiles) {
+    if (applied.deletedFiles.includes(path)) continue;
+    changedManifest[path] = `sha256:${createHash('sha256').update(readFileSync(join(cloneDir, path))).digest('hex')}`;
+  }
+  writeFileSync(manifestPath, JSON.stringify(changedManifest), 'utf8');
+  const manifestEntries = Object.keys(changedManifest).sort().map((path) => ({ path, content_hash: changedManifest[path] }));
+  const manifestHash = hashDomain(DOMAIN_TASK_CHANGED_MANIFEST, manifestEntries);
+  mkdirSync(join(artifactsDir, 'patches'), { recursive: true });
+  writeFileSync(join(artifactsDir, 'patches', `${patchAction.action_id}.patch`), /** @type {string} */ (patchAction.arguments.patch), 'utf8');
+  const candidatePatch = renderCumulativePatch(cloneDir, /** @type {string} */ (spec.base_revision));
+  writeFileSync(join(artifactsDir, 'candidate.patch'), candidatePatch, 'utf8');
+  const patchHash = `sha256:${createHash('sha256').update(candidatePatch).digest('hex')}`;
+
+  const finalPayload = {
+    .../** @type {Record<string, unknown>} */ (gated.result),
+    patch_hash: patchHash,
+    changed_file_manifest_hash: manifestHash,
+  };
+  const actionResult = {
+    action_id: patchAction.action_id,
+    ok: true,
+    result: finalPayload,
+    result_hash: hashDomain(DOMAIN_TURN_ACTION_RESULT, { action_id: patchAction.action_id, result: finalPayload }),
+  };
+  // The pending batch carries the checkpoint from BEFORE the blocked
+  // transition, but blocking itself journaled (and advanced) the
+  // checkpoint. The dry-run above re-validated the patch against the
+  // current tree, so the commit binds to the CURRENT checkpoint; any
+  // concurrent drift still fails closed inside recordBatch.
+  const currentCheckpoint = /** @type {string} */ (/** @type {Record<string, any>} */ (ledger.getTask(taskId)).current_checkpoint);
+  const batchRecord = ledger.recordBatch({
+    task_id: taskId,
+    batch_id: batch.batch_id,
+    request_hash: hashDomain(DOMAIN_TURN_BATCH_REQUEST, batch),
+    expected_checkpoint: currentCheckpoint,
+    result_hash: hashDomain(DOMAIN_TURN_BATCH_RESULT, [actionResult]),
+    result_payload: [actionResult],
+  });
+  if (batchRecord.status !== 'recorded') {
+    throw new PatchCommitError(batchRecord.code ?? 'STALE_CHECKPOINT', `approved patch lost the checkpoint race: ${batchRecord.status}`);
+  }
+  const recorded = ledger.recordPatchAction({
+    task_id: taskId,
+    action_id: patchAction.action_id,
+    request_hash: hashDomain(DOMAIN_TURN_BATCH_REQUEST, patchAction),
+    expected_checkpoint: /** @type {string} */ (batchRecord.checkpoint),
+    result_hash: actionResult.result_hash,
+    result_payload: finalPayload,
+    patch_hash: patchHash,
+    changed_file_manifest_hash: manifestHash,
+    changed_files: applied.changedFiles,
+  });
+  if (recorded.status !== 'recorded' && recorded.status !== 'replayed') {
+    throw new PatchCommitError(recorded.code ?? 'STALE_CHECKPOINT', `approved patch action commit failed: ${recorded.status}`);
+  }
+  return {
+    checkpoint: /** @type {string} */ (recorded.checkpoint),
+    changed_files: applied.changedFiles,
+    patch_hash: patchHash,
+    action_result: actionResult,
+  };
 }

@@ -387,6 +387,7 @@ function main() {
     claude_task_status: 'taskStatus',
     claude_task_cancel: 'taskCancel',
     claude_task_run: 'runTask',
+    claude_task_continue: 'continueTask',
     claude_task_result: 'taskResult',
   });
 

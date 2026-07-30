@@ -13,7 +13,7 @@
  * prompts or credentials (plan §13).
  */
 
-import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
@@ -27,7 +27,7 @@ import { openTaskLedger } from './task-ledger.mjs';
 import { TOOL_RESULT_OUTPUT_SCHEMA } from './tool-result-projection.mjs';
 import { CloneRejection, createIsolatedClone } from './task-workspace.mjs';
 import { ModelTurnError } from './task-model.mjs';
-import { runTurnLoop } from './turn-runner.mjs';
+import { runTurnLoop, commitApprovedPatch, PatchCommitError } from './turn-runner.mjs';
 
 export const DOMAIN_TASK_SPEC = 'task-spec';
 export const DOMAIN_WORKSPACE_IDENTITY = 'workspace-identity';
@@ -213,6 +213,23 @@ export const TASK_TOOL_SCHEMAS = Object.freeze((() => {
           max_turns: { type: 'integer', minimum: 1, maximum: 200 },
         },
         required: ['task_id'],
+        additionalProperties: false,
+      }),
+    }),
+    Object.freeze({
+      name: 'claude_task_continue',
+      description: 'Resolve a control point: request_changes with feedback (and optional spec revision), approve a blocked test-file modification, or approve a scope widening. Resumes the task to running.',
+      outputSchema: TOOL_RESULT_OUTPUT_SCHEMA,
+      inputSchema: Object.freeze({
+        type: 'object',
+        properties: {
+          task_id: { type: 'string' },
+          expected_checkpoint: { type: 'string' },
+          decision: { type: 'string', enum: ['request_changes', 'approve_test_modification', 'approve_scope'] },
+          feedback: { type: 'array', items: { type: 'string', minLength: 1 }, maxItems: 16 },
+          revised_spec: { type: 'object' },
+        },
+        required: ['task_id', 'decision'],
         additionalProperties: false,
       }),
     }),
@@ -500,6 +517,186 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory }) {
         };
       }
       return { body: { status: 'completed', request_id: requestId, ...taskView(transition.task) }, isError: false };
+    },
+
+    /**
+     * Control-point resolution (plan §4.3): request_changes resumes with
+     * coordinator feedback and an optional spec revision; the two approve_*
+     * decisions resolve blocked tasks. Every path re-validates fail-closed
+     * and journals a continue_decision the resume prompt is built from.
+     * @param {Record<string, unknown>} input
+     */
+    continueTask(input) {
+      const requestId = randomUUID();
+      const taskId = typeof input?.task_id === 'string' ? input.task_id : null;
+      const task = taskId ? ledger.getTask(taskId) : null;
+      if (!task) {
+        return { body: taskFailure('TASK_NOT_FOUND', 'unknown task_id', requestId), isError: true };
+      }
+      const id = /** @type {string} */ (task.task_id);
+      if (typeof input?.expected_checkpoint === 'string' && input.expected_checkpoint !== task.current_checkpoint) {
+        return {
+          body: taskFailure('STALE_CHECKPOINT', 'expected_checkpoint does not match the current checkpoint', requestId),
+          isError: true,
+        };
+      }
+      const decision = typeof input?.decision === 'string' ? input.decision : '';
+      if (!['request_changes', 'approve_test_modification', 'approve_scope'].includes(decision)) {
+        return { body: taskFailure('TASK_SPEC_INVALID', `unknown decision: ${decision}`, requestId), isError: true };
+      }
+      const feedback = Array.isArray(input?.feedback)
+        ? input.feedback.filter((item) => typeof item === 'string' && item.length > 0).slice(0, 16)
+        : [];
+
+      // --- optional spec revision (request_changes / approve_scope) ----
+      const currentSpec = JSON.parse(/** @type {string} */ (task.task_spec_json));
+      /** @type {{spec: Record<string, any>, hash: string} | null} */
+      let revised = null;
+      if (input?.revised_spec !== undefined) {
+        if (!input.revised_spec || typeof input.revised_spec !== 'object' || Array.isArray(input.revised_spec)) {
+          return { body: taskFailure('TASK_SPEC_INVALID', 'revised_spec must be an object', requestId), isError: true };
+        }
+        if ('schema_version' in input.revised_spec || 'spec_revision' in input.revised_spec) {
+          return { body: taskFailure('TASK_SPEC_INVALID', 'schema_version and spec_revision are server-managed', requestId), isError: true };
+        }
+        const spec = { ...input.revised_spec, schema_version: 1, spec_revision: Number(task.spec_revision) + 1 };
+        const validation = validateTaskSpec(spec);
+        if (!validation.valid) {
+          const reasons = validation.errors.map((e) => `${e.instance_path}: ${e.message}`).join('; ');
+          return { body: taskFailure('TASK_SPEC_INVALID', `revised TaskSpec validation failed: ${reasons}`, requestId), isError: true };
+        }
+        // Identity and seed binding are immutable across revisions: a new
+        // identity is a new task, and seeds are already applied + sealed.
+        for (const field of ['task_key', 'workspace_root', 'base_revision', 'profile', 'seed_patches']) {
+          if (JSON.stringify(/** @type {Record<string, any>} */ (spec)[field]) !== JSON.stringify(currentSpec[field])) {
+            return { body: taskFailure('TASK_SPEC_INVALID', `${field} is immutable across spec revisions`, requestId), isError: true };
+          }
+        }
+        const typed = /** @type {Record<string, any>} */ (spec);
+        for (const pathSpec of [...typed.allowed_paths, ...typed.read_paths]) {
+          const violation = protectedPathViolation(pathSpec);
+          if (violation) {
+            return { body: taskFailure('TASK_SPEC_INVALID', `revised path "${pathSpec}" ${violation}`, requestId), isError: true };
+          }
+        }
+        // The revised write scope must not collide with other active tasks.
+        const workspaceIdentityHash = /** @type {string} */ (task.workspace_identity_hash);
+        for (const other of ledger.listActiveTasksByWorkspace(workspaceIdentityHash)) {
+          if (other.task_id === id) continue;
+          let otherAllowed = /** @type {string[]} */ ([]);
+          try {
+            otherAllowed = JSON.parse(/** @type {string} */ (other.task_spec_json)).allowed_paths ?? [];
+          } catch { /* no overlap info */ }
+          if (typed.allowed_paths.length > 0 && otherAllowed.length > 0 && writeScopesOverlap(typed.allowed_paths, otherAllowed)) {
+            return {
+              body: taskFailure('TASK_SCOPE_CONFLICT', `revised allowed_paths intersect active task ${other.task_id}`, requestId),
+              isError: true,
+            };
+          }
+        }
+        revised = { spec: typed, hash: hashDomain(DOMAIN_TASK_SPEC, typed) };
+      }
+
+      /** Apply the queued spec revision, mapping ledger conflicts. */
+      const applyRevision = () => {
+        if (revised === null) return null;
+        const outcome = ledger.reviseTaskSpec(id, {
+          spec_revision: revised.spec.spec_revision,
+          task_spec_hash: revised.hash,
+          task_spec: revised.spec,
+        });
+        return outcome.status === 'revised' ? null : outcome;
+      };
+
+      if (decision === 'approve_test_modification') {
+        if (revised !== null) {
+          return { body: taskFailure('TASK_SPEC_INVALID', 'approve_test_modification does not take a revised_spec', requestId), isError: true };
+        }
+        if (task.state !== 'blocked') {
+          return { body: taskFailure('STALE_STATE', `no control point to approve from state: ${task.state}`, requestId), isError: true };
+        }
+        const pendingPath = join(tasksDir, id, 'artifacts', 'pending-patch.json');
+        if (!existsSync(pendingPath)) {
+          return { body: taskFailure('TASK_CONFLICT', 'task is blocked without a pending patch approval', requestId), isError: true };
+        }
+        const pending = JSON.parse(readFileSync(pendingPath, 'utf8'));
+        let committed;
+        try {
+          committed = commitApprovedPatch({ ledger, task, cloneDir: join(tasksDir, id, 'clone'), batch: pending.batch });
+        } catch (error) {
+          if (error instanceof PatchCommitError) {
+            return { body: taskFailure(error.code, `approved patch no longer commits: ${error.message}`, requestId), isError: true };
+          }
+          throw error;
+        }
+        rmSync(pendingPath, { force: true });
+        ledger.transitionState(id, {
+          to: 'running',
+          from: ['blocked'],
+          kind: 'continue_decision',
+          payload: {
+            decision,
+            patch_result: committed.action_result,
+            checkpoint: committed.checkpoint,
+          },
+        });
+        return {
+          body: {
+            status: 'completed',
+            request_id: requestId,
+            ...taskView(/** @type {Record<string, any>} */ (ledger.getTask(id)), {
+              next_action: 'run',
+              committed_patch: { changed_files: committed.changed_files, patch_hash: committed.patch_hash },
+            }),
+          },
+          isError: false,
+        };
+      }
+
+      if (decision === 'approve_scope') {
+        if (task.state !== 'blocked') {
+          return { body: taskFailure('STALE_STATE', `approve_scope requires a blocked task, got: ${task.state}`, requestId), isError: true };
+        }
+        if (revised === null) {
+          return { body: taskFailure('TASK_SPEC_INVALID', 'approve_scope requires a revised_spec with the widened paths', requestId), isError: true };
+        }
+        const conflict = applyRevision();
+        if (conflict !== null) {
+          return { body: taskFailure(conflict.code ?? 'TASK_CONFLICT', 'spec revision conflict', requestId), isError: true };
+        }
+        ledger.transitionState(id, {
+          to: 'running',
+          from: ['blocked'],
+          kind: 'continue_decision',
+          payload: { decision, feedback },
+        });
+        return {
+          body: { status: 'completed', request_id: requestId, ...taskView(/** @type {Record<string, any>} */ (ledger.getTask(id)), { next_action: 'run' }) },
+          isError: false,
+        };
+      }
+
+      // request_changes: awaiting_review (or blocked) → running with feedback.
+      if (!['awaiting_review', 'blocked'].includes(task.state)) {
+        return { body: taskFailure('STALE_STATE', `request_changes requires awaiting_review or blocked, got: ${task.state}`, requestId), isError: true };
+      }
+      if (feedback.length === 0) {
+        return { body: taskFailure('TASK_SPEC_INVALID', 'request_changes requires at least one feedback item', requestId), isError: true };
+      }
+      const conflict = applyRevision();
+      if (conflict !== null) {
+        return { body: taskFailure(conflict.code ?? 'TASK_CONFLICT', 'spec revision conflict', requestId), isError: true };
+      }
+      ledger.transitionState(id, {
+        to: 'running',
+        from: ['awaiting_review', 'blocked'],
+        kind: 'continue_decision',
+        payload: { decision, feedback },
+      });
+      return {
+        body: { status: 'completed', request_id: requestId, ...taskView(/** @type {Record<string, any>} */ (ledger.getTask(id)), { next_action: 'run' }) },
+        isError: false,
+      };
     },
 
     /**

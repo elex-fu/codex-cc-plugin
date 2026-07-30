@@ -194,6 +194,8 @@ export function computeCheckpoint(journalTipHash, changedFileManifestHash, taskS
  * @property {(input: Record<string, any>) => Record<string, any>} recordBatch
  * @property {(taskId: string, input: {to:string, from?:string[], terminalReason?:string, kind?:string, payload?:unknown}) => Record<string, any>} transitionState
  * @property {(taskId: string) => {tip_hash:string, seq:number}} journalTip
+ * @property {(taskId: string, revision: {spec_revision:number, task_spec_hash:string, task_spec:unknown}) => Record<string, any>} reviseTaskSpec
+ * @property {(taskId: string, limit?: number) => Array<Record<string, any>>} recentJournal
  * @property {(taskId: string, snapshotHash: string) => Record<string, any>} sealSnapshot
  * @property {(taskId: string) => boolean} verifyCheckpoint
  * @property {(taskId: string, budgetUsed: Record<string, unknown>) => void} updateBudgetUsed
@@ -266,6 +268,12 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
     ),
     updateTaskState: db.prepare(
       'UPDATE tasks SET state = ?, terminal_reason = ?, updated_at = ? WHERE task_id = ?',
+    ),
+    updateTaskSpec: db.prepare(
+      'UPDATE tasks SET spec_revision = ?, task_spec_hash = ?, task_spec_json = ?, updated_at = ? WHERE task_id = ?',
+    ),
+    listJournalRecent: db.prepare(
+      'SELECT * FROM journal WHERE task_id = ? ORDER BY seq DESC LIMIT ?',
     ),
     insertAction: db.prepare(`
       INSERT INTO actions (task_id, action_id, request_hash, expected_checkpoint, result_hash, result_json, resulting_checkpoint, state, started_at, finished_at)
@@ -551,6 +559,51 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
 
     journalTip(taskId) {
       return readJournalTip(taskId);
+    },
+
+    /**
+     * Atomically swap the TaskSpec (request_changes / approve_scope
+     * revision chain, plan §4.3): journal the revision, then advance the
+     * checkpoint — the spec hash is a checkpoint input, so any revision
+     * invalidates every outstanding expected_checkpoint by construction.
+     * @param {string} taskId
+     * @param {{spec_revision:number, task_spec_hash:string, task_spec:unknown}} revision
+     */
+    reviseTaskSpec(taskId, revision) {
+      return inTransaction(() => {
+        const task = /** @type {Record<string, any> | undefined} */ (statements.selectTask.get(taskId));
+        if (!task) throw new TaskLedgerError('TASK_NOT_FOUND', `unknown task: ${taskId}`);
+        if (TERMINAL_TASK_STATES.includes(task.state)) {
+          return { status: 'terminal', code: 'STALE_STATE', state: task.state };
+        }
+        if (Number(task.spec_revision) + 1 !== revision.spec_revision) {
+          return { status: 'conflict', code: 'TASK_CONFLICT', spec_revision: task.spec_revision };
+        }
+        const journal = appendJournal(taskId, 'spec_revised', {
+          from_spec_hash: task.task_spec_hash,
+          to_spec_hash: revision.task_spec_hash,
+          spec_revision: revision.spec_revision,
+        });
+        statements.updateTaskSpec.run(
+          revision.spec_revision,
+          revision.task_spec_hash,
+          canonicalJson(revision.task_spec),
+          iso(),
+          taskId,
+        );
+        const updated = /** @type {Record<string, any>} */ (statements.selectTask.get(taskId));
+        const checkpoint = advanceCheckpoint(updated, journal.entry_hash);
+        return { status: 'revised', checkpoint };
+      });
+    },
+
+    /**
+     * Latest journal entries, newest first — the resume path reads the
+     * most recent continue_decision to rebuild the model prompt.
+     * @param {string} taskId @param {number} limit
+     */
+    recentJournal(taskId, limit = 5) {
+      return /** @type {Array<Record<string, any>>} */ (statements.listJournalRecent.all(taskId, limit));
     },
 
     /**
