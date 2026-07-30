@@ -94,6 +94,8 @@ function normalizeBudget(budgetUsed) {
     actions: Number(budgetUsed.actions ?? 0),
     malformed_consecutive: Number(budgetUsed.malformed_consecutive ?? 0),
     malformed_total: Number(budgetUsed.malformed_total ?? 0),
+    cost_usd: Number(budgetUsed.cost_usd ?? 0),
+    wall_time_ms: Number(budgetUsed.wall_time_ms ?? 0),
   };
 }
 
@@ -103,7 +105,7 @@ function normalizeBudget(budgetUsed) {
  * @param {import('./task-ledger.mjs').TaskLedger} input.ledger
  * @param {Record<string, any>} input.task - ledger row; must be state 'running'
  * @param {string} input.cloneDir
- * @param {(turn: {prompt:string, turnIndex:number, signal?:AbortSignal}) => Promise<string>} input.invokeModel
+ * @param {(turn: {prompt:string, turnIndex:number, signal?:AbortSignal}) => Promise<string | {text:string, usage?:Record<string, number | null>}>} input.invokeModel
  * @param {AbortSignal} [input.signal]
  * @param {number} [input.maxTurnsThisRun] - run-tool invocation cap, distinct from the spec budget
  * @returns {Promise<{outcome:string, state:string, detail:Record<string, unknown>}>}
@@ -137,11 +139,21 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
 
     if (budget.turns >= budgets.max_turns) return stop('budget_exhausted', { budget: 'max_turns', turns: budget.turns });
     if (budget.actions >= budgets.max_actions) return stop('budget_exhausted', { budget: 'max_actions', actions: budget.actions });
+    if (budget.cost_usd >= budgets.max_cost_usd) return stop('budget_exhausted', { budget: 'max_cost_usd', cost_usd: budget.cost_usd });
+    if (budget.wall_time_ms >= budgets.max_wall_time_ms) return stop('budget_exhausted', { budget: 'max_wall_time_ms', wall_time_ms: budget.wall_time_ms });
     if (turnsThisRun >= maxTurnsThisRun) return stop('turn_cap_reached', { turns_this_run: turnsThisRun });
 
-    const rawOutput = await invokeModel({ prompt, turnIndex: budget.turns, signal });
+    const invocation = await invokeModel({ prompt, turnIndex: budget.turns, signal });
+    // Fake models may answer with a bare string; the real adapter returns
+    // text plus per-turn usage for budget accounting.
+    const rawOutput = typeof invocation === 'string' ? invocation : invocation.text;
+    const usage = typeof invocation === 'string' ? null : invocation.usage;
     turnsThisRun += 1;
-    persistBudget({ turns: budget.turns + 1 });
+    persistBudget({
+      turns: budget.turns + 1,
+      cost_usd: budget.cost_usd + (usage?.cost_usd ?? 0),
+      wall_time_ms: budget.wall_time_ms + (usage?.duration_ms ?? 0),
+    });
 
     // --- malformed handling (plan §5.4) -------------------------------
     /** @type {unknown} */
@@ -289,7 +301,7 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
         request_hash: hashDomain(DOMAIN_TURN_BATCH_REQUEST, finishAction),
         expected_checkpoint: current.current_checkpoint,
         result_hash: finishHash,
-        result_payload: { type: 'finish', summary: finishAction.arguments.summary },
+        result_payload: { type: 'finish', ...finishAction.arguments },
       });
       if (recorded.status !== 'recorded' && recorded.status !== 'replayed') {
         prompt = JSON.stringify({ turn_error: recorded.code ?? 'STALE_CHECKPOINT', current_checkpoint: recorded.checkpoint });

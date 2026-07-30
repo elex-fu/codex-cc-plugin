@@ -197,6 +197,7 @@ export function computeCheckpoint(journalTipHash, changedFileManifestHash, taskS
  * @property {(taskId: string, budgetUsed: Record<string, unknown>) => void} updateBudgetUsed
  * @property {(taskId: string) => Set<string>} listActionResultHashes
  * @property {(taskId: string, batchId: string) => Record<string, any> | null} getBatch
+ * @property {(taskId: string) => Array<Record<string, any>>} listActions
  * @property {() => number} markInterruptedOnBoot
  * @property {(taskId: string, owner: string) => {acquired:boolean, lease_epoch:number}} acquireLease
  * @property {() => void} close
@@ -285,6 +286,9 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
     ),
     listActionResultHashes: db.prepare(
       "SELECT result_hash FROM actions WHERE task_id = ? AND result_hash IS NOT NULL",
+    ),
+    listActionsStmt: db.prepare(
+      'SELECT * FROM actions WHERE task_id = ? ORDER BY started_at ASC',
     ),
     acquireLeaseStmt: db.prepare(
       'UPDATE tasks SET lease_owner = ?, lease_epoch = lease_epoch + 1, updated_at = ? WHERE task_id = ?',
@@ -557,6 +561,11 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
      */
     getBatch(taskId, batchId) {
       return /** @type {Record<string, any> | null} */ (statements.selectBatch.get(taskId, batchId) ?? null);
+    },
+
+    /** @param {string} taskId @returns {Array<Record<string, any>>} */
+    listActions(taskId) {
+      return statements.listActionsStmt.all(taskId).map((row) => /** @type {Record<string, any>} */ (row));
     },
 
     acquireLease(taskId, owner) {

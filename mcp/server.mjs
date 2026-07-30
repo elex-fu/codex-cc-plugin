@@ -29,6 +29,7 @@ import { runQualification } from './qualification-runner.mjs';
 import { authorizeWorkspace, resolveWorkspacePolicy } from './workspace-policy.mjs';
 import { lookPath } from './bin-resolver.mjs';
 import { isTaskLedgerSupported } from './task-ledger.mjs';
+import { createTurnModel } from './task-model.mjs';
 import {
   TASK_TOOL_SCHEMAS,
   createTaskToolHandlers,
@@ -365,7 +366,17 @@ function main() {
       const ledger = openManagedTaskLedger(RUNTIME_STATE.state_root);
       taskToolState = {
         ledger,
-        handlers: createTaskToolHandlers({ ledger, tasksDir: resolve(RUNTIME_STATE.state_root, 'tasks') }),
+        handlers: createTaskToolHandlers({
+          ledger,
+          tasksDir: resolve(RUNTIME_STATE.state_root, 'tasks'),
+          // The run tool spawns Claude, so it inherits the consult
+          // capability gate: no current S0-S2 qualification, no model.
+          modelFactory: async ({ signal }) => {
+            const gate = await consultCapability(signal);
+            if (!gate.available) return null;
+            return createTurnModel({ executable: CLAUDE_EXECUTABLE, timeoutMs: CONSULT_TIMEOUT_MS });
+          },
+        }),
       };
     }
     return taskToolState.handlers;
@@ -375,6 +386,7 @@ function main() {
     claude_task_create: 'createTask',
     claude_task_status: 'taskStatus',
     claude_task_cancel: 'taskCancel',
+    claude_task_run: 'runTask',
     claude_task_result: 'taskResult',
   });
 
@@ -417,9 +429,9 @@ function main() {
     if (taskHandlerName) {
       const handlers = taskHandlers();
       if (!handlers) return protocolError(message.id, -32601, 'tool not found');
-      const outcome = /** @type {(input: Record<string,unknown>) => {body:Record<string,unknown>,isError:boolean}} */ (
+      const outcome = await /** @type {(input: Record<string,unknown>, context: {signal: AbortSignal}) => Promise<{body:Record<string,unknown>,isError:boolean}>} */ (
         /** @type {Record<string, unknown>} */ (handlers)[taskHandlerName]
-      )(call.args);
+      )(call.args, { signal });
       return { jsonrpc: '2.0', id: message.id, result: projectToolResult(outcome.body, { isError: outcome.isError }) };
     }
     if (call.name === 'claude_setup') {

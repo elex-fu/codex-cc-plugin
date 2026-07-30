@@ -13,7 +13,7 @@
  * prompts or credentials (plan §13).
  */
 
-import { mkdirSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { resolve } from 'node:path';
@@ -26,6 +26,8 @@ import {
 import { openTaskLedger } from './task-ledger.mjs';
 import { TOOL_RESULT_OUTPUT_SCHEMA } from './tool-result-projection.mjs';
 import { CloneRejection, createIsolatedClone } from './task-workspace.mjs';
+import { ModelTurnError } from './task-model.mjs';
+import { runTurnLoop } from './turn-runner.mjs';
 
 export const DOMAIN_TASK_SPEC = 'task-spec';
 export const DOMAIN_WORKSPACE_IDENTITY = 'workspace-identity';
@@ -41,6 +43,7 @@ export const R2_TASK_ERROR_CODES = Object.freeze([
   'ACTION_CONFLICT',
   'TASK_SCOPE_DENIED',
   'TASK_CANCELLED',
+  'MODEL_UNAVAILABLE',
   'INTERNAL_ERROR',
 ]);
 
@@ -151,6 +154,21 @@ export const TASK_TOOL_SCHEMAS = Object.freeze((() => {
       }),
     }),
     Object.freeze({
+      name: 'claude_task_run',
+      description: 'Run a managed task to its next control point (review, block, budget or failure) through the Turn Protocol.',
+      outputSchema: TOOL_RESULT_OUTPUT_SCHEMA,
+      inputSchema: Object.freeze({
+        type: 'object',
+        properties: {
+          task_id: { type: 'string' },
+          expected_checkpoint: { type: 'string' },
+          max_turns: { type: 'integer', minimum: 1, maximum: 200 },
+        },
+        required: ['task_id'],
+        additionalProperties: false,
+      }),
+    }),
+    Object.freeze({
       name: 'claude_task_result',
       description: 'Fetch the candidate patch bundle and verification evidence for a managed task.',
       outputSchema: TOOL_RESULT_OUTPUT_SCHEMA,
@@ -238,9 +256,12 @@ function taskView(task, extra = {}) {
 /**
  * Handler factory. The ledger is injected so tests never touch process
  * state; the server wires a lazily opened plugin-data ledger.
- * @param {{ledger: import('./task-ledger.mjs').TaskLedger, tasksDir: string}} deps
+ * @param {object} deps
+ * @param {import('./task-ledger.mjs').TaskLedger} deps.ledger
+ * @param {string} deps.tasksDir
+ * @param {(input: {task: Record<string, any>, spec: Record<string, any>, signal?: AbortSignal}) => Promise<((turn: {prompt:string, turnIndex:number, signal?:AbortSignal}) => Promise<any>) | null>} [deps.modelFactory]
  */
-export function createTaskToolHandlers({ ledger, tasksDir }) {
+export function createTaskToolHandlers({ ledger, tasksDir, modelFactory }) {
   return {
     /** @param {Record<string, unknown>} input */
     createTask(input) {
@@ -395,6 +416,105 @@ export function createTaskToolHandlers({ ledger, tasksDir }) {
       return { body: { status: 'completed', request_id: requestId, ...taskView(transition.task) }, isError: false };
     },
 
+    /**
+     * Run to the next control point (plan §4.3). Never a background agent:
+     * the loop stops at review, block, budget, failure or the per-call turn
+     * cap and reports which.
+     * @param {Record<string, unknown>} input
+     * @param {{signal?: AbortSignal}} [context]
+     */
+    async runTask(input, context = {}) {
+      const requestId = randomUUID();
+      const requestedId = typeof input?.task_id === 'string' ? input.task_id : null;
+      const task = requestedId ? ledger.getTask(requestedId) : null;
+      if (!task) {
+        return { body: taskFailure('TASK_NOT_FOUND', 'unknown task_id', requestId), isError: true };
+      }
+      const taskId = /** @type {string} */ (task.task_id);
+      if (typeof input?.expected_checkpoint === 'string' && input.expected_checkpoint !== task.current_checkpoint) {
+        return {
+          body: taskFailure('STALE_CHECKPOINT', 'expected_checkpoint does not match the current checkpoint', requestId),
+          isError: true,
+        };
+      }
+      const runnableStates = ['created', 'running', 'interrupted', 'failed'];
+      if (!runnableStates.includes(task.state)) {
+        return {
+          body: taskFailure('STALE_STATE', `task cannot run from state: ${task.state}`, requestId),
+          isError: true,
+        };
+      }
+      if (typeof modelFactory !== 'function') {
+        return { body: taskFailure('MODEL_UNAVAILABLE', 'no turn model is configured on this bridge', requestId), isError: true };
+      }
+      const spec = JSON.parse(/** @type {string} */ (task.task_spec_json));
+      const invokeModel = await modelFactory({ task, spec, signal: context.signal });
+      if (invokeModel === null) {
+        return { body: taskFailure('MODEL_UNAVAILABLE', 'turn model capability is unavailable', requestId), isError: true };
+      }
+
+      // Tasks created before M1 (or after data loss) may lack a clone;
+      // provision it lazily under the same §6 rules.
+      const cloneDir = resolve(tasksDir, taskId, 'clone');
+      if (!existsSync(cloneDir)) {
+        const repo = verifyWorkspaceRepo(spec.workspace_root, spec.base_revision);
+        if (!repo.ok) {
+          return { body: taskFailure(repo.code, repo.message, requestId), isError: true };
+        }
+        const clone = createIsolatedClone({
+          tasksDir,
+          taskId,
+          canonicalRoot: repo.canonicalRoot,
+          baseRevision: spec.base_revision,
+        });
+        ledger.sealSnapshot(taskId, clone.snapshotHash);
+      }
+
+      if (task.state !== 'running') {
+        ledger.transitionState(taskId, { to: 'running', from: runnableStates.filter((s) => s !== 'running') });
+      }
+
+      const maxTurns = Number.isSafeInteger(input?.max_turns)
+        ? Math.min(Math.max(/** @type {number} */ (input.max_turns), 1), 200)
+        : 50;
+      try {
+        const outcome = await runTurnLoop({
+          ledger,
+          task: /** @type {Record<string, any>} */ (ledger.getTask(taskId)),
+          cloneDir,
+          invokeModel,
+          signal: context.signal,
+          maxTurnsThisRun: maxTurns,
+        });
+        const body = {
+          status: 'completed',
+          request_id: requestId,
+          ...taskView(/** @type {Record<string, any>} */ (ledger.getTask(taskId)), {
+            run_outcome: outcome.outcome,
+            run_detail: outcome.detail,
+          }),
+        };
+        return { body, isError: outcome.outcome === 'failed' };
+      } catch (error) {
+        const caught = /** @type {Record<string, any>} */ (error);
+        if (context.signal?.aborted || caught?.name === 'AbortError') {
+          // The task stays resumable; cancel remains an explicit Codex act.
+          return { body: taskFailure('TASK_CANCELLED', 'run was cancelled', requestId), isError: true };
+        }
+        if (error instanceof ModelTurnError) {
+          ledger.transitionState(taskId, {
+            to: 'failed',
+            payload: { terminal_reason: 'MODEL_INVOCATION_FAILED', model_error_code: error.code },
+          });
+          return {
+            body: taskFailure('MODEL_UNAVAILABLE', `model invocation failed: ${error.code}`, requestId),
+            isError: true,
+          };
+        }
+        throw error;
+      }
+    },
+
     /** @param {Record<string, unknown>} input */
     taskResult(input) {
       const requestId = randomUUID();
@@ -404,14 +524,41 @@ export function createTaskToolHandlers({ ledger, tasksDir }) {
         return { body: taskFailure('TASK_NOT_FOUND', 'unknown task_id', requestId), isError: true };
       }
       const tip = ledger.journalTip(task.task_id);
+      // plan_only candidate: the evidence-bound analysis bundle. Patch
+      // candidates (candidate_patch_v1) arrive with M2 and share this slot.
+      /** @type {Record<string, any> | null} */
+      let candidate = null;
+      const finishRecord = ledger.listActions(task.task_id).find((action) => {
+        try {
+          return JSON.parse(/** @type {string} */ (action.result_json))?.type === 'finish';
+        } catch {
+          return false;
+        }
+      });
+      if (finishRecord) {
+        const finish = JSON.parse(/** @type {string} */ (finishRecord.result_json));
+        candidate = {
+          artifact_type: 'analysis_bundle_v1',
+          task_id: task.task_id,
+          task_key: task.task_key,
+          task_spec_hash: task.task_spec_hash,
+          spec_revision: task.spec_revision,
+          base_revision: task.base_revision,
+          checkpoint_hash: task.current_checkpoint,
+          summary: finish.summary,
+          acceptance_coverage: finish.acceptance_coverage,
+          known_risks: finish.known_risks,
+          usage: JSON.parse(/** @type {string} */ (task.budget_used)),
+          journal_hash: tip.tip_hash,
+        };
+      }
       return {
         body: {
           status: 'completed',
           request_id: requestId,
           ...taskView(task, {
             journal_hash: tip.tip_hash,
-            // M0: no run loop exists yet, so no candidate artifact can exist.
-            candidate: null,
+            candidate,
           }),
         },
         isError: false,
