@@ -59,6 +59,27 @@ function git(args, cwd, reason) {
 }
 
 /**
+ * Render the cumulative diff of the clone against the base revision —
+ * the candidate.patch artifact (plan §7 step 9). Staging via the index is
+ * deliberate: it picks up untracked files without ever committing, and the
+ * clone is disposable so index mutation is harmless. `--no-ext-diff` and
+ * fixed flags keep output deterministic regardless of user git config.
+ * @param {string} cloneDir @param {string} baseRevision @returns {string}
+ */
+export function renderCumulativePatch(cloneDir, baseRevision) {
+  git(['add', '-A', '--', '.'], cloneDir, 'CLONE_FAILED');
+  const result = spawnSync(
+    'git',
+    ['-c', 'core.quotepath=false', 'diff', '--cached', '--no-ext-diff', '--no-color', '--full-index', baseRevision, '--', '.'],
+    { cwd: cloneDir, encoding: 'utf8', timeout: GIT_TIMEOUT_MS, maxBuffer: 32 * 1024 * 1024 },
+  );
+  if (result.status !== 0) {
+    throw new CloneRejection('CLONE_FAILED', `git diff failed: exit ${result.status}`);
+  }
+  return result.stdout;
+}
+
+/**
  * Walk the clone (excluding `.git/`) and verify only regular files exist.
  * @param {string} cloneDir @returns {string[]} sorted repo-relative paths
  */

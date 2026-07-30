@@ -189,6 +189,7 @@ export function computeCheckpoint(journalTipHash, changedFileManifestHash, taskS
  * @property {(taskId: string) => Record<string, any> | null} getTask
  * @property {(taskKey: string, workspaceIdentityHash: string, baseRevision: string) => Record<string, any> | null} findTaskByIdentity
  * @property {(input: Record<string, any>) => Record<string, any>} recordAction
+ * @property {(input: Record<string, any>) => Record<string, any>} recordPatchAction
  * @property {(input: Record<string, any>) => Record<string, any>} recordBatch
  * @property {(taskId: string, input: {to:string, from?:string[], terminalReason?:string, kind?:string, payload?:unknown}) => Record<string, any>} transitionState
  * @property {(taskId: string) => {tip_hash:string, seq:number}} journalTip
@@ -318,14 +319,16 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
     return { seq, entry_hash: entryHash, prev_hash: prevHash };
   }
 
-  /** Must be called inside inTransaction. @param {Record<string, any>} task @param {string} journalEntryHash */
-  function advanceCheckpoint(task, journalEntryHash) {
+  /** Must be called inside inTransaction. @param {Record<string, any>} task @param {string} journalEntryHash @param {string} [manifestHash] */
+  function advanceCheckpoint(task, journalEntryHash, manifestHash) {
+    const manifest = manifestHash ?? /** @type {string} */ (task.changed_file_manifest_hash);
     const checkpoint = computeCheckpoint(
       journalEntryHash,
-      /** @type {string} */ (task.changed_file_manifest_hash),
+      manifest,
       /** @type {string} */ (task.task_spec_hash),
     );
-    statements.updateTaskCheckpoint.run(checkpoint, task.changed_file_manifest_hash, iso(), task.task_id);
+    statements.updateTaskCheckpoint.run(checkpoint, manifest, iso(), task.task_id);
+    task.changed_file_manifest_hash = manifest;
     return checkpoint;
   }
 
@@ -466,6 +469,45 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
         selectExisting: statements.selectBatch,
         insertRecord: statements.insertBatch,
         idField: 'batch_id',
+      });
+    },
+
+    /**
+     * Record an apply_patch action and swap the changed-file manifest in
+     * the same transaction, so the checkpoint never points at a manifest
+     * the journal does not cover (plan §7 step 9). Idempotent on
+     * (task_id, action_id) with the usual replay/conflict semantics.
+     * @param {Record<string, any>} input
+     */
+    recordPatchAction(input) {
+      return inTransaction(() => {
+        const taskId = input.task_id;
+        const task = /** @type {Record<string, any> | undefined} */ (statements.selectTask.get(taskId));
+        if (!task) throw new TaskLedgerError('TASK_NOT_FOUND', `unknown task: ${taskId}`);
+        const existing = /** @type {Record<string, any> | undefined} */ (statements.selectAction.get(taskId, input.action_id));
+        if (existing) {
+          return existing.request_hash === input.request_hash
+            ? { status: 'replayed', record: existing, checkpoint: task.current_checkpoint }
+            : { status: 'conflict', code: 'ACTION_CONFLICT', record: existing, checkpoint: task.current_checkpoint };
+        }
+        if (task.current_checkpoint !== input.expected_checkpoint) {
+          return { status: 'stale', code: 'STALE_CHECKPOINT', checkpoint: task.current_checkpoint };
+        }
+        const timestamp = iso();
+        const journal = appendJournal(taskId, 'patch_applied', {
+          action_id: input.action_id,
+          request_hash: input.request_hash,
+          result_hash: input.result_hash ?? null,
+          patch_hash: input.patch_hash,
+          changed_file_manifest_hash: input.changed_file_manifest_hash,
+          changed_files: input.changed_files ?? [],
+        });
+        const checkpoint = advanceCheckpoint(task, journal.entry_hash, input.changed_file_manifest_hash);
+        statements.insertAction.run(taskId, input.action_id, input.request_hash, input.expected_checkpoint,
+          input.result_hash ?? null,
+          input.result_payload !== undefined ? canonicalJson(input.result_payload) : null,
+          checkpoint, 'completed', timestamp, timestamp);
+        return { status: 'recorded', record: statements.selectAction.get(taskId, input.action_id), checkpoint };
       });
     },
 

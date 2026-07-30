@@ -27,10 +27,16 @@
  * run-tool integration.
  */
 
-import { executeGatedAction } from './action-gate.mjs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+
+import { executeGatedAction, isTestFilePath, isPathAuthorized } from './action-gate.mjs';
+import { applyPatchTransaction } from './patch-transaction.mjs';
+import { renderCumulativePatch } from './task-workspace.mjs';
 import { validateBatch } from './schema/task-protocol.mjs';
 import { hashDomain } from './schema/canonical.mjs';
-import { TaskLedgerError } from './task-ledger.mjs';
+import { TaskLedgerError, DOMAIN_TASK_CHANGED_MANIFEST } from './task-ledger.mjs';
 
 export const DOMAIN_TURN_ACTION_RESULT = 'turn-action-result';
 export const DOMAIN_TURN_BATCH_RESULT = 'turn-batch-result';
@@ -54,11 +60,14 @@ export const TURN_OUTCOMES = Object.freeze([
 /** Action types handled by the loop itself rather than the gate. */
 const LOOP_CONTROL_TYPES = new Set(['finish', 'request_scope']);
 
-/** Action types the gate may execute per profile (M1: plan_only only). */
+/** Actions that must be the sole action of their batch (§5.3 atomicity). */
+const SOLE_ACTION_TYPES = new Set(['finish', 'request_scope', 'apply_patch']);
+
+/** Action types the gate may execute per profile (M2: patch profiles gain apply_patch). */
 const PROFILE_GATE_TYPES = Object.freeze({
   plan_only: Object.freeze(['read', 'search']),
-  patch_only: Object.freeze(['read', 'search']),
-  patch_test: Object.freeze(['read', 'search']),
+  patch_only: Object.freeze(['read', 'search', 'apply_patch']),
+  patch_test: Object.freeze(['read', 'search', 'apply_patch']),
 });
 
 /**
@@ -67,7 +76,7 @@ const PROFILE_GATE_TYPES = Object.freeze({
  * @param {Record<string, any>} spec @param {string} checkpoint
  */
 export function buildInitialPrompt(spec, checkpoint) {
-  return [
+  const lines = [
     'You are executing a managed development task. You have NO native tools.',
     'Each turn, reply with exactly one JSON object (BatchV1), no prose:',
     '{"schema_version":1,"task_id":"<task_id>","batch_id":"bat_<unique>","expected_checkpoint":"<checkpoint>","actions":[...]}.',
@@ -76,13 +85,24 @@ export function buildInitialPrompt(spec, checkpoint) {
     '{"type":"finish","arguments":{"summary","acceptance_coverage":[{"criterion_id","evidence_hash"}],"known_risks":[]}} as the sole action.',
     'Every action needs "action_id":"act_<unique>", "reason" and "schema_version":1.',
     'finish coverage must name every acceptance criterion and bind each claim to the evidence_hash of a prior action result.',
+  ];
+  if (spec.profile !== 'plan_only') {
+    lines.push(
+      '{"type":"apply_patch","arguments":{"patch":"<unified diff>"}} is enabled and must be the sole action of its batch;',
+      'patch targets must stay inside allowed_paths, match current file content exactly (zero-fuzz) and contain no binary/mode/submodule changes.',
+      'Modifying an existing test file pauses the task for coordinator approval (control point).',
+    );
+  }
+  lines.push(
     '',
     `task_id: ${spec.__task_id}`,
     `objective: ${spec.objective}`,
     `read_paths: ${JSON.stringify(spec.read_paths)}`,
+    `allowed_paths: ${JSON.stringify(spec.allowed_paths ?? [])}`,
     `acceptance_criteria: ${JSON.stringify(spec.acceptance_criteria)}`,
     `current_checkpoint: ${checkpoint}`,
-  ].join('\n');
+  );
+  return lines.join('\n');
 }
 
 /**
@@ -118,6 +138,23 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
   const readPaths = /** @type {string[]} */ (spec.read_paths);
   const gateTypes = new Set((/** @type {Record<string, readonly string[]>} */ (/** @type {unknown} */ (PROFILE_GATE_TYPES)))[task.profile] ?? []);
   const budget = normalizeBudget(JSON.parse(/** @type {string} */ (task.budget_used)));
+
+  // M2: patch artifacts live beside the clone; the changed-file manifest
+  // is the incremental state the checkpoint binds (plan §5.2/§7).
+  const artifactsDir = join(dirname(cloneDir), 'artifacts');
+  mkdirSync(artifactsDir, { recursive: true });
+  const manifestPath = join(artifactsDir, 'manifest.json');
+  /** @type {Record<string, string>} */
+  const changedManifest = existsSync(manifestPath)
+    ? JSON.parse(readFileSync(manifestPath, 'utf8'))
+    : {};
+  const patchContext = {
+    allowedPaths: /** @type {string[]} */ (spec.allowed_paths ?? []),
+    maxPatchBytes: Number(budgets.max_patch_bytes),
+    maxChangedFiles: Number(budgets.max_changed_files),
+    existingChangedFiles: Object.keys(changedManifest),
+    isTestFile: isTestFilePath,
+  };
 
   /** @param {Record<string, unknown>} detail @param {string} outcome */
   function stop(outcome, detail) {
@@ -231,29 +268,36 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
       continue;
     }
 
-    // --- control actions must be sole (finish / request_scope) --------
-    const controlActions = batch.actions.filter((/** @type {Record<string,any>} */ a) => LOOP_CONTROL_TYPES.has(a.type));
-    if (controlActions.length > 0 && batch.actions.length > 1) {
+    // --- sole-action rule (finish / request_scope / apply_patch) ------
+    // A patch-bearing batch must contain exactly one action: whole-batch
+    // rejection with an unchanged checkpoint (§5.3) is only meaningful if
+    // no sibling action can have consumed the pre-patch state.
+    const soleActions = batch.actions.filter((/** @type {Record<string,any>} */ a) => SOLE_ACTION_TYPES.has(a.type));
+    if (soleActions.length > 0 && batch.actions.length > 1) {
       prompt = JSON.stringify({
         turn_error: 'BATCH_REJECTED',
-        message: 'finish and request_scope must be the sole action of their batch',
+        message: 'finish, request_scope and apply_patch must each be the sole action of their batch',
         current_checkpoint: current.current_checkpoint,
       });
       continue;
     }
+    const controlActions = batch.actions.filter((/** @type {Record<string,any>} */ a) => LOOP_CONTROL_TYPES.has(a.type));
 
     // --- validate + execute through the gate (plan §5.3) --------------
     /** @type {Array<Record<string, unknown>>} */
     const actionResults = [];
+    /** @type {{files: import('./patch-transaction.mjs').FilePatch[], testFilesTouched: string[]} | null} */
+    let patchPlan = null;
     let batchRejected = null;
     for (const action of batch.actions) {
       if (LOOP_CONTROL_TYPES.has(action.type)) continue;
-      const gated = executeGatedAction({ cloneDir, readPaths, action, enabledTypes: gateTypes });
+      const gated = executeGatedAction({ cloneDir, readPaths, action, enabledTypes: gateTypes, patchContext });
       if (!gated.ok) {
         batchRejected = { action_id: action.action_id, rejection: gated.rejection };
         actionResults.push({ action_id: action.action_id, ok: false, rejection: gated.rejection });
         break;
       }
+      if (action.type === 'apply_patch') patchPlan = /** @type {any} */ (gated.plan);
       const resultHash = hashDomain(DOMAIN_TURN_ACTION_RESULT, { action_id: action.action_id, result: gated.result });
       actionResults.push({ action_id: action.action_id, ok: true, result: gated.result, result_hash: resultHash });
     }
@@ -266,6 +310,57 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
         current_checkpoint: current.current_checkpoint,
       });
       continue;
+    }
+
+    // --- apply_patch: control point, atomic write, manifest (plan §7) --
+    if (patchPlan !== null) {
+      const patchAction = /** @type {Record<string, any>} */ (batch.actions[0]);
+      if (patchPlan.testFilesTouched.length > 0) {
+        // §4.3 control point: pause BEFORE any byte is written. Nothing
+        // is journaled; the pending batch is persisted for the approval
+        // flow (claude_task_continue, M2 unit 4).
+        writeFileSync(
+          join(artifactsDir, 'pending-patch.json'),
+          JSON.stringify({ batch, test_files_touched: patchPlan.testFilesTouched }, null, 2),
+          'utf8',
+        );
+        ledger.transitionState(taskId, {
+          to: 'blocked',
+          from: ['running'],
+          payload: { control_point: 'test_modification', files: patchPlan.testFilesTouched, action_id: patchAction.action_id },
+        });
+        return stop('blocked', { control_point: 'test_modification', files: patchPlan.testFilesTouched });
+      }
+      const applied = applyPatchTransaction({
+        cloneDir,
+        files: patchPlan.files,
+        authorizePath: (/** @type {string} */ path) => isPathAuthorized(path, patchContext.allowedPaths),
+        isTestFile: isTestFilePath,
+        workDir: join(artifactsDir, 'tmp'),
+      });
+      for (const path of applied.deletedFiles) delete changedManifest[path];
+      for (const path of applied.changedFiles) {
+        if (applied.deletedFiles.includes(path)) continue;
+        changedManifest[path] = `sha256:${createHash('sha256').update(readFileSync(join(cloneDir, path))).digest('hex')}`;
+      }
+      writeFileSync(manifestPath, JSON.stringify(changedManifest), 'utf8');
+      const manifestEntries = Object.keys(changedManifest).sort().map((path) => ({ path, content_hash: changedManifest[path] }));
+      const manifestHash = hashDomain(DOMAIN_TASK_CHANGED_MANIFEST, manifestEntries);
+      mkdirSync(join(artifactsDir, 'patches'), { recursive: true });
+      writeFileSync(join(artifactsDir, 'patches', `${patchAction.action_id}.patch`), /** @type {string} */ (patchAction.arguments.patch), 'utf8');
+      const candidatePatch = renderCumulativePatch(cloneDir, /** @type {string} */ (spec.base_revision));
+      writeFileSync(join(artifactsDir, 'candidate.patch'), candidatePatch, 'utf8');
+      const patchHash = `sha256:${createHash('sha256').update(candidatePatch).digest('hex')}`;
+      patchContext.existingChangedFiles = Object.keys(changedManifest);
+      const firstResult = /** @type {Record<string, any>} */ (actionResults[0]);
+      const finalPayload = {
+        .../** @type {Record<string, unknown>} */ (firstResult.result),
+        patch_hash: patchHash,
+        changed_file_manifest_hash: manifestHash,
+      };
+      firstResult.result = finalPayload;
+      firstResult.result_hash = hashDomain(DOMAIN_TURN_ACTION_RESULT, { action_id: patchAction.action_id, result: finalPayload });
+      firstResult.patch_commit = { manifest_hash: manifestHash, patch_hash: patchHash, changed_files: applied.changedFiles };
     }
 
     // --- finish: forced acceptance validation (plan §5.5) -------------
@@ -346,14 +441,27 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
     let checkpoint = /** @type {string} */ (batchRecord.checkpoint);
     for (const [index, action] of batch.actions.entries()) {
       const result = /** @type {Record<string, any>} */ (actionResults[index]);
-      const recorded = ledger.recordAction({
-        task_id: taskId,
-        action_id: action.action_id,
-        request_hash: hashDomain(DOMAIN_TURN_BATCH_REQUEST, action),
-        expected_checkpoint: checkpoint,
-        result_hash: /** @type {string} */ (result.result_hash),
-        result_payload: result.result,
-      });
+      const patchCommit = /** @type {{manifest_hash:string, patch_hash:string, changed_files:string[]} | undefined} */ (result.patch_commit);
+      const recorded = patchCommit !== undefined
+        ? ledger.recordPatchAction({
+          task_id: taskId,
+          action_id: action.action_id,
+          request_hash: hashDomain(DOMAIN_TURN_BATCH_REQUEST, action),
+          expected_checkpoint: checkpoint,
+          result_hash: /** @type {string} */ (result.result_hash),
+          result_payload: result.result,
+          patch_hash: patchCommit.patch_hash,
+          changed_file_manifest_hash: patchCommit.manifest_hash,
+          changed_files: patchCommit.changed_files,
+        })
+        : ledger.recordAction({
+          task_id: taskId,
+          action_id: action.action_id,
+          request_hash: hashDomain(DOMAIN_TURN_BATCH_REQUEST, action),
+          expected_checkpoint: checkpoint,
+          result_hash: /** @type {string} */ (result.result_hash),
+          result_payload: result.result,
+        });
       if (recorded.status !== 'recorded' && recorded.status !== 'replayed') {
         throw new TaskLedgerError('STALE_CHECKPOINT', `action commit lost checkpoint race: ${action.action_id}`);
       }

@@ -228,9 +228,10 @@ function joinLines(lines) {
  * @param {(path: string) => boolean} input.authorizePath - allowed_paths check
  * @param {(path: string) => boolean} [input.isTestFile] - §4.3 control-point detector
  * @param {string} [input.workDir] - temp/backup location (task artifacts dir)
- * @returns {{changedFiles: string[], testFilesTouched: string[]}}
+ * @param {boolean} [input.dryRun] - validate + plan only; never writes (gate planning)
+ * @returns {{changedFiles: string[], testFilesTouched: string[], newFiles: string[], deletedFiles: string[]}}
  */
-export function applyPatchTransaction({ cloneDir, files, authorizePath, isTestFile, workDir }) {
+export function applyPatchTransaction({ cloneDir, files, authorizePath, isTestFile, workDir, dryRun = false }) {
   for (const file of files) {
     for (const path of [file.oldPath, file.newPath]) {
       if (path !== null && !authorizePath(path)) {
@@ -241,7 +242,7 @@ export function applyPatchTransaction({ cloneDir, files, authorizePath, isTestFi
 
   // Phase 1: compute every post-image in memory. Any failure here leaves
   // the clone untouched by construction.
-  /** @type {Array<{path:string, content:string, existed:boolean}>} */
+  /** @type {Array<{path:string, content:string, existed:boolean, remove?:boolean}>} */
   const writes = [];
   for (const file of files) {
     const sourcePath = file.oldPath;
@@ -257,18 +258,18 @@ export function applyPatchTransaction({ cloneDir, files, authorizePath, isTestFi
     const currentLines = existed && sourceAbs !== null ? splitLines(readFileSync(sourceAbs, 'utf8')) : [];
     const nextLines = applyHunks(currentLines, file);
     if (targetPath === null) {
-      writes.push({ path: /** @type {string} */ (sourcePath), content: '', existed: true }); // deletion marker
+      writes.push({ path: /** @type {string} */ (sourcePath), content: '', existed: true, remove: true }); // deletion
     } else {
       writes.push({ path: targetPath, content: joinLines(nextLines), existed });
       if (sourcePath !== null && sourcePath !== targetPath) {
-        writes.push({ path: sourcePath, content: '', existed: true }); // rename: remove source
+        writes.push({ path: sourcePath, content: '', existed: true, remove: true }); // rename: remove source
       }
     }
   }
 
   // Phase 2: syntax-level quick check on the post-images (plan §7 step 7).
   for (const write of writes) {
-    if (write.content === '' && write.existed) continue; // deletion
+    if (write.remove) continue;
     if (write.path.endsWith('.json')) {
       try {
         JSON.parse(write.content);
@@ -279,6 +280,15 @@ export function applyPatchTransaction({ cloneDir, files, authorizePath, isTestFi
   }
 
   // Phase 3: write through temp files with backups and full rollback.
+  const changedFiles = [...new Set(writes.map((w) => w.path))];
+  const newFiles = writes.filter((w) => !w.existed).map((w) => w.path);
+  const deletedFiles = writes.filter((w) => w.remove === true).map((w) => w.path);
+  const testFilesTouched = typeof isTestFile === 'function'
+    ? changedFiles.filter((path) => isTestFile(path) && writes.some((w) => w.path === path && w.existed))
+    : [];
+  if (dryRun) {
+    return { changedFiles, testFilesTouched, newFiles, deletedFiles };
+  }
   const tmpRoot = workDir ?? join(cloneDir, '.patch-tmp');
   mkdirSync(tmpRoot, { recursive: true });
   /** @type {Array<{backup:string, target:string}>} */
@@ -293,7 +303,7 @@ export function applyPatchTransaction({ cloneDir, files, authorizePath, isTestFi
         backups.push({ backup, target });
       }
       const staged = join(tmpRoot, `staged-${tag}-${index}`);
-      if (write.content === '' && write.existed) {
+      if (write.remove === true) {
         rmSync(target);
       } else {
         mkdirSync(resolve(target, '..'), { recursive: true });
@@ -309,10 +319,5 @@ export function applyPatchTransaction({ cloneDir, files, authorizePath, isTestFi
     throw new PatchRejection('PATCH_CONTEXT_MISMATCH', `atomic write failed and was rolled back: ${/** @type {Error} */ (error).message}`);
   }
   for (const { backup } of backups) rmSync(backup, { force: true });
-
-  const changedFiles = [...new Set(writes.map((w) => w.path))];
-  const testFilesTouched = typeof isTestFile === 'function'
-    ? changedFiles.filter((path) => isTestFile(path) && writes.some((w) => w.path === path && w.existed))
-    : [];
-  return { changedFiles, testFilesTouched };
+  return { changedFiles, testFilesTouched, newFiles, deletedFiles };
 }

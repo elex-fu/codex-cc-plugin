@@ -1,17 +1,24 @@
 /**
- * R2 Action Gate for read-only actions (plan §5 — `read` / `search`).
+ * R2 Action Gate for read-only actions (plan §5 — `read` / `search`) and,
+ * from M2, `apply_patch` planning (plan §7).
  *
  * The gate is the only path through which Claude-originated actions touch
  * the isolated clone. Every action is schema-validated, authorized against
- * the task's `read_paths` and budget-limited before any byte is read.
- * Write and command actions are dispatched here too — and rejected until
- * their milestones land — so the gate is fail-closed by construction.
+ * the task's `read_paths`/`allowed_paths` and budget-limited before any
+ * byte is read. For `apply_patch` the gate only PLANS: it parses the diff,
+ * authorizes every target, dry-runs the zero-fuzz application in memory
+ * and returns the plan. The turn runner owns the atomic write, the
+ * manifest/checkpoint update and the §4.3 test-modification control point,
+ * because those need ledger access the gate deliberately does not have.
+ * Command actions are rejected here until their milestone lands, so the
+ * gate stays fail-closed by construction.
  */
 
 import { readFileSync, readdirSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { validateAction } from './schema/task-protocol.mjs';
+import { parseUnifiedDiff, applyPatchTransaction, PatchRejection, PATCH_REJECTIONS } from './patch-transaction.mjs';
 
 /** Bounded read/search budgets (independent of model output). */
 export const ACTION_GATE_LIMITS = Object.freeze({
@@ -32,7 +39,20 @@ export const ACTION_GATE_REJECTIONS = Object.freeze([
   'NOT_FOUND',
   'NOT_A_FILE',
   'REGEX_UNSAFE',
+  'PATCH_TOO_LARGE',
+  'TOO_MANY_CHANGED_FILES',
+  ...PATCH_REJECTIONS,
 ]);
+
+/**
+ * §4.3 control-point detector: an existing test file whose assertions a
+ * patch modifies. Conservative path heuristic — matches conventional test
+ * locations and suffixes; Codex can widen it via spec conventions later.
+ * @param {string} path
+ */
+export function isTestFilePath(path) {
+  return /(^|\/)(test|tests|__tests__|spec)(\/|$)/.test(path) || /\.(test|spec)\.[cm]?[jt]sx?$/.test(path);
+}
 
 export class ActionRejection extends Error {
   /** @param {string} code @param {string} message */
@@ -241,16 +261,66 @@ function literalPrefix(glob) {
 }
 
 /**
- * Gate entry point: validate, authorize and execute one read-only action.
- * Non-read-only types are rejected until their milestone lands.
+ * Plan an `apply_patch` action: parse, authorize against allowed_paths,
+ * dry-run the zero-fuzz application in memory and enforce patch budgets.
+ * Returns the serializable result plus the in-memory plan the turn runner
+ * needs to commit the write (never serialized).
+ * @param {object} input
+ * @param {string} input.cloneDir
+ * @param {Record<string, any>} input.args - action arguments ({patch})
+ * @param {object} input.patchContext
+ * @param {string[]} input.patchContext.allowedPaths
+ * @param {number} input.patchContext.maxPatchBytes
+ * @param {number} input.patchContext.maxChangedFiles
+ * @param {string[]} input.patchContext.existingChangedFiles - manifest keys so far
+ * @param {(path: string) => boolean} [input.patchContext.isTestFile]
+ * @returns {{result: Record<string, unknown>, plan: {files: import('./patch-transaction.mjs').FilePatch[], testFilesTouched: string[]}}}
+ */
+export function planApplyPatch({ cloneDir, args, patchContext }) {
+  const patchText = args.patch;
+  if (Buffer.byteLength(patchText, 'utf8') > patchContext.maxPatchBytes) {
+    throw new ActionRejection('PATCH_TOO_LARGE', `patch exceeds max_patch_bytes: ${patchContext.maxPatchBytes}`);
+  }
+  const files = parseUnifiedDiff(patchText);
+  const authorizePath = (/** @type {string} */ path) => isPathAuthorized(path, patchContext.allowedPaths);
+  const dry = applyPatchTransaction({
+    cloneDir,
+    files,
+    authorizePath,
+    isTestFile: patchContext.isTestFile ?? isTestFilePath,
+    dryRun: true,
+  });
+  const totalChanged = new Set([...patchContext.existingChangedFiles, ...dry.changedFiles]);
+  if (totalChanged.size > patchContext.maxChangedFiles) {
+    throw new ActionRejection(
+      'TOO_MANY_CHANGED_FILES',
+      `patch would bring changed files to ${totalChanged.size}, above max_changed_files: ${patchContext.maxChangedFiles}`,
+    );
+  }
+  return {
+    result: {
+      changed_files: dry.changedFiles,
+      new_files: dry.newFiles,
+      deleted_files: dry.deletedFiles,
+      test_files_touched: dry.testFilesTouched,
+      patch_bytes: Buffer.byteLength(patchText, 'utf8'),
+    },
+    plan: { files, testFilesTouched: dry.testFilesTouched },
+  };
+}
+
+/**
+ * Gate entry point: validate, authorize and execute one action.
+ * Non-enabled types are rejected until their milestone lands.
  * @param {object} input
  * @param {string} input.cloneDir
  * @param {string[]} input.readPaths
  * @param {Record<string, any>} input.action
  * @param {Set<string>} [input.enabledTypes]
- * @returns {{ok:true, result:unknown} | {ok:false, rejection:{code:string,message:string}}}
+ * @param {Parameters<typeof planApplyPatch>[0]['patchContext']} [input.patchContext] - required when apply_patch is enabled
+ * @returns {{ok:true, result:unknown, plan?:unknown} | {ok:false, rejection:{code:string,message:string}}}
  */
-export function executeGatedAction({ cloneDir, readPaths, action, enabledTypes = new Set(['read', 'search']) }) {
+export function executeGatedAction({ cloneDir, readPaths, action, enabledTypes = new Set(['read', 'search']), patchContext }) {
   const validation = validateAction(action);
   if (!validation.valid) {
     return {
@@ -269,12 +339,19 @@ export function executeGatedAction({ cloneDir, readPaths, action, enabledTypes =
     };
   }
   try {
+    if (typed.type === 'apply_patch') {
+      if (patchContext === undefined) {
+        return { ok: false, rejection: { code: 'ACTION_TYPE_DISABLED', message: 'apply_patch has no patch context in this profile' } };
+      }
+      const planned = planApplyPatch({ cloneDir, args: typed.arguments, patchContext });
+      return { ok: true, result: planned.result, plan: planned.plan };
+    }
     const result = typed.type === 'read'
       ? executeRead(cloneDir, readPaths, typed.arguments)
       : executeSearch(cloneDir, readPaths, typed.arguments);
     return { ok: true, result };
   } catch (error) {
-    if (error instanceof ActionRejection) {
+    if (error instanceof ActionRejection || error instanceof PatchRejection) {
       return { ok: false, rejection: { code: error.code, message: error.message } };
     }
     throw error;

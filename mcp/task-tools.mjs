@@ -13,10 +13,10 @@
  * prompts or credentials (plan §13).
  */
 
-import { existsSync, mkdirSync, realpathSync, statSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 
 import { hashDomain } from './schema/canonical.mjs';
 import {
@@ -524,8 +524,6 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory }) {
         return { body: taskFailure('TASK_NOT_FOUND', 'unknown task_id', requestId), isError: true };
       }
       const tip = ledger.journalTip(task.task_id);
-      // plan_only candidate: the evidence-bound analysis bundle. Patch
-      // candidates (candidate_patch_v1) arrive with M2 and share this slot.
       /** @type {Record<string, any> | null} */
       let candidate = null;
       const finishRecord = ledger.listActions(task.task_id).find((action) => {
@@ -535,7 +533,7 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory }) {
           return false;
         }
       });
-      if (finishRecord) {
+      if (finishRecord && task.profile === 'plan_only') {
         const finish = JSON.parse(/** @type {string} */ (finishRecord.result_json));
         candidate = {
           artifact_type: 'analysis_bundle_v1',
@@ -545,6 +543,32 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory }) {
           spec_revision: task.spec_revision,
           base_revision: task.base_revision,
           checkpoint_hash: task.current_checkpoint,
+          summary: finish.summary,
+          acceptance_coverage: finish.acceptance_coverage,
+          known_risks: finish.known_risks,
+          usage: JSON.parse(/** @type {string} */ (task.budget_used)),
+          journal_hash: tip.tip_hash,
+        };
+      }
+      if (finishRecord && task.profile !== 'plan_only') {
+        // Patch candidate: bind the cumulative candidate.patch artifact to
+        // the checkpoint + manifest recorded at finish time (plan §7).
+        const finish = JSON.parse(/** @type {string} */ (finishRecord.result_json));
+        const candidatePatchPath = join(tasksDir, task.task_id, 'artifacts', 'candidate.patch');
+        const manifestPath = join(tasksDir, task.task_id, 'artifacts', 'manifest.json');
+        const patchText = existsSync(candidatePatchPath) ? readFileSync(candidatePatchPath, 'utf8') : '';
+        candidate = {
+          artifact_type: 'candidate_patch_v1',
+          task_id: task.task_id,
+          task_key: task.task_key,
+          task_spec_hash: task.task_spec_hash,
+          spec_revision: task.spec_revision,
+          base_revision: task.base_revision,
+          checkpoint_hash: task.current_checkpoint,
+          patch: patchText,
+          patch_hash: `sha256:${createHash('sha256').update(patchText).digest('hex')}`,
+          changed_file_manifest: existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, 'utf8')) : {},
+          changed_file_manifest_hash: task.changed_file_manifest_hash,
           summary: finish.summary,
           acceptance_coverage: finish.acceptance_coverage,
           known_risks: finish.known_risks,
