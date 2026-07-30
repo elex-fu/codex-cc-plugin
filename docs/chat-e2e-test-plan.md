@@ -13,9 +13,9 @@
 
 ## 当前状态
 
-- 当前里程碑：M2 已完成（代码项），M3（未开始）
+- 当前里程碑：M3 已完成（代码项），M4/M5（未开始）
 - 执行中的任务：无
-- 最近更新：2026-07-31 M2 全部代码项完成（patch 事务 + seed/scope + continue 工具），451 项测试全绿；real Claude canary 待实机执行；下一任务：M3 注册命令
+- 最近更新：2026-07-31 M3 全部代码项完成（命令策略 + 执行器 + 证据绑定；生产接线保持禁用待 M4），469 项测试全绿；real Claude canary 待实机执行；下一任务：M4 Sandbox 资格
 
 ## 里程碑任务
 
@@ -66,11 +66,16 @@
 
 ### M3：注册命令
 
-- [ ] command policy loader（`.codex/claude-tasks.json`）
-- [ ] argv / cwd / env 校验（禁 shell 字符串、默认禁网、HOME 私有、凭据过滤）
-- [ ] 测试证据格式（绑定 checkpoint + command_definition_hash + environment_hash）
-- [ ] 暂不对外启用
-- [ ] 验收：配置 hash 绑定、未注册命令拒绝、输出上限、进程树回收通过
+- [x] command policy loader（`.codex/claude-tasks.json`）
+  （`mcp/command-policy.mjs`；subset-schema 校验、policy 文件 hash、per-command definition hash；createTask 冻结 resolved-commands.json 并 journal commands_resolved）
+- [x] argv / cwd / env 校验（禁 shell 字符串、默认禁网、HOME 私有、凭据过滤）
+  （argv 仅数组、argv[0] 裸名走固定 PATH、cwd/writable_paths 不得逃逸、network 仅 deny、env 白名单无凭据/代理）
+- [x] 测试证据格式（绑定 checkpoint + command_definition_hash + environment_hash）
+  （§8 evidence：input/resulting checkpoint、stdout/stderr hash、truncated、residual_processes；`candidate_patch_v1.test_evidence`）
+- [x] 暂不对外启用
+  （turn loop 经注入 executor 启用；生产 runTask 不接 executor，patch_test 命令动作返回 ACTION_TYPE_DISABLED 待 M4）
+- [x] 验收：配置 hash 绑定、未注册命令拒绝、输出上限、进程树回收通过
+  （command-policy/command-runner/task-command 共 18 项测试；越界写 COMMAND_SCOPE_VIOLATION fail-closed）
 
 ### M4：SandboxBackend 资格
 
@@ -107,3 +112,4 @@
 | 2026-07-31 | M1 收尾：claude_task_run（密封 turn 模型、OCC、状态门、懒 clone）、cost/wall 预算计量、analysis_bundle_v1、M1 验收；428 项测试全绿 |
 | 2026-07-31 | M2 任务 1-2：unified diff parser（zero-fuzz）+ 原子补丁事务（全量回滚）；gate/turn-loop/ledger 接线（sole-action 规则、recordPatchAction、candidate_patch_v1）；443 项测试全绿 |
 | 2026-07-31 | M2 任务 3-4：seed_patches hash 校验 + snapshot 前应用、写路径相交 TASK_SCOPE_CONFLICT；claude_task_continue（request_changes/spec_revision 链、测试修改批准、scope 批准）；451 项测试全绿 |
+| 2026-07-31 | M3：命令策略 loader（hash 绑定 + 冻结定义）、argv/cwd/env 白名单校验、进程组执行器（超时/取消/输出上限/残留回收）、越界写侦探式 fail-closed、§8 证据进 result bundle；469 项测试全绿 |
