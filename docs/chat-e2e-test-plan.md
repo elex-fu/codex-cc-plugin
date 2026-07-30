@@ -13,9 +13,9 @@
 
 ## 当前状态
 
-- 当前里程碑：M1 已完成（代码项），M2（未开始）
+- 当前里程碑：M2 已完成（代码项），M3（未开始）
 - 执行中的任务：无
-- 最近更新：2026-07-31 M1 全部代码项完成（run 工具 + result bundle + 验收），428 项测试全绿；real Claude canary 待实机执行；下一任务：M2 补丁事务
+- 最近更新：2026-07-31 M2 全部代码项完成（patch 事务 + seed/scope + continue 工具），451 项测试全绿；real Claude canary 待实机执行；下一任务：M3 注册命令
 
 ## 里程碑任务
 
@@ -49,13 +49,20 @@
 
 ### M2：`patch_only`
 
-- [ ] unified diff parser（zero-fuzz 精确匹配）
-- [ ] 原子 patch transaction（部分应用一律失败）
-- [ ] checkpoint 与 immutable artifact
-- [ ] seed_patches 应用、并行任务写路径相交检测（TASK_SCOPE_CONFLICT）
-- [ ] 测试断言修改控制点（暂停等 Codex 批准）
-- [ ] Codex request_changes 循环（spec_revision 版本链）
-- [ ] 验收：路径逃逸、binary、symlink、部分应用、重复动作全部 fail closed
+- [x] unified diff parser（zero-fuzz 精确匹配）
+  （`mcp/patch-transaction.mjs`；binary/mode/submodule/rename 越界/绝对路径/重复目标硬拒绝，8 项单测）
+- [x] 原子 patch transaction（部分应用一律失败）
+  （内存 post-image → 语法快检 → temp+backup 写入带全量回滚；多文件迟到 mismatch 不留半补丁）
+- [x] checkpoint 与 immutable artifact
+  （`ledger.recordPatchAction` 同事务换 manifest；per-action patch + manifest.json + 累积 candidate.patch；`claude_task_result` 返回 candidate_patch_v1）
+- [x] seed_patches 应用、并行任务写路径相交检测（TASK_SCOPE_CONFLICT）
+  （artifact_hash 校验后于 snapshot 前 zero-fuzz 应用；静态前缀保守重叠判定，取消任务释放 scope）
+- [x] 测试断言修改控制点（暂停等 Codex 批准）
+  （改既有测试文件 → blocked + pending-patch.json，无任何字节写入；approve 后按 CURRENT checkpoint 重规划提交）
+- [x] Codex request_changes 循环（spec_revision 版本链）
+  （`claude_task_continue`：request_changes 反馈注入 resume brief；approve_test_modification / approve_scope；identity/seed 字段跨版本不可变）
+- [x] 验收：路径逃逸、binary、symlink、部分应用、重复动作全部 fail closed
+  （task-patch/task-seed-scope/task-continue 共 18 项 fake Claude 确定性测试；重放幂等不重复应用）
 
 ### M3：注册命令
 
@@ -98,3 +105,5 @@
 | 2026-07-30 | M1 任务 1-2：隔离 clone（--no-local、snapshot 密封、submodule/LFS/symlink 拒绝）与 read/search Action Gate（glob 授权、ReDoS 防护）；412 项测试全绿 |
 | 2026-07-30 | M1 任务 3：Turn Protocol 驱动循环（批次执行、结果回注、malformed 3/6 上限、finish AC 强制校验、重放幂等）；422 项测试全绿 |
 | 2026-07-31 | M1 收尾：claude_task_run（密封 turn 模型、OCC、状态门、懒 clone）、cost/wall 预算计量、analysis_bundle_v1、M1 验收；428 项测试全绿 |
+| 2026-07-31 | M2 任务 1-2：unified diff parser（zero-fuzz）+ 原子补丁事务（全量回滚）；gate/turn-loop/ledger 接线（sole-action 规则、recordPatchAction、candidate_patch_v1）；443 项测试全绿 |
+| 2026-07-31 | M2 任务 3-4：seed_patches hash 校验 + snapshot 前应用、写路径相交 TASK_SCOPE_CONFLICT；claude_task_continue（request_changes/spec_revision 链、测试修改批准、scope 批准）；451 项测试全绿 |
