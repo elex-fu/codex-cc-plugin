@@ -1,0 +1,86 @@
+# R2 开发任务状态跟踪
+
+> 创建：2026-07-30
+> 目标（goal）：按 [R2 方案](r2-codex-managed-claude-development-plan-2026-07-27.md)（v2）完成
+> Codex 调度 Claude 执行确定性开发任务的开发内容。
+> 驱动方式：/loop 每 30 分钟检查一次本文件状态并继续执行。
+
+## 循环执行规则
+
+1. 有任务仍在执行（后台任务未结束）→ 跳过，等待下一次。
+2. 任务暂停/未执行 → 对照方案检查剩余任务，更新本文件状态，继续完成。
+3. 全部任务完成 → 暂停循环，不再执行。
+
+## 当前状态
+
+- 当前里程碑：M0（进行中）
+- 执行中的任务：无
+- 最近更新：2026-07-30 M0 任务 1 完成（协议 schema），下一任务：SQLite ledger
+
+## 里程碑任务
+
+### M0：协议和账本
+
+- [x] TaskSpecV1 / ActionV1 / BatchV1 / ResultBundleV1 JSON Schema（含 spec_revision、seed_patches 字段）
+  （`mcp/schema/task-protocol.mjs`，15 项单测通过）
+- [ ] SQLite task/action/checkpoint ledger（唯一约束幂等、transaction 一致性、单 writer lease schema 预留、WAL）
+- [ ] `claude_task_create` / `claude_task_status` / `claude_task_cancel` / `claude_task_result` 工具（不调用模型、不创建 clone）
+- [ ] interrupted 恢复：Bridge 启动时非终态任务转 interrupted
+- [ ] 验收：并发、崩溃恢复、action/batch 幂等、stale checkpoint 测试通过
+
+### M1：`plan_only`
+
+- [ ] 隔离 clone（`git clone --no-local`、snapshot hash、受保护路径硬校验）
+- [ ] read / search 动作
+- [ ] Turn Protocol 驱动循环：批次执行、结果回注、malformed 纠错（连续 3 / 累计 6 上限）、finish 强制校验（AC 覆盖）
+- [ ] budget、cancel、interrupted 恢复
+- [ ] Codex result bundle
+- [ ] 验收：主工作区零变化；越界读、取消、残留进程测试通过
+
+### M2：`patch_only`
+
+- [ ] unified diff parser（zero-fuzz 精确匹配）
+- [ ] 原子 patch transaction（部分应用一律失败）
+- [ ] checkpoint 与 immutable artifact
+- [ ] seed_patches 应用、并行任务写路径相交检测（TASK_SCOPE_CONFLICT）
+- [ ] 测试断言修改控制点（暂停等 Codex 批准）
+- [ ] Codex request_changes 循环（spec_revision 版本链）
+- [ ] 验收：路径逃逸、binary、symlink、部分应用、重复动作全部 fail closed
+
+### M3：注册命令
+
+- [ ] command policy loader（`.codex/claude-tasks.json`）
+- [ ] argv / cwd / env 校验（禁 shell 字符串、默认禁网、HOME 私有、凭据过滤）
+- [ ] 测试证据格式（绑定 checkpoint + command_definition_hash + environment_hash）
+- [ ] 暂不对外启用
+- [ ] 验收：配置 hash 绑定、未注册命令拒绝、输出上限、进程树回收通过
+
+### M4：SandboxBackend 资格
+
+- [ ] macOS/Codex permission profile 或其他独立后端
+- [ ] 文件、网络、Unix socket、HOME、进程 hostile fixtures
+- [ ] backend identity hash
+- [ ] 未通过时 `patch_test` 保持隐藏
+
+### M5：Codex E2E
+
+- [ ] 新 Codex 任务 create → run → result
+- [ ] Codex 应用候选 patch、目标工作区复测
+- [ ] request_changes 返工、cancel、版本漂移
+- [ ] 插件更新后的缓存/数据兼容
+
+## 每阶段共同验收门槛（方案 §15）
+
+- [ ] unit test
+- [ ] fake Claude deterministic integration
+- [ ] real Claude canary
+- [ ] real Codex new-task trace
+- [ ] release evidence
+- [ ] capability gate
+
+## 执行日志
+
+| 时间 | 事件 |
+|---|---|
+| 2026-07-30 | 初始化任务状态文件，设置 /loop 每 30 分钟检查 |
+| 2026-07-30 | 修复 setup-probe 时间炸弹测试（S0 报告 7 天 max_age 过期）；提交 R1 强化工作与方案 v2；完成 M0 任务 1（协议 schema + 15 项单测），381 项测试全绿 |
