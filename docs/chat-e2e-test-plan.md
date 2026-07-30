@@ -13,9 +13,9 @@
 
 ## 当前状态
 
-- 当前里程碑：M4 已完成（代码项 + 本机资格通过），M5 代码项已完成，待实机验收
+- 当前里程碑：M0–M5 全部代码项完成；real Claude canary 实机通过；仅剩 real Codex new-task trace（需真实 Codex 会话）
 - 执行中的任务：无
-- 最近更新：2026-07-31 M5 Codex E2E 确定性集成测试完成（全旅程：create→run→result→Codex 侧应用 patch→目标复测→request_changes 返工→版本漂移→cancel→重启兼容），476 项测试全绿；real Claude canary / real Codex trace 待实机执行
+- 最近更新：2026-07-31 real Claude canary PASS（修复两个无状态注入缺陷后）；476 项测试全绿；下一任务：real Codex new-task trace（实机）
 
 ## 里程碑任务
 
@@ -98,14 +98,24 @@
   （request_changes 反馈注入后二次 run 产出通过复测的候选；stale expected_checkpoint → STALE_CHECKPOINT；cancel 幂等且终态后 run → STALE_STATE）
 - [x] 插件更新后的缓存/数据兼容
   （关闭并重开 ledger 模拟插件重启/更新：boot recovery 不破坏终态、checkpoint 重派生校验通过、journal 哈希链保留、taskStatus 可发现）
-- [ ] real Claude canary（待实机：真实模型跑一个 patch_only 小任务）
+- [x] real Claude canary（2026-07-30 实机通过：真实 sonnet 经生产路径跑通 patch_only 小任务——5 turns/3 actions/0 malformed/$0.11；候选 patch 在全新 clone 上应用并通过复测，源工作区零变化；证据 `docs/evidence/real-claude-canary-2026-07-30.json`。canary 暴露并修复两个无状态注入缺陷：任务简报与精确 action contract 必须每轮携带）
 - [ ] real Codex new-task trace（待实机：真实 Codex 会话走 create→run→result→应用→复测）
+
+#### real Codex trace 实机清单（待执行）
+
+1. 真实 Codex 会话加载插件 MCP（claude-delegator），确认 6 个 `claude_task_*` 工具可见
+2. 准备 scratch git 仓库（单个可改文件 + 一条验收标准），`claude_task_create`（patch_only）
+3. `claude_task_run` → 断言 `awaiting_review`；`claude_task_result` 取 `candidate_patch_v1`
+4. Codex 在目标工作区的独立 clone 上 `git apply --check && git apply` 候选 patch 并复测
+5. 故意否决首个候选走一次 `claude_task_continue(request_changes)`，验证返工循环
+6. `claude_task_cancel` 验证终态；`claude_task_status` 验证 `checkpoint_consistent: true`
+7. 全程断言源工作区 `git status` 为空；trace 记录回本文件执行日志
 
 ## 每阶段共同验收门槛（方案 §15）
 
 - [x] unit test（M0–M5 各阶段单测全绿，累计 476 项）
 - [x] fake Claude deterministic integration（M1–M3 fake 模型测试 + M5 全旅程 E2E）
-- [ ] real Claude canary（待实机执行）
+- [x] real Claude canary（2026-07-30 实机通过，证据 docs/evidence/real-claude-canary-2026-07-30.json；`scripts/canary-managed-task.mjs` 可重复执行）
 - [ ] real Codex new-task trace（待实机执行）
 - [x] release evidence（verify-release / verify-runtime-qualification / verify-sandbox-qualification 探针）
 - [x] capability gate（node:sqlite 门控、sandbox 资格门控、bypass 扫描 lint）
@@ -125,3 +135,4 @@
 | 2026-07-31 | M3：命令策略 loader（hash 绑定 + 冻结定义）、argv/cwd/env 白名单校验、进程组执行器（超时/取消/输出上限/残留回收）、越界写侦探式 fail-closed、§8 证据进 result bundle；469 项测试全绿 |
 | 2026-07-31 | M4：Seatbelt sandbox 后端（deny-default SBPL、realpath 化、node 运行时最小放行）+ 5 个 hostile fixture 本机全部拒绝 + backend identity hash 资格门控（7 天过期）；475 项测试全绿 |
 | 2026-07-31 | M5：Codex E2E 确定性集成测试——create→run→result→独立 clone 应用候选 patch→复测失败→request_changes 返工→复测通过→STALE_CHECKPOINT 版本漂移→cancel 幂等/终态→重启后 ledger/journal/checkpoint 兼容；476 项测试全绿；real Claude canary 与 real Codex trace 待实机 |
+| 2026-07-31 | real Claude canary 实机执行（`scripts/canary-managed-task.mjs`）：第一轮暴露无状态注入缺陷（后续轮 prompt 只有裸结果，模型丢失任务上下文 request_scope）；修复后第二轮暴露 action contract 缺陷（apply_patch 参数形状/format 枚举未逐轮声明，3 次 malformed）；两处修复提交后 canary PASS——真实 sonnet 5 turns/3 actions/0 malformed/$0.11，候选 patch 应用+复测通过，证据入库 |
