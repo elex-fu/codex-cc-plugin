@@ -216,17 +216,24 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
   db.exec('PRAGMA foreign_keys = ON');
   db.exec('PRAGMA busy_timeout = 5000');
   db.exec(SCHEMA_SQL);
+  // Schema migration (additive only): M1 stores the validated TaskSpec with
+  // the task row — it is the authorization source for the action gate.
+  const columns = db.prepare("SELECT name FROM pragma_table_info('tasks')").all()
+    .map((row) => /** @type {Record<string, any>} */ (row).name);
+  if (!columns.includes('task_spec_json')) {
+    db.exec('ALTER TABLE tasks ADD COLUMN task_spec_json TEXT');
+  }
 
   const iso = () => new Date(now()).toISOString();
 
   const statements = {
     insertTask: db.prepare(`
       INSERT INTO tasks (
-        task_id, task_key, spec_revision, task_spec_hash, parent_task_id,
+        task_id, task_key, spec_revision, task_spec_hash, task_spec_json, parent_task_id,
         seed_artifact_hashes, workspace_identity_hash, workspace_snapshot_hash,
         base_revision, state, profile, current_checkpoint, changed_file_manifest_hash,
         lease_owner, created_at, updated_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (task_key, workspace_identity_hash, base_revision) DO NOTHING
     `),
     selectTask: db.prepare('SELECT * FROM tasks WHERE task_id = ?'),
@@ -368,6 +375,7 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
           record.task_key,
           record.spec_revision,
           record.task_spec_hash,
+          record.task_spec !== undefined ? canonicalJson(record.task_spec) : null,
           record.parent_task_id ?? null,
           canonicalJson(record.seed_artifact_hashes ?? []),
           record.workspace_identity_hash,
