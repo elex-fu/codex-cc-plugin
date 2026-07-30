@@ -13,9 +13,9 @@
 
 ## 当前状态
 
-- 当前里程碑：M0 已完成，M1（未开始）
+- 当前里程碑：M1（进行中）
 - 执行中的任务：无
-- 最近更新：2026-07-30 M0 全部完成（schema + ledger + 四工具 + 验收测试），397 项测试全绿
+- 最近更新：2026-07-30 M1 任务 1-2 完成（隔离 clone + read/search 动作门），412 项测试全绿；下一任务：Turn Protocol 驱动循环
 
 ## 里程碑任务
 
@@ -34,10 +34,13 @@
 
 ### M1：`plan_only`
 
-- [ ] 隔离 clone（`git clone --no-local`、snapshot hash、受保护路径硬校验）
-- [ ] read / search 动作
+- [x] 隔离 clone（`git clone --no-local`、snapshot hash、受保护路径硬校验）
+  （`mcp/task-workspace.mjs` + `ledger.sealSnapshot`；submodule/LFS/symlink/特殊文件硬拒绝，6 项单测）
+- [x] read / search 动作
+  （`mcp/action-gate.mjs`；read_paths glob 授权、行窗口/截断、ReDoS 防护、scope 收窄不放宽，9 项单测）
 - [ ] Turn Protocol 驱动循环：批次执行、结果回注、malformed 纠错（连续 3 / 累计 6 上限）、finish 强制校验（AC 覆盖）
 - [ ] budget、cancel、interrupted 恢复
+  （cancel 与 interrupted 已在 M0 ledger 层完成；剩余：run 循环内 budget 计量与强制停止）
 - [ ] Codex result bundle
 - [ ] 验收：主工作区零变化；越界读、取消、残留进程测试通过
 
@@ -89,3 +92,4 @@
 | 2026-07-30 | 初始化任务状态文件，设置 /loop 每 30 分钟检查 |
 | 2026-07-30 | 修复 setup-probe 时间炸弹测试（S0 报告 7 天 max_age 过期）；提交 R1 强化工作与方案 v2；完成 M0 任务 1（协议 schema + 15 项单测），381 项测试全绿 |
 | 2026-07-30 | 完成 M0 任务 2-4 与验收：SQLite ledger（幂等/CAS/崩溃恢复/lease）、四个 claude_task_* 工具（capability gated）、interrupted 恢复；397 项测试全绿，M0 关闭 |
+| 2026-07-30 | M1 任务 1-2：隔离 clone（--no-local、snapshot 密封、submodule/LFS/symlink 拒绝）与 read/search Action Gate（glob 授权、ReDoS 防护）；412 项测试全绿 |
