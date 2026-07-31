@@ -180,6 +180,8 @@
 
 - [x] **控制点决策未绑定 blocked_reason（8190a7f）**：approve/reject_test_modification、approve_scope 原只查 state=blocked（+pending 文件存在）；陈旧 pending-patch.json 可让错误决策"解除"无关的 BUDGET_EXHAUSTED 阻断，approve 情形甚至会提交 Codex 以为是另一个控制点的陈旧补丁。三决策现各绑定自身 blocked_reason，回归测试入库（预算阻断 + 植入 pending → 三错误决策全部 STALE_STATE）；§4.4 补绑定规则
 - [x] action-gate read/search 深挖定谳无洞：search scope 子集检查未归一化 `..`/空段 glob，但每文件授权在 dirent 派生的真实相对路径上执行，`..` glob 永远无法匹配真实路径——conservative 方向只可能误拒不会误放；read/search 预算、二进制跳过、敏感路径（§6 硬编码）均符合方案
+- [x] **runTask 懒重建 clone 丢 seed 链（95a5aa6）**：数据丢失/legacy 行的懒 provision 不带 seed_patches，而 sealSnapshot 对已有 seal 静默 no-op——带 seed 任务会在与密封快照分歧的工作区上运行。现按创建路径重放：hash 重验 seed（失败 SEED_ARTIFACT_INVALID fail-closed）→ 应用 → seal；测试覆盖重建一致性与种子丢失
+- [x] runTask 排序核对：状态门 → 漂移扫描 → model_policy 身份 → 能力门 → 懒 clone → executor 二次资格确认 → 循环，全部 fail-closed；depends_on 仅 schema 校验（去重/无自依赖）符合 §10.1 职责划分（DAG 调度属 Codex 侧，数据依赖经 seed 链传递）
 
 ## 执行日志
 
