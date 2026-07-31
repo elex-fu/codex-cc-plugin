@@ -34,6 +34,8 @@ import { buildSeatbeltProfile, loadSandboxQualification } from './sandbox-backen
 
 export const DOMAIN_TASK_SPEC = 'task-spec';
 export const DOMAIN_WORKSPACE_IDENTITY = 'workspace-identity';
+export const DOMAIN_TASK_SEED_SET = 'task-seed-set';
+export const DOMAIN_TASK_GENESIS = 'task-genesis';
 
 /** Plan §13 codes the M0 tools can emit, plus lookup failures. */
 export const R2_TASK_ERROR_CODES = Object.freeze([
@@ -338,6 +340,31 @@ export function verifyWorkspaceRepo(workspaceRoot, baseRevision) {
 }
 
 /**
+ * Checkpoint genesis (plan §5.2): binds the journal chain root to the
+ * workspace snapshot at base_revision, the base itself and the seed set.
+ * The snapshot component is the base commit's git tree hash — a
+ * content-addressed snapshot of the workspace, available before the
+ * isolated clone exists (the clone snapshot is sealed separately).
+ * @param {string} canonicalRoot @param {string} baseRevision @param {string[]} seedArtifactHashes
+ */
+export function computeGenesisHash(canonicalRoot, baseRevision, seedArtifactHashes) {
+  const probe = spawnSync(
+    'git',
+    ['rev-parse', '--verify', '--quiet', `${baseRevision}^{tree}`],
+    { cwd: canonicalRoot, encoding: 'utf8', timeout: 10_000 },
+  );
+  if (probe.status !== 0) {
+    throw new Error(`base_revision tree unresolvable for genesis: ${baseRevision}`);
+  }
+  const seedSetHash = hashDomain(DOMAIN_TASK_SEED_SET, [...seedArtifactHashes].sort());
+  return hashDomain(DOMAIN_TASK_GENESIS, {
+    workspace_snapshot_hash: probe.stdout.trim(),
+    base_revision: baseRevision,
+    seed_set_hash: seedSetHash,
+  });
+}
+
+/**
  * Open the ledger under the plugin state root and run boot recovery once:
  * every non-terminal task from a previous Bridge process becomes
  * `interrupted` and waits for an explicit Codex decision (plan §4.1).
@@ -506,6 +533,11 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
         base_revision: typed.base_revision,
         profile: typed.profile,
         expires_at: new Date(Date.now() + typed.budgets.max_wall_time_ms * 4).toISOString(),
+        genesis_hash: computeGenesisHash(
+          repo.canonicalRoot,
+          typed.base_revision,
+          typed.seed_patches.map(/** @param {{artifact_hash:string}} s */ (s) => s.artifact_hash),
+        ),
       });
       if (outcome.status === 'conflict') {
         return {

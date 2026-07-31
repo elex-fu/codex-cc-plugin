@@ -250,6 +250,12 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
   if (!columns.includes('blocked_reason')) {
     db.exec('ALTER TABLE tasks ADD COLUMN blocked_reason TEXT');
   }
+  // Checkpoint genesis root (plan §5.2): the journal's first entry chains
+  // from sha256(workspace_snapshot ‖ base_revision ‖ seed_set). NULL marks
+  // pre-genesis rows, whose chains keep the legacy zero root.
+  if (!columns.includes('genesis_hash')) {
+    db.exec('ALTER TABLE tasks ADD COLUMN genesis_hash TEXT');
+  }
   // Result payloads are stored so idempotent replays return the original
   // results, not just the original hashes (plan §5.1/§5.3).
   for (const table of ['actions', 'batches']) {
@@ -268,8 +274,8 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
         task_id, task_key, spec_revision, task_spec_hash, task_spec_json, parent_task_id,
         seed_artifact_hashes, workspace_identity_hash, workspace_snapshot_hash,
         base_revision, state, profile, current_checkpoint, changed_file_manifest_hash,
-        lease_owner, created_at, updated_at, expires_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        lease_owner, created_at, updated_at, expires_at, genesis_hash
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (task_key, workspace_identity_hash, base_revision) DO NOTHING
     `),
     selectTask: db.prepare('SELECT * FROM tasks WHERE task_id = ?'),
@@ -344,7 +350,13 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
   function appendJournal(taskId, kind, payload) {
     const tip = /** @type {{seq:number, entry_hash:string} | undefined} */ (statements.journalTipRow.get(taskId));
     const seq = tip ? tip.seq + 1 : 1;
-    const prevHash = tip ? tip.entry_hash : GENESIS_HASH;
+    // Plan §5.2: the chain root (journal_tip_hash[0]) is the task's genesis
+    // hash — sha256(workspace_snapshot ‖ base_revision ‖ seed_set) — not a
+    // constant. Rows predating the genesis column keep the zero root.
+    const genesis = tip
+      ? null
+      : /** @type {string} */ (/** @type {Record<string, any> | undefined} */ (statements.selectTask.get(taskId))?.genesis_hash ?? GENESIS_HASH);
+    const prevHash = tip ? tip.entry_hash : /** @type {string} */ (genesis);
     const entryHash = computeEntryHash(prevHash, taskId, kind, payload);
     statements.insertJournal.run(taskId, seq, entryHash, prevHash, kind, canonicalJson(payload), iso());
     return { seq, entry_hash: entryHash, prev_hash: prevHash };
@@ -449,6 +461,7 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
           timestamp,
           timestamp,
           record.expires_at ?? null,
+          record.genesis_hash ?? null,
         );
         if (Number(insert.changes) !== 1) throw new TaskLedgerError('TASK_CONFLICT', 'task insert lost an identity race');
         const journal = appendJournal(record.task_id, 'task_created', {
