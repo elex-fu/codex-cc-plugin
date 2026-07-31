@@ -229,6 +229,11 @@
 - [x] TaskSpec/Batch/Action schema 边界全量核对定谳：预算六项均有 min/max（turns≤500、cost≤$20、patch≤1MB、changed_files≤32），allowed/read paths≤64 条，AC≤上限，seed_patches≤8，所有字符串 maxLength；RELATIVE_PATH/GLOB 模式拒绝绝对路径/`..` 段/控制字符（≤512 字符）——无无界数组/字符串的 DoS 面
 - [x] turn prompt 尺寸推导：stateless 注入内容全部有界——objective≤4096、AC 条数 capped、action contract 定长、manifest≤32 文件×512 字符、feedback≤16 条、turn results 受 read/search 字节预算与 max_results≤1000 约束；单轮 prompt 上限由构成部分闭式求和可得，不存在随任务历史增长的注入项（manifest 是增量态非累积日志）
 
+### 深审第十五轮（2026-08-01）：canonical JSON 哈希基岩
+
+- [x] canonical.mjs 全层复核定谳：深递归键排序（根键 replacer 模式明文禁止，R1-F0-01/06 教训）、非标量/稀疏数组/Symbol 键/非 plain object/孤代理对全部响亮拒绝、域分隔 + frame 版本前缀；canonicalJson→parse→canonicalJson 往返稳定（verifyJournalChain 重推的前提成立）
+- [x] journal payload 的 undefined 通路排查：recordIdempotent 调用点 `?? null` 归一；理论漏网值会在事务内抛错→回滚→响亮失败（fail-closed 方向），不会写入半态
+
 ## 执行日志
 
 | 时间 | 事件 |
