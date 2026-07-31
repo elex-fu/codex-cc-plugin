@@ -192,3 +192,4 @@
 | 2026-07-31 | 深审第三轮：§4.1 boot recovery 主动回收残留进程（4ce578d + v3.1 机制注记 f91dd8a，修复 zombie 存活误判）；§7–§12 复查零新偏差；507 项测试全绿。方案 v3.1 与实现逐节对齐，深审进入维护性巡检 |
 | 2026-07-31 | 维护性巡检：补救浪潮后重跑 real Claude canary（af3ba66，证据 docs/evidence/real-claude-canary-2026-07-31.json）——生产路径 5 turns/3 actions/0 malformed/$0.11，候选应用+复测通过，源工作区零变化，实机确认无回归 |
 | 2026-07-31 | 深审第四轮（实机 trace 驱动）：action_id 跨轮复用改 turn 反馈（b37aa64，修真实崩溃）；turn-trace.jsonl 旁路可观测性 + PATCH_CONTEXT_MISMATCH 行级反馈（26f3057）；real Codex trace 复跑 PASS——8/16 轮内含 2 次补丁拒绝自纠 + 1 次 ACTION_CONFLICT 自纠，turn-trace 证实反馈环闭环；再据 trace 把 PATCH_PARSE_ERROR 头部提示补强（77a3bc0），证据 docs/evidence/real-codex-trace-2026-07-31-r2.json |
+| 2026-08-01 | 深审第五轮（数据模型/测试矩阵逐行核对）：§15 矩阵全类别有测试（SPECIAL_FILE_PRESENT 判定不可达纵深防御）；§13 载体注记补 TEST_RESULT_UNKNOWN/COMMAND_NOT_REGISTERED；§4.2 惰性 clone、§4.4 approve_scope 补入方案；ActionRecord 补 batch_id（75d2bd4）；**任务身份补 seed_set_hash 四元组 + 存量库表重建迁移（31832f7）**——修复同 key 换 seed 链误撞 TASK_CONFLICT 的 DAG 断点；§11 结果包字段全覆盖定谳；509 项测试全绿 |
