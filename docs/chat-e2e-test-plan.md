@@ -153,7 +153,8 @@
 - [x] action_id 跨轮复用 → turn 反馈（b37aa64）：实机 trace 抓到一个真崩溃级 bug——真实模型每轮重编 action_id，(task_id, action_id) 唯一约束在执行后炸成 INTERNAL_ERROR；改为执行前静态预检、冲突作为 ACTION_CONFLICT turn 反馈（checkpoint 不变），回归测试入库
 - [x] 反馈环可观测性缺口（26f3057）：静态拒绝批次按方案 §5.3 不推进 checkpoint、journal 无痕——实机 trace 显示模型 30 轮内 14 次复读同一文件、journal 却看不到其间的补丁尝试，反馈环曾是黑盒。新增 per-task `turn-trace.jsonl` 旁路（非 hash 链 journal）：每轮 model_batch / turn_feedback（turn_error+message）/ malformed / run_stop 全量落盘
 - [x] PATCH_CONTEXT_MISMATCH 行级反馈（26f3057）：原消息只有 "does not match at the stated lines"，无状态模型只能盲复读；现给出首个分歧行 expected vs actual（80 字符截断，遵守 §13 不落全文的限制）
-- [ ] real Codex trace 复跑到 PASS 并入库证据（进行中）
+- [x] PATCH_PARSE_ERROR 头部形状提示（77a3bc0）：PASS trace 的 turn-trace 显示模型两次发无 `diff --git` 头的裸 diff（正是此前 30 轮复读循环的失败模式）；拒绝消息现给出完整 header 形状
+- [x] real Codex trace 复跑 PASS（2026-07-31，证据 docs/evidence/real-codex-trace-2026-07-31-r2.json）：8/16 轮内完成——2 次补丁拒绝→自纠、1 次 ACTION_CONFLICT→换新 id、finish 验收；全程反馈环经 turn-trace.jsonl 可观测
 
 ## 执行日志
 
@@ -178,3 +179,4 @@
 | 2026-07-31 | 深审后续：A1 resume/retry 显式门禁 + 零残留证据（1b6ac7e）、A3 genesis 公式绑定（ef70ded）、A2 VERSION_DRIFT 漂移迁移 + 命令策略重绑定恢复（27eb45e）、B5 结构化 feedback（b8a690d）、C8 显式 TTL 清理 job（b0b333a）、方案文本修订 v3.1；505 项测试全绿（503 pass + 2 skip）|
 | 2026-07-31 | 深审第三轮：§4.1 boot recovery 主动回收残留进程（4ce578d + v3.1 机制注记 f91dd8a，修复 zombie 存活误判）；§7–§12 复查零新偏差；507 项测试全绿。方案 v3.1 与实现逐节对齐，深审进入维护性巡检 |
 | 2026-07-31 | 维护性巡检：补救浪潮后重跑 real Claude canary（af3ba66，证据 docs/evidence/real-claude-canary-2026-07-31.json）——生产路径 5 turns/3 actions/0 malformed/$0.11，候选应用+复测通过，源工作区零变化，实机确认无回归 |
+| 2026-07-31 | 深审第四轮（实机 trace 驱动）：action_id 跨轮复用改 turn 反馈（b37aa64，修真实崩溃）；turn-trace.jsonl 旁路可观测性 + PATCH_CONTEXT_MISMATCH 行级反馈（26f3057）；real Codex trace 复跑 PASS——8/16 轮内含 2 次补丁拒绝自纠 + 1 次 ACTION_CONFLICT 自纠，turn-trace 证实反馈环闭环；再据 trace 把 PATCH_PARSE_ERROR 头部提示补强（77a3bc0），证据 docs/evidence/real-codex-trace-2026-07-31-r2.json |
