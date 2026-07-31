@@ -183,6 +183,11 @@
 - [x] **runTask 懒重建 clone 丢 seed 链（95a5aa6）**：数据丢失/legacy 行的懒 provision 不带 seed_patches，而 sealSnapshot 对已有 seal 静默 no-op——带 seed 任务会在与密封快照分歧的工作区上运行。现按创建路径重放：hash 重验 seed（失败 SEED_ARTIFACT_INVALID fail-closed）→ 应用 → seal；测试覆盖重建一致性与种子丢失
 - [x] runTask 排序核对：状态门 → 漂移扫描 → model_policy 身份 → 能力门 → 懒 clone → executor 二次资格确认 → 循环，全部 fail-closed；depends_on 仅 schema 校验（去重/无自依赖）符合 §10.1 职责划分（DAG 调度属 Codex 侧，数据依赖经 seed 链传递）
 
+### 深审第八轮（2026-08-01）：取消并发与预算执行面
+
+- [x] **cancel 与在途 turn 无协调（842815d）**：claude_task_cancel 落终态后 turn 循环仍继续调模型（烧钱）、在途 finish 批次完成一次静默 no-op 迁移——run_outcome 报 awaiting_review 而任务已 cancelled，终态后仍有 journal 提交。现 turn 边界协作式取消：不再发起新模型调用、跨取消的 turn 输出整体丢弃不执行、run_outcome 新增 cancelled；已执行完成的命令仍提交证据；§4.1 补语义注记
+- [x] **每轮 CLI 上限与任务预算脱钩（0e3c8a7）**：turn 模型用适配器默认（$0.5/全量超时），单个失控 turn 可在 loop-top 检查前超支 max_cost_usd；turnCapsFor 按剩余额度推导每轮上限（取适配器默认与任务余额较紧者）接入 modelFactory，单测覆盖新鲜/消耗/耗尽三态
+
 ## 执行日志
 
 | 时间 | 事件 |
