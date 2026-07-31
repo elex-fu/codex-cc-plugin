@@ -780,7 +780,6 @@ started_at / finished_at
 ```text
 task_id
 batch_id
-batch_type
 request_hash
 expected_checkpoint
 result_hash
@@ -788,6 +787,10 @@ resulting_checkpoint
 state
 started_at / finished_at
 ```
+
+（v3.1：初稿字段表中的 `batch_type` 已移除——本设计中批次唯一来源是
+模型 turn，命令动作在模型批次内流转，不存在第二种批次类型，该字段
+无生产者亦无消费者。）
 
 `BatchRecord` 的 `(task_id, batch_id)` 唯一约束实现批次重放幂等；ActionRecord
 记录批次内逐动作证据，但事务提交和 checkpoint 推进以 BatchRecord 为边界。
@@ -836,6 +839,9 @@ patch 校验失败经 turn feedback 回注 Claude，测试失败以 checkpoint �
 （超时、信号退出）以 checkpoint 绑定的结构化证据 `{timed_out: true,
 exit_code: -1}` 表达，Claude 经 turn feedback 看到并可重新运行，
 `COMMAND_NOT_REGISTERED` 也走 turn feedback 载体。
+`BUDGET_EXHAUSTED` 不作为 MCP 错误出现：预算耗尽迁移为
+`blocked(blocked_reason="BUDGET_EXHAUSTED")`（§4.4），Codex 经
+`request_changes` 携带修订预算的 `revised_task_spec` 放行或终止任务。
 
 错误消息不能包含源文件正文、完整 patch、原始 prompt 或凭据。
 

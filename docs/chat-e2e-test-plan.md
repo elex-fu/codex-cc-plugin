@@ -193,6 +193,15 @@
 - [x] **verifyCheckpoint 仅校验 tip，中间条目篡改不可见（def32a4）**：journal 哈希链的价值在全链——仅重推 tip+checkpoint 时，改掉中间条目 payload（保留已存哈希）无法被检出。新增 verifyJournalChain 全链审计：seq 连续性、自 genesis 的 prev_hash 链接、逐条 computeEntryHash 重推、tip+checkpoint 复核；trace 脚本接线（证据新增 journal_chain），篡改测试覆盖 payload 伪造与链接篡改两类
 - [x] turn 模型子进程环境核对定谳无泄漏：runtime-adapter 的 spawn 不传 env → process-supervisor 走 buildMinimalEnv() 白名单基座（PATH 重建 + HOME/USER/TMPDIR/LANG/TERM），父进程凭据/代理变量（ANTHROPIC_API_KEY、AWS_*、HTTP_PROXY 等）不进子进程；Claude 认证经 HOME 下的 keychain/credentials 文件而非环境变量，与 §8 命令执行器的白名单语义一致（R1-F1-03 防线覆盖模型路径）
 
+### 深审第十轮（2026-08-01）：错误模型/数据模型/预算计量/GC 逐面核对
+
+- [x] §13 错误码表 vs R2_TASK_ERROR_CODES 全量对照：15 个表列码载体全部有据（PATCH_REJECTED/TEST_FAILED/COMMAND_NOT_REGISTERED/TEST_RESULT_UNKNOWN 走 turn feedback 或证据载体，SANDBOX_UNAVAILABLE 收窄为 create 门）；补 BUDGET_EXHAUSTED 载体注记——该码同样不作为 MCP 错误出现，而是 blocked_reason + request_changes 修订路径
+- [x] §12 数据模型逐字段核对：12.1 TaskRecord 21 字段与 tasks 表全对齐（含 seed_set_hash 四元组与表重建迁移注记）；12.2 ActionRecord 含 batch_id 全对齐；**12.3 batch_type 判定为孤儿字段**（全方案仅此一处出现，无取值枚举、无生产者/消费者——批次唯一来源是模型 turn）——从方案字段表移除并注明
+- [x] lease/fencing 定谳按方案后置：§12 明确"M0 单 writer，lease/fencing 字段先行落 schema，多 worker 执行器后置启用"——acquireLease 仅在 schema/测试层存在符合方案，非缺口
+- [x] 预算计量信任链定谳：cost_usd 锚定经 S0-S2 hash 绑定的 claude 二进制计量（非模型自报），turnCapsFor 把每轮 --max-budget-usd 压到任务余额；CLI 漏报 cost（null→0）为软点，但被 max_turns × 每轮上限兜底，总敞口有界
+- [x] journal 写入路径核对：appendJournal + advanceCheckpoint 全部在 BEGIN IMMEDIATE 事务内（§12"transaction 保证 journal 与 checkpoint 一致"落地）；payload 存 canonicalJson、verifyJournalChain parse 后重推，规范化往返稳定
+- [x] task-gc 与 §16 显式 TTL job 语义一致（dry-run 默认、仅过期终态、ledger/journal 保留审计）；containment 校验（resolve 后必须是管理根直接子级）+ lstat symlink 拒绝到位
+
 ## 执行日志
 
 | 时间 | 事件 |
@@ -222,3 +231,4 @@
 | 2026-08-01 | 深审第七轮（控制点绑定深挖）：approve/reject/approve_scope 三决策绑定各自 blocked_reason（8190a7f，陈旧 pending-patch 无法错解控制点）；懒重建 clone 重放 seed 链（95a5aa6）；action-gate read/search 深挖定谳无洞；515 项测试全绿 |
 | 2026-08-01 | 深审第八轮（取消并发与预算执行面）：turn 边界协作式取消（842815d，跨取消 turn 输出丢弃、不再烧模型调用）；turnCapsFor 每轮 CLI 上限绑定任务余额（0e3c8a7）；516 项测试全绿 |
 | 2026-08-01 | 深审第九轮（journal 全链审计）：verifyJournalChain 全链重推（def32a4，中间条目篡改可检出，trace 证据接 journal_chain）；turn 模型子进程环境白名单核对定谳无泄漏；516 项测试全绿 |
+| 2026-08-01 | 深审第十轮（错误模型/数据模型/预算/GC）：§13 补 BUDGET_EXHAUSTED 载体注记；§12.3 移除孤儿字段 batch_type；§12.1/12.2 全对齐；lease 后置启用符合方案；预算计量信任链（CLI 计量 + 每轮余额上限）与 journal 事务一致性定谳；task-gc 防逃逸到位 |
