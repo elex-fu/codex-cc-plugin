@@ -817,8 +817,10 @@ started_at / finished_at
 载体注记（v3.1）：`PATCH_REJECTED` 与 `TEST_FAILED` 不作为 MCP 错误出现——
 patch 校验失败经 turn feedback 回注 Claude，测试失败以 checkpoint 绑定的
 证据进入 result bundle，Codex 据此 `request_changes`；两码保留给未来需要
-同步暴露的宿主。`SANDBOX_UNAVAILABLE` 被"未通过资格即收窄 patch_test 能力 +
-在途任务 `blocked(VERSION_DRIFT)`"的设计取代，不再单独返回。
+同步暴露的宿主。`SANDBOX_UNAVAILABLE` 仅在**新建** patch_test 任务时作为
+能力收窄返回（§16：相关绑定不当前即禁止新建该 profile 的任务）；在途任务
+不走该码，而是 `blocked(VERSION_DRIFT)` 等待重新资格化或修订，执行路径
+任何情况下不得裸跑。
 `TEST_RESULT_UNKNOWN` 同理不作为独立 MCP 错误出现：测试结果不确定
 （超时、信号退出）以 checkpoint 绑定的结构化证据 `{timed_out: true,
 exit_code: -1}` 表达，Claude 经 turn feedback 看到并可重新运行，

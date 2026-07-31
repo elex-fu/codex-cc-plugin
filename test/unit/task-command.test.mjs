@@ -67,7 +67,14 @@ function specFor(repo, overrides = {}) {
 function makeContext() {
   const stateRoot = mkdtempSync(join(tmpdir(), 'task-cmd-state-'));
   const ledger = openManagedTaskLedger(stateRoot);
-  const handlers = createTaskToolHandlers({ ledger, tasksDir: join(stateRoot, 'tasks'), modelFactory: async () => null });
+  const handlers = createTaskToolHandlers({
+    ledger,
+    tasksDir: join(stateRoot, 'tasks'),
+    modelFactory: async () => null,
+    // These tests drive the turn loop with an injected executor; the
+    // create-time patch_test capability gate (plan §16) is not under test.
+    sandboxQualified: () => true,
+  });
   return { ledger, handlers, stateRoot };
 }
 

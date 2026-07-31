@@ -151,3 +151,33 @@ test('parallel tasks with intersecting write scopes get TASK_SCOPE_CONFLICT', sk
   assert.equal(replay.body.status, 'existing');
   ctx.ledger.close();
 });
+
+test('same task_key on a DIFFERENT seed chain is not skipped by the scope check (plan §12.1 identity)', skip, () => {
+  const repo = makeRepo();
+  writeFileSync(join(repo.dir, 'seed.patch'), SEED_PATCH);
+  const ctx = makeContext();
+  const seedless = ctx.handlers.createTask(specFor(repo, { task_key: 'chain', allowed_paths: ['src/auth/**'] }));
+  assert.equal(seedless.isError, false, JSON.stringify(seedless.body));
+
+  // Same key/base but a different seed set = a different task (plan §12.1).
+  // Its overlapping write scope must still conflict — the idempotent-replay
+  // skip must not swallow it.
+  const seeded = ctx.handlers.createTask(specFor(repo, {
+    task_key: 'chain',
+    allowed_paths: ['src/auth/**'],
+    seed_patches: [{ artifact_hash: sha256(SEED_PATCH), patch_path: 'seed.patch' }],
+  }));
+  assert.equal(seeded.isError, true);
+  assert.equal(/** @type {any} */ (seeded.body).error.code, 'TASK_SCOPE_CONFLICT');
+
+  // With a disjoint scope the same-key seeded task creates fine.
+  const disjointSeeded = ctx.handlers.createTask(specFor(repo, {
+    task_key: 'chain',
+    allowed_paths: ['src/billing/**'],
+    read_paths: ['src/auth/**', 'src/billing/**'],
+    seed_patches: [{ artifact_hash: sha256(SEED_PATCH), patch_path: 'seed.patch' }],
+  }));
+  assert.equal(disjointSeeded.isError, false, JSON.stringify(disjointSeeded.body));
+  assert.notEqual(disjointSeeded.body.task_id, seedless.body.task_id);
+  ctx.ledger.close();
+});

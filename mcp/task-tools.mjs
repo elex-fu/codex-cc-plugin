@@ -52,6 +52,7 @@ export const R2_TASK_ERROR_CODES = Object.freeze([
   'SEED_ARTIFACT_INVALID',
   'MODEL_UNAVAILABLE',
   'RESIDUAL_PROCESSES',
+  'SANDBOX_UNAVAILABLE',
   'INTERNAL_ERROR',
 ]);
 
@@ -535,8 +536,9 @@ function taskView(task, extra = {}) {
  * @param {(input: {task: Record<string, any>, spec: Record<string, any>, signal?: AbortSignal}) => Promise<((turn: {prompt:string, turnIndex:number, signal?:AbortSignal}) => Promise<any>) | null>} [deps.modelFactory]
  * @param {() => Promise<string | null>} [deps.claudeExecutableIdentity] - resolves the CURRENT Claude executable file hash for model_policy drift checks (plan §2.1); absent → declared identities cannot be verified → fail closed
  * @param {(tasksDir: string) => number} [deps.residualProcessScanner] - counts live processes referencing the managed task area for the resume gate (plan §4.4); -1 = unobservable (fail closed)
+ * @param {(stateRoot: string) => boolean} [deps.sandboxQualified] - whether this host holds a CURRENT sandbox qualification; gates patch_test creation (plan §16: capability narrowing), default reads the persisted qualification
  */
-export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeExecutableIdentity, residualProcessScanner = scanResidualProcesses }) {
+export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeExecutableIdentity, residualProcessScanner = scanResidualProcesses, sandboxQualified = (stateRoot) => loadSandboxQualification(stateRoot).qualified }) {
   /**
    * The hash `claude_task_decide` binds a verdict to (plan §4.5): for
    * patch profiles the sha256 of the cumulative candidate.patch artifact
@@ -650,13 +652,27 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
         commandBinding = { policyHash: policy.policyHash, resolved: resolution.resolved };
       }
 
+      // Plan §16 capability narrowing: a binding relevant to the requested
+      // profile must be CURRENT at creation — new patch_test tasks are
+      // refused while this host lacks a fresh sandbox qualification
+      // (in-flight tasks instead block with VERSION_DRIFT at run time).
+      if (typed.profile === 'patch_test' && !sandboxQualified(resolve(tasksDir, '..'))) {
+        return {
+          body: taskFailure('SANDBOX_UNAVAILABLE', 'patch_test requires a current sandbox qualification on this host; qualify the sandbox backend before creating the task (plan §16)', requestId),
+          isError: true,
+        };
+      }
+
       // Parallel write-scope intersection (plan §6): another active task in
       // the same workspace whose allowed_paths could overlap fails closed.
       if (typed.allowed_paths.length > 0) {
+        const seedSetHash = hashDomain(DOMAIN_TASK_SEED_SET, [.../** @type {string[]} */ (typed.seed_patches.map(/** @param {{artifact_hash:string}} s */ (s) => s.artifact_hash))].sort());
         const active = ledger.listActiveTasksByWorkspace(workspaceIdentityHash);
         for (const other of active) {
-          // Same identity is idempotent replay, handled by createTask below.
-          if (other.task_key === typed.task_key && other.base_revision === typed.base_revision) continue;
+          // Same identity is idempotent replay, handled by createTask below
+          // — and identity includes the seed set (plan §12.1), so a same-key
+          // task on a different seed chain is NOT skipped here.
+          if (other.task_key === typed.task_key && other.base_revision === typed.base_revision && other.seed_set_hash === seedSetHash) continue;
           let otherAllowed = /** @type {string[]} */ ([]);
           try {
             otherAllowed = JSON.parse(/** @type {string} */ (other.task_spec_json)).allowed_paths ?? [];

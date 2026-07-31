@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -124,6 +124,9 @@ let currentTaskId = '';
 test('missing sandbox qualification blocks a patch_test task with VERSION_DRIFT; re-qualification + revision recovers', skip, async () => {
   const repo = makeRepo(true);
   const ctx = makeContext();
+  // Qualify at creation (plan §16: the profile gate narrows creation), then
+  // LOSE the qualification to put an in-flight task on stale bindings.
+  persistSandboxQualification(ctx.stateRoot, qualification);
   const created = ctx.handlers.createTask(specFor(repo, {
     profile: 'patch_test',
     command_ids: ['unit'],
@@ -131,6 +134,7 @@ test('missing sandbox qualification blocks a patch_test task with VERSION_DRIFT;
   }));
   assert.equal(created.isError, false, JSON.stringify(created.body));
   currentTaskId = /** @type {string} */ (created.body.task_id);
+  rmSync(join(ctx.stateRoot, 'qualification'), { recursive: true, force: true });
 
   // No qualification persisted in this state root → drift block, no model call.
   const blocked = await ctx.handlers.runTask({ task_id: currentTaskId });
@@ -161,6 +165,29 @@ test('missing sandbox qualification blocks a patch_test task with VERSION_DRIFT;
   const run = await ctx.handlers.runTask({ task_id: currentTaskId });
   assert.equal(run.isError, false, JSON.stringify(run.body));
   assert.equal(run.body.run_outcome, 'awaiting_review');
+  ctx.ledger.close();
+});
+
+test('creating a patch_test task without a current sandbox qualification fails closed (plan §16)', skip, async () => {
+  const repo = makeRepo(true);
+  const ctx = makeContext();
+  const spec = specFor(repo, { profile: 'patch_test', command_ids: ['unit'], objective: 'Run the unit command.' });
+
+  // No qualification → capability narrowing refuses creation (new tasks
+  // never reach the in-flight VERSION_DRIFT path).
+  const refused = ctx.handlers.createTask(spec);
+  assert.equal(refused.isError, true);
+  assert.equal(/** @type {any} */ (refused.body).error.code, 'SANDBOX_UNAVAILABLE');
+  assert.equal(ctx.ledger.listActiveTasksByWorkspace('x').length, 0, 'no task row may be created');
+
+  // Qualify → the same spec creates.
+  persistSandboxQualification(ctx.stateRoot, qualification);
+  const created = ctx.handlers.createTask(spec);
+  assert.equal(created.isError, false, JSON.stringify(created.body));
+
+  // plan_only and patch_only are unaffected by the sandbox gate.
+  const lite = ctx.handlers.createTask(specFor(repo, { task_key: 'lite-task' }));
+  assert.equal(lite.isError, false, JSON.stringify(lite.body));
   ctx.ledger.close();
 });
 
