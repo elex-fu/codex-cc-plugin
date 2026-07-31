@@ -183,6 +183,10 @@ export const TASK_TOOL_SCHEMAS = Object.freeze((() => {
       name: 'claude_task_status',
       description: 'Query managed task state, budget use and the current checkpoint.',
       outputSchema: TOOL_RESULT_OUTPUT_SCHEMA,
+      // Honest MCP annotation: status is a pure ledger read. Hosts (e.g.
+      // codex exec) auto-approve annotated read-only tools without an
+      // interactive elicitation surface.
+      annotations: Object.freeze({ readOnlyHint: true }),
       inputSchema: Object.freeze({
         type: 'object',
         properties: { task_id: { type: 'string' } },
@@ -240,6 +244,8 @@ export const TASK_TOOL_SCHEMAS = Object.freeze((() => {
       name: 'claude_task_result',
       description: 'Fetch the candidate patch bundle and verification evidence for a managed task.',
       outputSchema: TOOL_RESULT_OUTPUT_SCHEMA,
+      // Read-only like status: returns persisted artifacts, mutates nothing.
+      annotations: Object.freeze({ readOnlyHint: true }),
       inputSchema: Object.freeze({
         type: 'object',
         properties: { task_id: { type: 'string' } },
