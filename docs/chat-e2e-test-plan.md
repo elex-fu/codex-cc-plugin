@@ -170,3 +170,4 @@
 | 2026-07-31 | 缺口 6 §18 场景实机化：确定性集成测试走真实 Seatbelt 执行器（控制点阻断/批准、失败证据 checkpoint 绑定、返工通过、独立 clone 验证、decide accept 绑 artifact、目标漂移 Codex 侧 repair 任务、重启裁决可验证）；修复 fixture 命令 argv（node --test 需显式文件）；489 项测试全绿，提交 dbd97a4。6 项明确剩余任务全部完成，转入持续深审对比 |
 | 2026-07-31 | 深审后续：A1 resume/retry 显式门禁 + 零残留证据（1b6ac7e）、A3 genesis 公式绑定（ef70ded）、A2 VERSION_DRIFT 漂移迁移 + 命令策略重绑定恢复（27eb45e）、B5 结构化 feedback（b8a690d）、C8 显式 TTL 清理 job（b0b333a）、方案文本修订 v3.1；505 项测试全绿（503 pass + 2 skip）|
 | 2026-07-31 | 深审第三轮：§4.1 boot recovery 主动回收残留进程（4ce578d + v3.1 机制注记 f91dd8a，修复 zombie 存活误判）；§7–§12 复查零新偏差；507 项测试全绿。方案 v3.1 与实现逐节对齐，深审进入维护性巡检 |
+| 2026-07-31 | 维护性巡检：补救浪潮后重跑 real Claude canary（af3ba66，证据 docs/evidence/real-claude-canary-2026-07-31.json）——生产路径 5 turns/3 actions/0 malformed/$0.11，候选应用+复测通过，源工作区零变化，实机确认无回归 |
