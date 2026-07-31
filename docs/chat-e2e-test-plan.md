@@ -120,6 +120,17 @@
 - [x] release evidence（verify-release / verify-runtime-qualification / verify-sandbox-qualification 探针）
 - [x] capability gate（node:sqlite 门控、sandbox 资格门控、bypass 扫描 lint）
 
+## 缺口闭环（方案深审后，2026-07-31）
+
+方案全绿后对照 v3 文档逐节深审，识别 4 个功能缺口 + 4 个部分偏差；以下为用户批准的 6 项修复，全部落地并测试：
+
+- [x] 缺口 1：`claude_task_decide`（§4.5）— accepted/abandoned 终态，仅 awaiting_review 可达；绑定 expected_checkpoint + candidate_artifact_hash（patch profile 绑 candidate.patch 内容哈希，plan_only 绑 journal tip）；task_decision journal 事件不可变。提交 0ac20dc，`test/unit/task-decide.test.mjs`
+- [x] 缺口 2：预算耗尽 → blocked（§4.3/§4.4）— spec 预算耗尽从硬停改为 blocked(BUDGET_EXHAUSTED)；revised_task_spec 载体放行预算修订恢复（blocked 状态下 feedback 可空）。提交 859f2a9
+- [x] 缺口 3：`reject_test_modification` 对称控制点 — blocked + pending-patch 存在 + 拒绝理由必填；删除未应用 artifact，理由经 continue_decision 注入恢复简报。提交 3023b08
+- [x] 缺口 4：`model_policy` 进 TaskSpecV1（可选、可经 spec_revision 修订）— {resolved_model_id, effort, claude_executable_identity}；runTask 校验声明的可执行体身份（无法解析/漂移 → MODEL_UNAVAILABLE fail-closed）；server 按 policy 钉住 model/effort。提交 ded5b96 + 236f569
+- [x] 缺口 5：`blocked_reason` 结构化 — BLOCKED_REASONS 枚举、tasks 表加列（additive 迁移）、transitionState 强制（blocked 必须带已知原因，离开即清除）、taskView 暴露；VERSION_DRIFT 保留为预留值。提交 0e1f895
+- [x] 缺口 6：§18 场景实机化 — 确定性集成测试走真实 Seatbelt 执行器：测试修改控制点阻断→批准、注册命令失败（checkpoint 绑定证据）→同任务返工→通过、Codex 独立 clone 验候选 + decide(accept) 绑 artifact、目标漂移由 Codex 侧停手并开 repair 任务（Bridge 不误报漂移检测）、重启后裁决可验证。提交 dbd97a4，`test/integration/task-acceptance-s18.test.mjs`；489 项测试全绿
+
 ## 执行日志
 
 | 时间 | 事件 |
@@ -137,3 +148,6 @@
 | 2026-07-31 | M5：Codex E2E 确定性集成测试——create→run→result→独立 clone 应用候选 patch→复测失败→request_changes 返工→复测通过→STALE_CHECKPOINT 版本漂移→cancel 幂等/终态→重启后 ledger/journal/checkpoint 兼容；476 项测试全绿；real Claude canary 与 real Codex trace 待实机 |
 | 2026-07-31 | real Claude canary 实机执行（`scripts/canary-managed-task.mjs`）：第一轮暴露无状态注入缺陷（后续轮 prompt 只有裸结果，模型丢失任务上下文 request_scope）；修复后第二轮暴露 action contract 缺陷（apply_patch 参数形状/format 枚举未逐轮声明，3 次 malformed）；两处修复提交后 canary PASS——真实 sonnet 5 turns/3 actions/0 malformed/$0.11，候选 patch 应用+复测通过，证据入库 |
 | 2026-07-31 | real Codex new-task trace 实机执行（`scripts/trace-codex-e2e.mjs`）：逐个攻破 codex exec MCP 审批门（auto-cancel → readOnlyHint + per-server approve）、资格绑定失效（源码变更 → 重发布）、内部错误可观测性（bridge-error.log）；最终 PASS——真实 Codex 自主完成全旅程，任务 awaiting_review、checkpoint 一致、复测通过、源工作区零变化。✅ 方案全部完成，按规则 3 暂停循环 |
+| 2026-07-31 | 方案深审（代码 vs v3 文档逐节对照）：4 功能缺口（decide 终态/预算 blocked/reject 对称/model_policy 绑定）+ 4 部分偏差（blocked_reason、§18 实机化等）；用户批准 6 项修复清单，/loop 每小时监督恢复 |
+| 2026-07-31 | 缺口 1-5 闭环：decide（0ac20dc）、预算 blocked+修订（859f2a9）、reject_test_modification（3023b08）、model_policy（ded5b96+236f569，含一次 typecheck 被管道掩盖的事故教训——必须用 grep -c "error TS" 验证）、blocked_reason 结构化（0e1f895）；486 项测试全绿 |
+| 2026-07-31 | 缺口 6 §18 场景实机化：确定性集成测试走真实 Seatbelt 执行器（控制点阻断/批准、失败证据 checkpoint 绑定、返工通过、独立 clone 验证、decide accept 绑 artifact、目标漂移 Codex 侧 repair 任务、重启裁决可验证）；修复 fixture 命令 argv（node --test 需显式文件）；489 项测试全绿，提交 dbd97a4。6 项明确剩余任务全部完成，转入持续深审对比 |
