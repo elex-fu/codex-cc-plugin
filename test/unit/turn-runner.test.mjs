@@ -444,6 +444,30 @@ test('turn-trace.jsonl records every turn outcome including static rejections', 
   ledger.close();
 });
 
+test('cancel during a model turn discards the turn output unexecuted (plan §4.1)', skip, async () => {
+  const repo = makeRepo();
+  const { ledger, task, cloneDir, taskId } = makeRunningTask(repo);
+  const model = fakeModel([
+    () => readBatch(ledger, taskId, nextIds()),
+    () => {
+      // claude_task_cancel lands while this turn is in flight.
+      ledger.transitionState(taskId, { to: 'cancelled', terminalReason: 'TASK_CANCELLED' });
+      return finishBatch(ledger, taskId, nextIds(), `sha256:${'0'.repeat(64)}`);
+    },
+    () => readBatch(ledger, taskId, nextIds()),
+  ]);
+  const outcome = await runTurnLoop({ ledger, task, cloneDir, invokeModel: model });
+  assert.equal(outcome.outcome, 'cancelled');
+  const row = ledger.getTask(taskId);
+  assert.equal(row.state, 'cancelled', 'no finish transition after the terminal state');
+  // Only the pre-cancel read was recorded; the in-flight finish is gone.
+  assert.equal(ledger.listActions(taskId).length, 1);
+  assert.equal(ledger.verifyCheckpoint(taskId), true);
+  const trace = readFileSync(join(cloneDir, '..', 'artifacts', 'turn-trace.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(trace[trace.length - 1].outcome, 'cancelled');
+  ledger.close();
+});
+
 test('stale expected_checkpoint is fed back without state change', skip, async () => {
   const repo = makeRepo();
   const { ledger, task, cloneDir, taskId } = makeRunningTask(repo);

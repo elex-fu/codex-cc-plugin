@@ -145,6 +145,12 @@ checkpoint 重新进入动作循环）或 cancel。Bridge 不自动续跑，避�
 代替持久化 pgid，避免 pid 复用后误杀无关进程；存活判定读取 ps 状态，僵尸不
 计为存活；扫描不可观测时 resume 保持 fail-closed。）
 
+`running → cancelled` 是协作式取消（v3.1 注记）：`claude_task_cancel` 作为独立
+控制调用在 turn 执行途中落账，动作循环在 **turn 边界**生效——不再发起新的模型
+调用，在途 turn 的输出整体丢弃不执行（不产生新动作、不写补丁、不发生 finish
+状态迁移）；已经执行完成的命令仍提交其证据（它确实运行过），run_outcome 报
+`cancelled`。
+
 ### 4.2 `claude_task_create`
 
 输入示例：

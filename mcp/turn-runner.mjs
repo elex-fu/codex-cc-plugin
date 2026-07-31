@@ -55,6 +55,7 @@ export const TURN_OUTCOMES = Object.freeze([
   'failed',
   'budget_exhausted',
   'turn_cap_reached',
+  'cancelled',
 ]);
 
 /** Action types handled by the loop itself rather than the gate. */
@@ -383,6 +384,14 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
     signal?.throwIfAborted();
     const current = /** @type {Record<string, any>} */ (ledger.getTask(taskId));
 
+    // Cooperative cancellation (plan §4.1): claude_task_cancel is a
+    // separate control call that lands while a turn is in flight. The
+    // loop stops at the next turn boundary — no new model invocations,
+    // no finish transition after the terminal state.
+    if (current.state !== 'running') {
+      return stop('cancelled', { state: current.state, terminal_reason: current.terminal_reason ?? null });
+    }
+
     if (budget.turns >= budgets.max_turns) return blockOnBudget({ budget: 'max_turns', turns: budget.turns });
     if (budget.actions >= budgets.max_actions) return blockOnBudget({ budget: 'max_actions', actions: budget.actions });
     if (budget.cost_usd >= budgets.max_cost_usd) return blockOnBudget({ budget: 'max_cost_usd', cost_usd: budget.cost_usd });
@@ -400,6 +409,15 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
       cost_usd: budget.cost_usd + (usage?.cost_usd ?? 0),
       wall_time_ms: budget.wall_time_ms + (usage?.duration_ms ?? 0),
     });
+
+    // Cancellation lands during the model await: discard this turn's
+    // output UNEXECUTED — no new actions, no patch writes, no finish
+    // transition after the terminal state. (A command that already ran
+    // still commits its evidence; cancellation takes effect at turn
+    // boundaries.)
+    if (/** @type {Record<string, any>} */ (ledger.getTask(taskId)).state !== 'running') {
+      return stop('cancelled', { state: 'cancelled', discarded_turn: true });
+    }
 
     // --- malformed handling (plan §5.4) -------------------------------
     /** @type {unknown} */
