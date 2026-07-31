@@ -253,6 +253,23 @@ export const TASK_TOOL_SCHEMAS = Object.freeze((() => {
         additionalProperties: false,
       }),
     }),
+    Object.freeze({
+      name: 'claude_task_decide',
+      description: 'Record the coordinator\'s terminal verdict on the current candidate: accept or abandon. Binds expected_checkpoint and candidate_artifact_hash (candidate.patch_hash for patch profiles, journal_hash for plan_only) so a verdict can never land on a drifted candidate. Never touches the main workspace.',
+      outputSchema: TOOL_RESULT_OUTPUT_SCHEMA,
+      inputSchema: Object.freeze({
+        type: 'object',
+        properties: {
+          task_id: { type: 'string' },
+          expected_checkpoint: { type: 'string' },
+          candidate_artifact_hash: { type: 'string' },
+          decision: { type: 'string', enum: ['accept', 'abandon'] },
+          summary: { type: 'string', maxLength: 2000 },
+        },
+        required: ['task_id', 'expected_checkpoint', 'candidate_artifact_hash', 'decision'],
+        additionalProperties: false,
+      }),
+    }),
   ];
 })());
 
@@ -336,6 +353,21 @@ function taskView(task, extra = {}) {
  * @param {(input: {task: Record<string, any>, spec: Record<string, any>, signal?: AbortSignal}) => Promise<((turn: {prompt:string, turnIndex:number, signal?:AbortSignal}) => Promise<any>) | null>} [deps.modelFactory]
  */
 export function createTaskToolHandlers({ ledger, tasksDir, modelFactory }) {
+  /**
+   * The hash `claude_task_decide` binds a verdict to (plan §4.5): for
+   * patch profiles the sha256 of the cumulative candidate.patch artifact
+   * (empty string when the candidate carries no patch), for plan_only the
+   * journal tip hash (the analysis bundle has no file artifact). Shared
+   * by taskResult and taskDecide so the two can never drift apart.
+   * @param {Record<string, any>} task
+   */
+  function candidateArtifactHashFor(task) {
+    if (task.profile === 'plan_only') return ledger.journalTip(task.task_id).tip_hash;
+    const candidatePatchPath = join(tasksDir, task.task_id, 'artifacts', 'candidate.patch');
+    const patchText = existsSync(candidatePatchPath) ? readFileSync(candidatePatchPath, 'utf8') : '';
+    return `sha256:${createHash('sha256').update(patchText).digest('hex')}`;
+  }
+
   return {
     /** @param {Record<string, unknown>} input */
     createTask(input) {
@@ -920,7 +952,7 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory }) {
           base_revision: task.base_revision,
           checkpoint_hash: task.current_checkpoint,
           patch: patchText,
-          patch_hash: `sha256:${createHash('sha256').update(patchText).digest('hex')}`,
+          patch_hash: candidateArtifactHashFor(task),
           changed_file_manifest: existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, 'utf8')) : {},
           changed_file_manifest_hash: task.changed_file_manifest_hash,
           test_evidence: testEvidence,
@@ -940,6 +972,72 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory }) {
             candidate,
           }),
         },
+        isError: false,
+      };
+    },
+
+    /**
+     * Terminal verdict on the current candidate (plan §4.5): accept or
+     * abandon, exactly once, from awaiting_review, bound to BOTH the
+     * current checkpoint and the candidate artifact hash. The decision is
+     * an immutable journal event; the bridge never applies anything to
+     * the main workspace either way.
+     * @param {Record<string, unknown>} input
+     */
+    taskDecide(input) {
+      const requestId = randomUUID();
+      const taskId = typeof input?.task_id === 'string' ? input.task_id : null;
+      const task = taskId ? ledger.getTask(taskId) : null;
+      if (!task) {
+        return { body: taskFailure('TASK_NOT_FOUND', 'unknown task_id', requestId), isError: true };
+      }
+      const id = /** @type {string} */ (task.task_id);
+      if (typeof input?.expected_checkpoint !== 'string' || input.expected_checkpoint.length === 0) {
+        return { body: taskFailure('TASK_SPEC_INVALID', 'expected_checkpoint is required', requestId), isError: true };
+      }
+      if (input.expected_checkpoint !== task.current_checkpoint) {
+        return {
+          body: taskFailure('STALE_CHECKPOINT', 'expected_checkpoint does not match the current checkpoint', requestId),
+          isError: true,
+        };
+      }
+      if (typeof input?.candidate_artifact_hash !== 'string' || input.candidate_artifact_hash.length === 0) {
+        return { body: taskFailure('TASK_SPEC_INVALID', 'candidate_artifact_hash is required', requestId), isError: true };
+      }
+      const decision = typeof input?.decision === 'string' ? input.decision : '';
+      if (decision !== 'accept' && decision !== 'abandon') {
+        return { body: taskFailure('TASK_SPEC_INVALID', `decision must be accept or abandon, got: ${decision}`, requestId), isError: true };
+      }
+      if (task.state !== 'awaiting_review') {
+        return {
+          body: taskFailure('STALE_STATE', `decide requires awaiting_review, got: ${task.state}`, requestId),
+          isError: true,
+        };
+      }
+      const summary = typeof input?.summary === 'string' ? input.summary.slice(0, 2000) : '';
+      const artifactHash = candidateArtifactHashFor(task);
+      if (input.candidate_artifact_hash !== artifactHash) {
+        return {
+          body: taskFailure('TASK_CONFLICT', 'candidate_artifact_hash does not match the current candidate artifact', requestId),
+          isError: true,
+        };
+      }
+      const to = decision === 'accept' ? 'accepted' : 'abandoned';
+      const transition = ledger.transitionState(id, {
+        to,
+        from: ['awaiting_review'],
+        terminalReason: decision === 'accept' ? 'TASK_ACCEPTED' : 'TASK_ABANDONED',
+        kind: 'task_decision',
+        payload: { decision, summary, candidate_artifact_hash: artifactHash },
+      });
+      if (transition.status !== 'transitioned') {
+        return {
+          body: taskFailure('STALE_STATE', `decision lost a state race: task is ${transition.state}`, requestId),
+          isError: true,
+        };
+      }
+      return {
+        body: { status: 'completed', request_id: requestId, ...taskView(/** @type {Record<string, any>} */ (transition.task)) },
         isError: false,
       };
     },

@@ -389,6 +389,7 @@ function main() {
     claude_task_run: 'runTask',
     claude_task_continue: 'continueTask',
     claude_task_result: 'taskResult',
+    claude_task_decide: 'taskDecide',
   });
 
   /** @param {Record<string,unknown>} response @param {string} [controlKey] */
