@@ -164,6 +164,9 @@
 - [x] §12.1 字段清单同步实现（changed_file_manifest_hash、genesis_hash 入列；seed_set_hash 说明为 genesis 派生输入）
 - [x] §13 载体注记补 TEST_RESULT_UNKNOWN（超时/信号退出 = checkpoint 绑定证据 {timed_out, exit_code:-1} 经 turn feedback）与 COMMAND_NOT_REGISTERED（turn feedback 载体）
 - [x] §10.1 seed 溯源分析定谳：artifact_hash 绑定内容 + genesis 记录审计已足；"引用已 accepted 上游 artifact" 属 Codex 侧工作流职责（bridge 不监管控制面），非缺口
+- [x] §4.2 惰性 clone 注记入方案 v3.1：create 输出 workspace_snapshot_hash 为 null，首次 run 时 seal-once 补齐；genesis 不依赖该字段（snapshot 分量是 base 的 git tree hash）
+- [x] §4.4 补 approve_scope 决策条目：blocked(SCOPE_APPROVAL_REQUIRED) + 必须随附放宽路径的 revised_task_spec → revision 落账 → running（实现早已存在，方案漏记）
+- [x] **§12.1/§4.4 任务身份缺 seed_set_hash（31832f7）**：去重身份原是三元组 (task_key, workspace, base)，方案为四元组——同 key 换 seed 链重建任务会误撞 TASK_CONFLICT（DAG 重建工作流断）。补列 + 回填 + SQLite 表重建迁移（外键关闭、规范 schema 单一来源、幂等检测），含模拟存量库迁移测试；509 项测试全绿
 
 ## 执行日志
 
