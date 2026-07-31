@@ -53,6 +53,145 @@ test('createTask is identity-idempotent and rejects spec drift', skip, () => {
   ledger.close();
 });
 
+test('task identity includes the seed set (plan §12.1/§4.4)', skip, () => {
+  const ledger = openTaskLedger(ledgerPath('seed-identity'));
+  const seedless = ledger.createTask(taskRecord());
+  assert.equal(seedless.status, 'created');
+
+  // Same key/base but a different seed chain is a DIFFERENT task, not a
+  // conflict — the DAG rebuild workflow depends on this.
+  const seeded = ledger.createTask(taskRecord({
+    task_id: `task_${'s'.repeat(16)}`,
+    task_spec_hash: SHA_B,
+    seed_artifact_hashes: [`sha256:${'d'.repeat(64)}`],
+  }));
+  assert.equal(seeded.status, 'created');
+  assert.notEqual(seeded.task.task_id, seedless.task.task_id);
+  assert.notEqual(seeded.task.seed_set_hash, seedless.task.seed_set_hash);
+
+  // Same seeds + same spec dedups; same seeds + different spec conflicts.
+  const seededReplay = ledger.createTask(taskRecord({
+    task_id: `task_${'v'.repeat(16)}`,
+    task_spec_hash: SHA_B,
+    seed_artifact_hashes: [`sha256:${'d'.repeat(64)}`],
+  }));
+  assert.equal(seededReplay.status, 'existing');
+  assert.equal(seededReplay.task.task_id, seeded.task.task_id);
+  // Seed order must not change identity (the set hash sorts).
+  const reordered = ledger.createTask(taskRecord({
+    task_id: `task_${'w'.repeat(16)}`,
+    task_spec_hash: SHA_B,
+    seed_artifact_hashes: [`sha256:${'d'.repeat(64)}`],
+  }));
+  assert.equal(reordered.status, 'existing');
+  ledger.close();
+});
+
+test('legacy ledgers rebuild the identity constraint to include seed_set_hash', skip, async () => {
+  // Simulate a pre-seed-identity database: 3-column UNIQUE, no
+  // seed_set_hash column, one live row.
+  const path = ledgerPath('legacy-rebuild');
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(path);
+  db.exec(`
+    CREATE TABLE tasks (
+      task_id TEXT PRIMARY KEY,
+      task_key TEXT NOT NULL,
+      spec_revision INTEGER NOT NULL,
+      task_spec_hash TEXT NOT NULL,
+      task_spec_json TEXT,
+      parent_task_id TEXT,
+      seed_artifact_hashes TEXT NOT NULL DEFAULT '[]',
+      workspace_identity_hash TEXT NOT NULL,
+      workspace_snapshot_hash TEXT,
+      base_revision TEXT NOT NULL,
+      state TEXT NOT NULL,
+      profile TEXT NOT NULL,
+      current_checkpoint TEXT NOT NULL,
+      changed_file_manifest_hash TEXT NOT NULL,
+      claude_session_id TEXT,
+      lease_owner TEXT,
+      lease_epoch INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      expires_at TEXT,
+      budget_used TEXT NOT NULL DEFAULT '{}',
+      terminal_reason TEXT,
+      blocked_reason TEXT,
+      genesis_hash TEXT,
+      UNIQUE (task_key, workspace_identity_hash, base_revision)
+    );
+    CREATE TABLE actions (
+      task_id TEXT NOT NULL REFERENCES tasks(task_id),
+      action_id TEXT NOT NULL,
+      batch_id TEXT,
+      request_hash TEXT NOT NULL,
+      expected_checkpoint TEXT NOT NULL,
+      result_hash TEXT,
+      resulting_checkpoint TEXT,
+      state TEXT NOT NULL,
+      started_at TEXT NOT NULL,
+      finished_at TEXT,
+      PRIMARY KEY (task_id, action_id)
+    );
+    CREATE TABLE batches (
+      task_id TEXT NOT NULL REFERENCES tasks(task_id),
+      batch_id TEXT NOT NULL,
+      request_hash TEXT NOT NULL,
+      expected_checkpoint TEXT NOT NULL,
+      result_hash TEXT,
+      resulting_checkpoint TEXT,
+      state TEXT NOT NULL,
+      started_at TEXT NOT NULL,
+      finished_at TEXT,
+      PRIMARY KEY (task_id, batch_id)
+    );
+    CREATE TABLE journal (
+      task_id TEXT NOT NULL REFERENCES tasks(task_id),
+      seq INTEGER NOT NULL,
+      entry_hash TEXT NOT NULL,
+      prev_hash TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      PRIMARY KEY (task_id, seq)
+    );
+    INSERT INTO tasks (
+      task_id, task_key, spec_revision, task_spec_hash, seed_artifact_hashes,
+      workspace_identity_hash, base_revision, state, profile,
+      current_checkpoint, changed_file_manifest_hash,
+      created_at, updated_at
+    ) VALUES (
+      'task_legacy00000001', 'auth-rate-limit-core', 1, '${SHA}', '["sha256:${'e'.repeat(64)}"]',
+      '${SHA_B}', '${'c'.repeat(40)}', 'created', 'patch_only',
+      '${SHA}', '${SHA}', '2026-07-01T00:00:00Z', '2026-07-01T00:00:00Z'
+    );
+  `);
+  db.close();
+
+  const ledger = openTaskLedger(path);
+  const legacy = ledger.getTask('task_legacy00000001');
+  assert.ok(legacy !== null, 'row survives the rebuild');
+  // Backfilled from its seed_artifact_hashes, and the child tables (and
+  // their foreign keys) still resolve.
+  assert.equal(legacy.seed_set_hash, hashDomain('task-seed-set', [`sha256:${'e'.repeat(64)}`]));
+
+  // The new constraint is live: same key/base with a different seed set
+  // now creates a second task instead of violating the old 3-column key.
+  const seeded = ledger.createTask(taskRecord({ task_spec_hash: SHA_B }));
+  assert.equal(seeded.status, 'created');
+  const seededReplay = ledger.createTask(taskRecord({ task_id: `task_${'x'.repeat(16)}`, task_spec_hash: SHA_B }));
+  assert.equal(seededReplay.status, 'existing');
+  ledger.close();
+
+  // Reopening must not rebuild again (idempotent migration).
+  const reopened = openTaskLedger(path);
+  assert.ok(reopened.getTask('task_legacy00000001') !== null);
+  assert.equal(reopened.getTask(seeded.task.task_id).seed_set_hash, hashDomain('task-seed-set', []));
+  reopened.close();
+});
+
+
 test('initial checkpoint derives from journal tip, empty manifest and spec hash', skip, () => {
   const ledger = openTaskLedger(ledgerPath('checkpoint'));
   const { task } = ledger.createTask(taskRecord());

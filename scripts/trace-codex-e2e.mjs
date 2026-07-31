@@ -123,7 +123,7 @@ const taskSpec = {
   acceptance_criteria: [{ id: 'AC-1', text: 'src/version.txt contains version=2' }],
   command_ids: [],
   budgets: {
-    max_turns: 8,
+    max_turns: 16,
     max_actions: 20,
     max_wall_time_ms: 600_000,
     max_cost_usd: 2,
@@ -139,7 +139,10 @@ const prompt = [
   '',
   'Perform EXACTLY this sequence:',
   `1. Call claude_task_create with this exact spec JSON: ${JSON.stringify(taskSpec)}`,
-  '2. Call claude_task_run with {"task_id": "<the returned task_id>", "max_turns": 8}. Expect run_outcome "awaiting_review".',
+  '2. Call claude_task_run with {"task_id": "<the returned task_id>", "max_turns": 16}. Expect run_outcome "awaiting_review".'
+  + ' If instead it returns run_outcome "blocked" with blocked_reason "BUDGET_EXHAUSTED", resolve the control point: call claude_task_continue with'
+  + ' {"task_id": "<task_id>", "decision": "request_changes", "revised_spec": <the exact spec JSON from step 1 with budgets.max_turns raised to 32>}'
+  + ' (revised_spec must NOT contain schema_version or spec_revision — the server manages them), then call claude_task_run again.',
   '3. Call claude_task_result with {"task_id": "<task_id>"}. Take candidate.patch from the response.',
   '4. Write the patch text verbatim to candidate.patch in your cwd.',
   '5. Run: git clone -q <REPO> target && git -C target checkout -q --detach <BASE> — with <REPO> and <BASE> substituted from the spec.',

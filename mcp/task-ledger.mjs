@@ -109,12 +109,17 @@ export function isTaskLedgerSupported() {
   return DatabaseSync !== null;
 }
 
-const SCHEMA_SQL = `
+// The canonical tasks schema — shared by fresh databases and the identity
+// migration's table rebuild, so the two can never drift apart. Additive
+// columns that older databases gain via ALTER (task_spec_json,
+// blocked_reason, genesis_hash, seed_set_hash) live here directly.
+const TASKS_TABLE_SQL = `
 CREATE TABLE IF NOT EXISTS tasks (
   task_id TEXT PRIMARY KEY,
   task_key TEXT NOT NULL,
   spec_revision INTEGER NOT NULL,
   task_spec_hash TEXT NOT NULL,
+  task_spec_json TEXT,
   parent_task_id TEXT,
   seed_artifact_hashes TEXT NOT NULL DEFAULT '[]',
   workspace_identity_hash TEXT NOT NULL,
@@ -133,8 +138,25 @@ CREATE TABLE IF NOT EXISTS tasks (
   budget_used TEXT NOT NULL DEFAULT '{}',
   terminal_reason TEXT,
   blocked_reason TEXT,
-  UNIQUE (task_key, workspace_identity_hash, base_revision)
-);
+  genesis_hash TEXT,
+  seed_set_hash TEXT NOT NULL,
+  UNIQUE (task_key, workspace_identity_hash, base_revision, seed_set_hash)
+);`;
+
+// Explicit column list for the identity migration's INSERT ... SELECT —
+// column ORDER differs between database generations, names do not.
+const TASKS_COLUMNS = [
+  'task_id', 'task_key', 'spec_revision', 'task_spec_hash', 'task_spec_json',
+  'parent_task_id', 'seed_artifact_hashes', 'workspace_identity_hash',
+  'workspace_snapshot_hash', 'base_revision', 'state', 'profile',
+  'current_checkpoint', 'changed_file_manifest_hash', 'claude_session_id',
+  'lease_owner', 'lease_epoch', 'created_at', 'updated_at', 'expires_at',
+  'budget_used', 'terminal_reason', 'blocked_reason', 'genesis_hash',
+  'seed_set_hash',
+].join(', ');
+
+const SCHEMA_SQL = `
+${TASKS_TABLE_SQL}
 CREATE TABLE IF NOT EXISTS actions (
   task_id TEXT NOT NULL REFERENCES tasks(task_id),
   action_id TEXT NOT NULL,
@@ -174,6 +196,14 @@ CREATE TABLE IF NOT EXISTS journal (
 
 const GENESIS_HASH = `sha256:${'0'.repeat(64)}`;
 
+/** Seed-set identity component (plan §12.1): normalized hash of the sorted seed artifact hashes. */
+const DOMAIN_TASK_SEED_SET = 'task-seed-set';
+
+/** @param {string[]} seedArtifactHashes */
+function seedSetHashOf(seedArtifactHashes) {
+  return hashDomain(DOMAIN_TASK_SEED_SET, [...seedArtifactHashes].sort());
+}
+
 /**
  * Journal chain: each entry binds the previous tip so any journal rewrite
  * invalidates every downstream checkpoint (plan §5.2).
@@ -200,7 +230,7 @@ export function computeCheckpoint(journalTipHash, changedFileManifestHash, taskS
  * @typedef {object} TaskLedger
  * @property {(record: Record<string, any>) => {status:'created'|'existing'|'conflict', task: Record<string, any>}} createTask
  * @property {(taskId: string) => Record<string, any> | null} getTask
- * @property {(taskKey: string, workspaceIdentityHash: string, baseRevision: string) => Record<string, any> | null} findTaskByIdentity
+ * @property {(taskKey: string, workspaceIdentityHash: string, baseRevision: string, seedSetHash?: string) => Record<string, any> | null} findTaskByIdentity
  * @property {(workspaceIdentityHash: string) => Array<Record<string, any>>} listActiveTasksByWorkspace
  * @property {(nowIso: string) => Array<Record<string, any>>} listExpiredTerminalTasks
  * @property {(input: Record<string, any>) => Record<string, any>} recordAction
@@ -259,6 +289,49 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
   if (!columns.includes('genesis_hash')) {
     db.exec('ALTER TABLE tasks ADD COLUMN genesis_hash TEXT');
   }
+  // Task identity includes the seed set (plan §12.1/§4.4): the same
+  // task_key on the same base with a DIFFERENT seed chain is a different
+  // task, not a conflict. Added nullable, backfilled from
+  // seed_artifact_hashes, then enforced by the rebuilt UNIQUE constraint.
+  if (!columns.includes('seed_set_hash')) {
+    db.exec('ALTER TABLE tasks ADD COLUMN seed_set_hash TEXT');
+  }
+  {
+    const rows = /** @type {Array<Record<string, any>>} */ (
+      db.prepare('SELECT task_id, seed_artifact_hashes FROM tasks WHERE seed_set_hash IS NULL').all()
+    );
+    const backfill = db.prepare('UPDATE tasks SET seed_set_hash = ? WHERE task_id = ?');
+    for (const row of rows) {
+      backfill.run(seedSetHashOf(JSON.parse(row.seed_artifact_hashes)), row.task_id);
+    }
+  }
+  // SQLite cannot alter a table-level UNIQUE constraint; rebuild the table
+  // when the identity key still lacks seed_set_hash. Child tables reference
+  // tasks(task_id), so foreign keys are disabled for the swap and the new
+  // table keeps the name every child points at.
+  {
+    const identityUpgraded = db.prepare("SELECT name FROM pragma_index_list('tasks') WHERE [unique] = 1").all()
+      .some((row) => {
+        const cols = db.prepare(`SELECT name FROM pragma_index_info('${/** @type {Record<string, any>} */ (row).name}')`).all()
+          .map((col) => /** @type {Record<string, any>} */ (col).name);
+        return cols.includes('seed_set_hash');
+      });
+    if (!identityUpgraded) {
+      db.exec('PRAGMA foreign_keys = OFF');
+      db.exec('BEGIN');
+      try {
+        db.exec(TASKS_TABLE_SQL.replace('CREATE TABLE IF NOT EXISTS tasks (', 'CREATE TABLE tasks_migrated ('));
+        db.exec(`INSERT INTO tasks_migrated (${TASKS_COLUMNS}) SELECT ${TASKS_COLUMNS} FROM tasks`);
+        db.exec('DROP TABLE tasks');
+        db.exec('ALTER TABLE tasks_migrated RENAME TO tasks');
+        db.exec('COMMIT');
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+      db.exec('PRAGMA foreign_keys = ON');
+    }
+  }
   // Result payloads are stored so idempotent replays return the original
   // results, not just the original hashes (plan §5.1/§5.3).
   for (const table of ['actions', 'batches']) {
@@ -282,13 +355,13 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
         task_id, task_key, spec_revision, task_spec_hash, task_spec_json, parent_task_id,
         seed_artifact_hashes, workspace_identity_hash, workspace_snapshot_hash,
         base_revision, state, profile, current_checkpoint, changed_file_manifest_hash,
-        lease_owner, created_at, updated_at, expires_at, genesis_hash
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT (task_key, workspace_identity_hash, base_revision) DO NOTHING
+        lease_owner, created_at, updated_at, expires_at, genesis_hash, seed_set_hash
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (task_key, workspace_identity_hash, base_revision, seed_set_hash) DO NOTHING
     `),
     selectTask: db.prepare('SELECT * FROM tasks WHERE task_id = ?'),
     selectTaskByIdentity: db.prepare(
-      'SELECT * FROM tasks WHERE task_key = ? AND workspace_identity_hash = ? AND base_revision = ?',
+      'SELECT * FROM tasks WHERE task_key = ? AND workspace_identity_hash = ? AND base_revision = ? AND seed_set_hash = ?',
     ),
     selectActiveTasksByWorkspace: db.prepare(
       "SELECT * FROM tasks WHERE workspace_identity_hash = ? AND state NOT IN ('accepted', 'abandoned', 'cancelled')",
@@ -446,9 +519,12 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
           throw new TaskLedgerError('TASK_CONFLICT', `task record missing required field: ${field}`);
         }
       }
+      // Identity includes the seed set (plan §12.1/§4.4): callers may pass
+      // it explicitly or let it derive from seed_artifact_hashes.
+      const seedSetHash = record.seed_set_hash ?? seedSetHashOf(record.seed_artifact_hashes ?? []);
       return inTransaction(() => {
         const existing = /** @type {Record<string, any> | undefined} */ (statements.selectTaskByIdentity.get(
-          record.task_key, record.workspace_identity_hash, record.base_revision,
+          record.task_key, record.workspace_identity_hash, record.base_revision, seedSetHash,
         ));
         if (existing) {
           return /** @type {Record<string, any>} */ (existing).task_spec_hash === record.task_spec_hash
@@ -477,6 +553,7 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
           timestamp,
           record.expires_at ?? null,
           record.genesis_hash ?? null,
+          seedSetHash,
         );
         if (Number(insert.changes) !== 1) throw new TaskLedgerError('TASK_CONFLICT', 'task insert lost an identity race');
         const journal = appendJournal(record.task_id, 'task_created', {
@@ -495,9 +572,9 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
       return /** @type {Record<string, any> | null} */ (statements.selectTask.get(taskId) ?? null);
     },
 
-    findTaskByIdentity(taskKey, workspaceIdentityHash, baseRevision) {
+    findTaskByIdentity(taskKey, workspaceIdentityHash, baseRevision, seedSetHash = seedSetHashOf([])) {
       return /** @type {Record<string, any> | null} */ (
-        statements.selectTaskByIdentity.get(taskKey, workspaceIdentityHash, baseRevision) ?? null
+        statements.selectTaskByIdentity.get(taskKey, workspaceIdentityHash, baseRevision, seedSetHash) ?? null
       );
     },
 

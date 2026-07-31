@@ -203,6 +203,13 @@ checkpoint 重新进入动作循环）或 cancel。Bridge 不自动续跑，避�
 }
 ```
 
+> 惰性 clone 注记（v3.1）：隔离 clone 在首次 `claude_task_run` 时才创建并
+> seal（避免为推测性创建的任务付磁盘与时间成本），因此 create 输出的
+> `workspace_snapshot_hash` 为 `null`，首次 run 后由同一事务的
+> seal-once 语义补齐（`UPDATE ... WHERE workspace_snapshot_hash IS NULL`），
+> 后续视图恒定。genesis（§5.2）不依赖该字段：其 snapshot 分量是
+> base_revision 的 git tree hash，clone 存在前即可计算。
+
 ### 4.3 `claude_task_run`
 
 `run` 不是无限后台代理。它最多运行到以下控制点之一：
@@ -275,6 +282,9 @@ Codex 返工输入必须结构化：
 - `decision="approve_test_modification"` / `"reject_test_modification"`：处理
   `blocked_reason="TEST_MODIFICATION_APPROVAL_REQUIRED"`；批准后提交 pending patch，
   拒绝后删除 pending artifact，并将拒绝原因回注 Claude，两者随后回到 `running`；
+- `decision="approve_scope"`：处理 `blocked_reason="SCOPE_APPROVAL_REQUIRED"`；
+  必须随附包含放宽后路径的 `revised_task_spec`（范围扩大只能是显式修订，绝不
+  隐式放行），按 revision 规则落账后回到 `running`；
 - `decision="resume"`：仅在 `interrupted` 已有零残留进程证据时恢复；
 - `decision="retry"`：仅允许从 `failed` 恢复文档明确标记为 retryable 的动作；
 - `revised_task_spec`：处理 `blocked_reason="SCOPE_APPROVAL_REQUIRED"`、
@@ -712,6 +722,7 @@ spec_revision
 task_spec_hash
 parent_task_id?
 seed_artifact_hashes?
+seed_set_hash
 workspace_identity_hash
 base_revision
 workspace_snapshot_hash
@@ -729,10 +740,15 @@ budget_used
 terminal_reason?
 ```
 
-`seed_set_hash` 不作为独立列存储：它参与 `genesis_hash` 的派生
-（§5.2：sha256(workspace_snapshot ‖ base_revision ‖ seed_set)），
-journal 首条目从该 genesis 起链；pre-genesis 的存量行 `genesis_hash`
-为 NULL，链条保持 legacy 零根。
+任务身份为 `(task_key, workspace_identity_hash, base_revision,
+seed_set_hash)` 四元组：同一 task_key 在同一 base 上换一条 seed 链是
+**不同的任务**（DAG 重建工作流依赖这一点），不是冲突。`seed_set_hash`
+是有序排序后 seed artifact hash 列表的规范化 hash，同时也参与
+`genesis_hash` 的派生（§5.2：sha256(workspace_snapshot ‖ base_revision
+‖ seed_set)），journal 首条目从该 genesis 起链；pre-genesis 的存量行
+`genesis_hash` 为 NULL，链条保持 legacy 零根。存量库的身份约束经表
+重建迁移升级（SQLite 无法 ALTER 表级 UNIQUE），`seed_set_hash` 从
+`seed_artifact_hashes` 回填。
 
 ### 12.2 ActionRecord
 
