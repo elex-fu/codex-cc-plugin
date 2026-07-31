@@ -377,34 +377,35 @@ test('transitionState enforces CAS and terminal finality', skip, () => {
   ledger.close();
 });
 
-test('crash recovery: state persists across reopen, boot marks non-terminal tasks interrupted', skip, () => {
+test('crash recovery: state persists across reopen, boot marks only in-flight (running) tasks interrupted', skip, () => {
   const path = ledgerPath('crash');
   const ledger = openTaskLedger(path);
-  const created = ledger.createTask(taskRecord());
+  const inflight = ledger.createTask(taskRecord());
   ledger.createTask(taskRecord({
     task_id: `task_${'v'.repeat(16)}`,
     task_key: 'docs-cleanup',
     task_spec_hash: SHA_B,
   }));
-  ledger.transitionState(created.task.task_id, { to: 'running', from: ['created'] });
-  ledger.transitionState(created.task.task_id, {
-    to: 'cancelled',
-    from: ['running'],
-    terminalReason: 'TASK_CANCELLED',
-  });
-  const checkpointBefore = ledger.getTask(created.task.task_id).current_checkpoint;
+  ledger.transitionState(inflight.task.task_id, { to: 'running', from: ['created'] });
+  const checkpointBefore = ledger.getTask(inflight.task.task_id).current_checkpoint;
   ledger.close();
 
   // Reopen after "crash": data must survive and boot recovery must only
-  // touch non-terminal tasks.
+  // touch tasks with possible in-flight execution (running) — quiescent
+  // states keep their control-point semantics (plan §4.1 v3.1 note).
   const reopened = openTaskLedger(path);
   const interrupted = reopened.markInterruptedOnBoot();
   assert.equal(interrupted, 1);
-  assert.equal(reopened.getTask(created.task.task_id).state, 'cancelled');
-  assert.equal(reopened.getTask(created.task.task_id).current_checkpoint, checkpointBefore);
+  const recovered = reopened.getTask(inflight.task.task_id);
+  assert.equal(recovered.state, 'interrupted');
+  // The interruption is a journaled transition, never a silent flip — and
+  // the chain still re-derives end to end.
+  const journal = reopened.recentJournal(inflight.task.task_id, 1);
+  assert.equal(journal[0].kind, 'boot_interrupted');
+  assert.equal(reopened.verifyJournalChain(inflight.task.task_id).valid, true);
+  assert.notEqual(recovered.current_checkpoint, checkpointBefore, 'journal append advances the checkpoint');
   const other = reopened.findTaskByIdentity('docs-cleanup', SHA_B, 'c'.repeat(40));
-  assert.equal(other.state, 'interrupted');
-  assert.equal(reopened.verifyCheckpoint(created.task.task_id), true);
+  assert.equal(other.state, 'created', 'never-ran tasks are quiescent, not interrupted');
   reopened.close();
 });
 

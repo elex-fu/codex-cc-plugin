@@ -144,12 +144,23 @@ checkpoint 重新进入动作循环）或 cancel。Bridge 不自动续跑，避�
 （v3.1 机制注记：实现采用定向 args 扫描——命令行引用托管任务目录的进程——
 代替持久化 pgid，避免 pid 复用后误杀无关进程；存活判定读取 ps 状态，僵尸不
 计为存活；扫描不可观测时 resume 保持 fail-closed。）
+（v3.1 收窄注记：boot 恢复只把 **running** 任务转为 `interrupted`——只有
+running 可能存在在途执行与残留进程；created/awaiting_review/blocked/failed
+是静止态，翻转它们会抹掉控制点上下文（blocked_reason）并强制造无意义的
+resume 循环。每次 boot 中断都以 `boot_interrupted` journal 条目落账，与其他
+状态迁移同事务推进 checkpoint，审计链上不存在静默状态翻转。）
 
 `running → cancelled` 是协作式取消（v3.1 注记）：`claude_task_cancel` 作为独立
 控制调用在 turn 执行途中落账，动作循环在 **turn 边界**生效——不再发起新的模型
 调用，在途 turn 的输出整体丢弃不执行（不产生新动作、不写补丁、不发生 finish
 状态迁移）；已经执行完成的命令仍提交其证据（它确实运行过），run_outcome 报
 `cancelled`。
+
+（v3.1 注记：mermaid 之外，实现另有三条运行期边，均为 fail-closed 方向——
+`created → blocked`：run 时绑定漂移扫描在进入 running 前命中 VERSION_DRIFT；
+`created → failed`：首次 provision 的隔离 clone 拒绝（如 SEED_ARTIFACT_INVALID）；
+`awaiting_review → cancelled`：cancel 是全局控制通道，可从任何非终态触发，
+与 decide 的 artifact 绑定语义互不替代——cancelled 不携带验收含义。）
 
 ### 4.2 `claude_task_create`
 

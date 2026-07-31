@@ -211,6 +211,12 @@
 - [x] Codex→Claude 反馈注入面定谳：feedback 数量上限 16 条、结构化条目 schema 校验（artifact_hash 必须 sha256 形），单条长度不设限但 Codex 为受信控制面、成本由每轮 --max-budget-usd 兜底——非对抗面，不设额外截断
 - [x] flaky 观察：server-lifecycle"duplicate active IDs"项在前一个超时后台跑仍占用进程时争抢失败（单次 925s），独立重跑通过——维持既有 watch 结论（沙箱夹具争抢），非本轮改动引入
 
+### 深审第十二轮（2026-08-01）：状态机边集与 boot 恢复语义
+
+- [x] §4.1 mermaid 边集 vs 全部 transitionState 调用点逐边核对：主体吻合；实现多出三条 fail-closed 方向运行期边（created→blocked 漂移扫描、created→failed 首次 provision clone 拒绝、awaiting_review→cancelled 全局控制通道）——方案补 v3.1 注记立档
+- [x] **boot 恢复把全部非终态任务静默翻转为 interrupted**：裸 UPDATE 无 journal 条目（审计链上出现无记录状态翻转），且把 blocked（抹掉 blocked_reason 控制点上下文，resume 绕开待决审批）与 awaiting_review（候选已完整却强制 resume 重进循环）一并翻转。收窄为仅 running→interrupted（唯一可能在途执行/残留进程的态，与 mermaid 一致），每次中断以 boot_interrupted journal 条目落账并同事务推进 checkpoint；两处测试改写（quiescent 保留 + 留痕验证），方案 §4.1 补收窄注记
+- [x] 连带修复：`return {}` 改 `const api = {}` 后丢失上下文类型导致 20 个 implicit-any——JSDoc @type TaskLedger 注解恢复（typecheck 管道教训复用：grep -c "error TS" 退出码非零不代表有错，要看计数）
+
 ## 执行日志
 
 | 时间 | 事件 |
@@ -242,3 +248,4 @@
 | 2026-08-01 | 深审第九轮（journal 全链审计）：verifyJournalChain 全链重推（def32a4，中间条目篡改可检出，trace 证据接 journal_chain）；turn 模型子进程环境白名单核对定谳无泄漏；516 项测试全绿 |
 | 2026-08-01 | 深审第十轮（错误模型/数据模型/预算/GC）：§13 补 BUDGET_EXHAUSTED 载体注记；§12.3 移除孤儿字段 batch_type；§12.1/12.2 全对齐；lease 后置启用符合方案；预算计量信任链（CLI 计量 + 每轮余额上限）与 journal 事务一致性定谳；task-gc 防逃逸到位 |
 | 2026-08-01 | 深审第十一轮（decide/result/档位/注入面）：**修复 taskResult 返工后绑定首轮 finish 的陈旧 summary/AC 缺陷（4afe3f4，回归测试 stash 验证可捕获）**；decide 双绑定与终态一次性逐行定谳；taskView 无泄漏；§9 档位双门一致；反馈注入面定谳；517 项测试全绿 |
+| 2026-08-01 | 深审第十二轮（状态机边集/boot 恢复）：**修复 boot 恢复静默翻转全部非终态任务**——收窄为仅 running→interrupted 且逐条 boot_interrupted journal 落账（blocked 控制点上下文不再被重启抹掉）；§4.1 补三条运行期边 + 收窄注记；517 项测试全绿 |

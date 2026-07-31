@@ -401,8 +401,8 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
     insertJournal: db.prepare(
       'INSERT INTO journal (task_id, seq, entry_hash, prev_hash, kind, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
     ),
-    markInterrupted: db.prepare(
-      `UPDATE tasks SET state = 'interrupted', updated_at = ? WHERE state NOT IN ('accepted', 'abandoned', 'cancelled')`,
+    listRunningTasks: db.prepare(
+      "SELECT task_id FROM tasks WHERE state = 'running'",
     ),
     updateBudgetUsed: db.prepare(
       'UPDATE tasks SET budget_used = ?, updated_at = ? WHERE task_id = ?',
@@ -512,7 +512,7 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
     return tip ? { tip_hash: tip.entry_hash, seq: tip.seq } : { tip_hash: GENESIS_HASH, seq: 0 };
   }
 
-  return {
+  const api = /** @type {TaskLedger} */ ({
     createTask(record) {
       const required = ['task_id', 'task_key', 'spec_revision', 'task_spec_hash', 'workspace_identity_hash', 'base_revision', 'profile'];
       for (const field of required) {
@@ -870,8 +870,23 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
     },
 
     markInterruptedOnBoot() {
-      const result = statements.markInterrupted.run(iso());
-      return Number(result.changes);
+      // Plan §4.1: only RUNNING tasks can have in-flight execution — and
+      // therefore residual processes — after a crash. Quiescent states
+      // (created, awaiting_review, blocked, failed) keep their semantics:
+      // flipping them to interrupted would erase control-point context
+      // (blocked_reason) and force pointless resume cycles. Each
+      // interruption is journaled like every other state transition, so
+      // the audit trail never shows a silent state flip.
+      let count = 0;
+      for (const row of statements.listRunningTasks.all()) {
+        const result = api.transitionState(/** @type {Record<string, any>} */ (row).task_id, {
+          to: 'interrupted',
+          from: ['running'],
+          kind: 'boot_interrupted',
+        });
+        if (result.status === 'transitioned') count += 1;
+      }
+      return count;
     },
 
     /**
@@ -925,5 +940,6 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
     close() {
       db.close();
     },
-  };
+  });
+  return api;
 }

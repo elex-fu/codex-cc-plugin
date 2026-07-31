@@ -186,7 +186,7 @@ test('status/cancel/result reject unknown tasks and stale checkpoints', skip, ()
   ledger.close();
 });
 
-test('openManagedTaskLedger runs boot recovery for non-terminal tasks', skip, () => {
+test('openManagedTaskLedger boot recovery interrupts only in-flight (running) tasks', skip, () => {
   const repo = makeGitRepo();
   const stateRoot = mkdtempSync(join(tmpdir(), 'task-tools-boot-'));
   const first = openManagedTaskLedger(stateRoot);
@@ -194,9 +194,11 @@ test('openManagedTaskLedger runs boot recovery for non-terminal tasks', skip, ()
   const created = handlers.createTask(specFor(repo));
   first.close();
 
-  // Reopening simulates a bridge restart: created is non-terminal.
+  // Reopening simulates a bridge restart: a created task never executed,
+  // so it is quiescent — boot recovery must NOT interrupt it (plan §4.1:
+  // interrupted marks possible in-flight execution, i.e. running only).
   const reopened = openManagedTaskLedger(stateRoot);
   const task = reopened.getTask(/** @type {string} */ (created.body.task_id));
-  assert.equal(task.state, 'interrupted');
+  assert.equal(task.state, 'created');
   reopened.close();
 });
