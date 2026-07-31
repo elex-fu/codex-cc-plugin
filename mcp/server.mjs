@@ -1,6 +1,6 @@
 /** Bounded stdio MCP 2025-06-18 server for sealed Claude consultation. */
 
-import { lstatSync, realpathSync } from 'node:fs';
+import { appendFileSync, lstatSync, realpathSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -454,6 +454,19 @@ function main() {
   /** @param {Record<string,unknown>} message @param {SchedulerError|unknown} error */
   function scheduledErrorResponse(message, error) {
     const code = error instanceof SchedulerError ? error.code : 'INTERNAL_ERROR';
+    if (code === 'INTERNAL_ERROR') {
+      // The client envelope stays generic (no internals leak), but the
+      // original error MUST reach the operator — stderr is the MCP log
+      // channel, and hosts don't always forward it, so also append to a
+      // state-root log file. Masking it here cost a full trace run to
+      // diagnose once already.
+      try {
+        const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+        const line = `${new Date().toISOString()} unhandled tool error: ${detail}\n`;
+        process.stderr.write(`[claude-delegator] ${line}`);
+        appendFileSync(resolve(RUNTIME_STATE.state_root, 'bridge-error.log'), line);
+      } catch { /* logging must never throw */ }
+    }
     if (message.method === 'tools/call') {
       const stableCode = code === 'QUEUE_FULL' || code === 'QUEUE_TIMEOUT' ? code : 'INTERNAL_ERROR';
       const body = failureEnvelope(
