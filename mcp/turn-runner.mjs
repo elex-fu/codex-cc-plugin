@@ -109,7 +109,7 @@ function actionContract(profile, commandIds = []) {
  * The protocol brief injected as the first turn's prompt. Deliberately
  * explicit: Claude sees no tool list, only this contract.
  * @param {Record<string, any>} spec @param {string} checkpoint
- * @param {{feedback?: string[]}} [resume] - latest continue_decision payload
+ * @param {{feedback?: Array<string | {id?: string, type?: string, summary: string, artifact_hash?: string}>}} [resume] - latest continue_decision payload
  */
 export function buildInitialPrompt(spec, checkpoint, resume = {}) {
   const lines = [
@@ -126,7 +126,19 @@ export function buildInitialPrompt(spec, checkpoint, resume = {}) {
   ];
   if (Array.isArray(resume.feedback) && resume.feedback.length > 0) {
     lines.push('', 'coordinator feedback (request_changes) — address every point before finishing:');
-    for (const item of resume.feedback) lines.push(`- ${item}`);
+    for (const item of resume.feedback) {
+      // Structured items (plan §4.4) render with their bindings intact:
+      // - [test_failure] FB-1: summary (evidence: sha256:...)
+      if (typeof item === 'string') {
+        lines.push(`- ${item}`);
+      } else {
+        const prefix = [item.type !== undefined ? `[${item.type}]` : null, item.id !== undefined ? `${item.id}:` : null]
+          .filter(Boolean)
+          .join(' ');
+        const suffix = item.artifact_hash !== undefined ? ` (evidence: ${item.artifact_hash})` : '';
+        lines.push(`- ${prefix !== '' ? `${prefix} ` : ''}${item.summary}${suffix}`);
+      }
+    }
   }
   return lines.join('\n');
 }
@@ -151,7 +163,7 @@ function normalizeBudget(budgetUsed) {
  * returns a prompt payload carrying the recorded patch result so the
  * model sees exactly what was committed on its behalf.
  * @param {import('./task-ledger.mjs').TaskLedger} ledger @param {string} taskId
- * @returns {{feedback?: string[], promptPayload?: Record<string, unknown>}}
+ * @returns {{feedback?: Array<string | {id?: string, type?: string, summary: string, artifact_hash?: string}>, promptPayload?: Record<string, unknown>}}
  */
 function resumeContext(ledger, taskId) {
   const decisionEntry = ledger.recentJournal(taskId, 8).find((entry) => entry.kind === 'continue_decision');

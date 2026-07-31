@@ -340,6 +340,84 @@ test('reject_test_modification drops the pending patch and injects the reasons',
   ctx.ledger.close();
 });
 
+test('structured feedback objects are journaled and reach the resume brief with bindings (plan §4.4)', skip, async () => {
+  const repo = makeRepo();
+  let taskId = '';
+  /** @type {string[]} */
+  const prompts = [];
+  const model = scriptedModel([
+    () => batchOf(taskId, ctx.ledger.getTask(taskId).current_checkpoint, 'p', [patchAction(GOOD_PATCH)]),
+    () => batchOf(taskId, ctx.ledger.getTask(taskId).current_checkpoint, 'f', [finishAction(evidenceHash(ctx.ledger, taskId))]),
+  ]);
+  const ctx = makeContext(async () => async (turn) => { prompts.push(turn.prompt); return model(turn); });
+  const created = ctx.handlers.createTask(specFor(repo));
+  taskId = /** @type {string} */ (created.body.task_id);
+
+  const run1 = await ctx.handlers.runTask({ task_id: taskId });
+  assert.equal(run1.body.run_outcome, 'awaiting_review');
+
+  const artifactHash = `sha256:${'ab'.repeat(32)}`;
+  const continued = ctx.handlers.continueTask({
+    task_id: taskId,
+    decision: 'request_changes',
+    feedback: [
+      { id: 'FB-1', type: 'test_failure', summary: 'Login does not reset the counter.', artifact_hash: artifactHash },
+      'plain string feedback still works',
+    ],
+  });
+  assert.equal(continued.isError, false, JSON.stringify(continued.body));
+
+  // The journal keeps the structure, not a stringified rendering.
+  const entry = ctx.ledger.recentJournal(taskId, 3).find((e) => e.kind === 'continue_decision');
+  const payload = JSON.parse(/** @type {string} */ (entry?.payload_json)).payload;
+  assert.deepEqual(payload.feedback[0], {
+    id: 'FB-1',
+    type: 'test_failure',
+    summary: 'Login does not reset the counter.',
+    artifact_hash: artifactHash,
+  });
+
+  const run2 = await ctx.handlers.runTask({ task_id: taskId });
+  assert.equal(run2.isError, false, JSON.stringify(run2.body));
+  const resumeBrief = /** @type {string} */ (prompts[prompts.length - 1]);
+  assert.match(resumeBrief, /\[test_failure\] FB-1: Login does not reset the counter\. \(evidence: sha256:abab/);
+  assert.match(resumeBrief, /plain string feedback still works/);
+  ctx.ledger.close();
+});
+
+test('structured feedback validates summary, id and artifact_hash fail-closed', skip, async () => {
+  const repo = makeRepo();
+  const ctx = makeContext(async () => null);
+  const created = ctx.handlers.createTask(specFor(repo));
+  const taskId = /** @type {string} */ (created.body.task_id);
+  ctx.ledger.transitionState(taskId, { to: 'running', from: ['created'] });
+  ctx.ledger.transitionState(taskId, { to: 'awaiting_review', from: ['running'] });
+
+  const noSummary = ctx.handlers.continueTask({
+    task_id: taskId,
+    decision: 'request_changes',
+    feedback: [{ id: 'FB-1', type: 'test_failure' }],
+  });
+  assert.equal(/** @type {any} */ (noSummary.body).error.code, 'TASK_SPEC_INVALID');
+  assert.match(/** @type {any} */ (noSummary.body).error.message, /summary/);
+
+  const badHash = ctx.handlers.continueTask({
+    task_id: taskId,
+    decision: 'request_changes',
+    feedback: [{ summary: 'x', artifact_hash: 'not-a-hash' }],
+  });
+  assert.equal(/** @type {any} */ (badHash.body).error.code, 'TASK_SPEC_INVALID');
+  assert.match(/** @type {any} */ (badHash.body).error.message, /artifact_hash/);
+
+  const badItem = ctx.handlers.continueTask({
+    task_id: taskId,
+    decision: 'request_changes',
+    feedback: [42],
+  });
+  assert.equal(/** @type {any} */ (badItem.body).error.code, 'TASK_SPEC_INVALID');
+  ctx.ledger.close();
+});
+
 test('approve_scope widens read_paths through a spec revision', skip, async () => {
   const repo = makeRepo();
   let taskId = '';

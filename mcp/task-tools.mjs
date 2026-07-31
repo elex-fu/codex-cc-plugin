@@ -265,7 +265,26 @@ export const TASK_TOOL_SCHEMAS = Object.freeze((() => {
           task_id: { type: 'string' },
           expected_checkpoint: { type: 'string' },
           decision: { type: 'string', enum: ['request_changes', 'approve_test_modification', 'reject_test_modification', 'approve_scope', 'resume', 'retry'] },
-          feedback: { type: 'array', items: { type: 'string', minLength: 1 }, maxItems: 16 },
+          feedback: {
+            type: 'array',
+            items: {
+              oneOf: [
+                { type: 'string', minLength: 1 },
+                {
+                  type: 'object',
+                  properties: {
+                    id: { type: 'string', minLength: 1, maxLength: 64 },
+                    type: { type: 'string', minLength: 1, maxLength: 64 },
+                    summary: { type: 'string', minLength: 1, maxLength: 2000 },
+                    artifact_hash: { type: 'string', pattern: '^sha256:[0-9a-f]{64}$' },
+                  },
+                  required: ['summary'],
+                  additionalProperties: false,
+                },
+              ],
+            },
+            maxItems: 16,
+          },
           revised_spec: { type: 'object' },
         },
         required: ['task_id', 'decision'],
@@ -746,9 +765,48 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
       if (!['request_changes', 'approve_test_modification', 'reject_test_modification', 'approve_scope', 'resume', 'retry'].includes(decision)) {
         return { body: taskFailure('TASK_SPEC_INVALID', `unknown decision: ${decision}`, requestId), isError: true };
       }
-      const feedback = Array.isArray(input?.feedback)
-        ? input.feedback.filter((item) => typeof item === 'string' && item.length > 0).slice(0, 16)
-        : [];
+      const feedbackRaw = Array.isArray(input?.feedback) ? input.feedback.slice(0, 16) : [];
+      /** @type {Array<string | {id?: string, type?: string, summary: string, artifact_hash?: string}>} */
+      const feedback = [];
+      for (const entry of feedbackRaw) {
+        if (typeof entry === 'string' && entry.length > 0) {
+          feedback.push(entry);
+          continue;
+        }
+        if (entry !== null && typeof entry === 'object' && !Array.isArray(entry)) {
+          // Plan §4.4 structured feedback: summary is mandatory; id/type/
+          // artifact_hash are optional bindings Codex uses to point at
+          // evidence. Unknown keys are rejected by the input schema.
+          const record = /** @type {Record<string, unknown>} */ (entry);
+          if (typeof record.summary !== 'string' || record.summary.length === 0) {
+            return { body: taskFailure('TASK_SPEC_INVALID', 'feedback objects require a non-empty summary', requestId), isError: true };
+          }
+          /** @type {{id?: string, type?: string, summary: string, artifact_hash?: string}} */
+          const item = {};
+          if (record.id !== undefined) {
+            if (typeof record.id !== 'string' || record.id.length === 0) {
+              return { body: taskFailure('TASK_SPEC_INVALID', 'feedback id must be a non-empty string', requestId), isError: true };
+            }
+            item.id = record.id;
+          }
+          if (record.type !== undefined) {
+            if (typeof record.type !== 'string' || record.type.length === 0) {
+              return { body: taskFailure('TASK_SPEC_INVALID', 'feedback type must be a non-empty string', requestId), isError: true };
+            }
+            item.type = record.type;
+          }
+          item.summary = record.summary;
+          if (record.artifact_hash !== undefined) {
+            if (typeof record.artifact_hash !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(record.artifact_hash)) {
+              return { body: taskFailure('TASK_SPEC_INVALID', 'feedback artifact_hash must be a sha256: hex digest', requestId), isError: true };
+            }
+            item.artifact_hash = record.artifact_hash;
+          }
+          feedback.push(item);
+          continue;
+        }
+        return { body: taskFailure('TASK_SPEC_INVALID', 'feedback items must be non-empty strings or objects with a summary', requestId), isError: true };
+      }
 
       // --- optional spec revision (request_changes / approve_scope) ----
       const currentSpec = JSON.parse(/** @type {string} */ (task.task_spec_json));
