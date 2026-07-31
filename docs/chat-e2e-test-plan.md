@@ -156,6 +156,12 @@
 - [x] PATCH_PARSE_ERROR 头部形状提示（77a3bc0）：PASS trace 的 turn-trace 显示模型两次发无 `diff --git` 头的裸 diff（正是此前 30 轮复读循环的失败模式）；拒绝消息现给出完整 header 形状
 - [x] real Codex trace 复跑 PASS（2026-07-31，证据 docs/evidence/real-codex-trace-2026-07-31-r2.json）：8/16 轮内完成——2 次补丁拒绝→自纠、1 次 ACTION_CONFLICT→换新 id、finish 验收；全程反馈环经 turn-trace.jsonl 可观测
 
+### 深审第五轮（2026-08-01）：数据模型与测试矩阵逐行核对
+
+- [x] §15 测试矩阵全类别映射到现存测试文件；SPECIAL_FILE_PRESENT 分支判定为不可达纵深防御（git 对象模型无法把 fifo/socket 物化进全新 clone），symlink/submodule/LFS 路径均有测试，非缺口
+- [x] §5.4 方案增补 v3.1 可观测性注记：turn-trace.jsonl 旁路定位 + 拒绝反馈必须带可自纠有界细节（75d2bd4）
+- [x] §12.2 ActionRecord 补 batch_id 列（75d2bd4）：方案有字段实现无存储，批次归属只能靠 checkpoint 链推导；加列 + 迁移 + 全部 commit 路径穿线，legacy 行读 NULL
+
 ## 执行日志
 
 | 时间 | 事件 |
