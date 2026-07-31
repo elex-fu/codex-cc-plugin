@@ -74,6 +74,7 @@ test('recordAction: replay returns original, diverging payload conflicts, stale 
   const recorded = ledger.recordAction({
     task_id: task.task_id,
     action_id: `act_${'a'.repeat(8)}`,
+    batch_id: `bat_${'b'.repeat(8)}`,
     request_hash: requestHash,
     expected_checkpoint: task.current_checkpoint,
     result_hash: SHA,
@@ -81,6 +82,8 @@ test('recordAction: replay returns original, diverging payload conflicts, stale 
   assert.equal(recorded.status, 'recorded');
   assert.notEqual(recorded.checkpoint, task.current_checkpoint);
   assert.equal(ledger.verifyCheckpoint(task.task_id), true);
+  // ActionRecord carries its batch (plan §12.2).
+  assert.equal(ledger.getAction(task.task_id, `act_${'a'.repeat(8)}`).batch_id, `bat_${'b'.repeat(8)}`);
 
   const replayed = ledger.recordAction({
     task_id: task.task_id,

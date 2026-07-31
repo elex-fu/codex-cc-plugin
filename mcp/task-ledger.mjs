@@ -138,6 +138,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE TABLE IF NOT EXISTS actions (
   task_id TEXT NOT NULL REFERENCES tasks(task_id),
   action_id TEXT NOT NULL,
+  batch_id TEXT,
   request_hash TEXT NOT NULL,
   expected_checkpoint TEXT NOT NULL,
   result_hash TEXT,
@@ -266,6 +267,11 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
     if (!tableColumns.includes('result_json')) {
       db.exec(`ALTER TABLE ${table} ADD COLUMN result_json TEXT`);
     }
+    // ActionRecord carries its batch (plan §12.2): batch-level queries and
+    // audit reconstruction read this instead of inferring via checkpoints.
+    if (table === 'actions' && !tableColumns.includes('batch_id')) {
+      db.exec('ALTER TABLE actions ADD COLUMN batch_id TEXT');
+    }
   }
 
   const iso = () => new Date(now()).toISOString();
@@ -306,8 +312,8 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
       'SELECT * FROM journal WHERE task_id = ? ORDER BY seq DESC LIMIT ?',
     ),
     insertAction: db.prepare(`
-      INSERT INTO actions (task_id, action_id, request_hash, expected_checkpoint, result_hash, result_json, resulting_checkpoint, state, started_at, finished_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO actions (task_id, action_id, batch_id, request_hash, expected_checkpoint, result_hash, result_json, resulting_checkpoint, state, started_at, finished_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `),
     selectAction: db.prepare('SELECT * FROM actions WHERE task_id = ? AND action_id = ?'),
     insertBatch: db.prepare(`
@@ -387,6 +393,7 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
    * @param {object} input
    * @param {string} input.taskId
    * @param {string} input.id
+   * @param {string | null} [input.batchId] - actions only (plan §12.2)
    * @param {string} input.requestHash
    * @param {string} input.expectedCheckpoint
    * @param {string | null} input.resultHash
@@ -397,7 +404,7 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
    * @param {string} input.idField
    */
   function recordIdempotent({
-    taskId, id, requestHash, expectedCheckpoint, resultHash, resultPayload, journalKind,
+    taskId, id, batchId, requestHash, expectedCheckpoint, resultHash, resultPayload, journalKind,
     selectExisting, insertRecord, idField,
   }) {
     return inTransaction(() => {
@@ -415,7 +422,10 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
       const timestamp = iso();
       const journal = appendJournal(taskId, journalKind, { [idField]: id, request_hash: requestHash, result_hash: resultHash });
       const checkpoint = advanceCheckpoint(task, journal.entry_hash);
-      insertRecord.run(taskId, id, requestHash, expectedCheckpoint, resultHash ?? null,
+      // Only ActionRecord carries batch_id (plan §12.2); the batches table
+      // insert keeps its own (batch_id IS the id there).
+      const insertArgs = batchId !== undefined ? [taskId, id, batchId] : [taskId, id];
+      insertRecord.run(...insertArgs, requestHash, expectedCheckpoint, resultHash ?? null,
         resultPayload !== undefined ? canonicalJson(resultPayload) : null,
         checkpoint, 'completed', timestamp, timestamp);
       return { status: 'recorded', record: selectExisting.get(taskId, id), checkpoint };
@@ -514,6 +524,7 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
       return recordIdempotent({
         taskId: input.task_id,
         id: input.action_id,
+        batchId: input.batch_id ?? null,
         requestHash: input.request_hash,
         expectedCheckpoint: input.expected_checkpoint,
         resultHash: input.result_hash ?? null,
@@ -571,7 +582,7 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
           changed_files: input.changed_files ?? [],
         });
         const checkpoint = advanceCheckpoint(task, journal.entry_hash, input.changed_file_manifest_hash);
-        statements.insertAction.run(taskId, input.action_id, input.request_hash, input.expected_checkpoint,
+        statements.insertAction.run(taskId, input.action_id, input.batch_id ?? null, input.request_hash, input.expected_checkpoint,
           input.result_hash ?? null,
           input.result_payload !== undefined ? canonicalJson(input.result_payload) : null,
           checkpoint, 'completed', timestamp, timestamp);
@@ -612,7 +623,7 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
           changed_files: input.changed_files ?? [],
         });
         const checkpoint = advanceCheckpoint(task, journal.entry_hash, input.changed_file_manifest_hash);
-        statements.insertAction.run(taskId, input.action_id, input.request_hash, input.expected_checkpoint,
+        statements.insertAction.run(taskId, input.action_id, input.batch_id ?? null, input.request_hash, input.expected_checkpoint,
           input.result_hash ?? null,
           input.result_payload !== undefined ? canonicalJson(input.result_payload) : null,
           checkpoint, 'completed', timestamp, timestamp);

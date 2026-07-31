@@ -437,6 +437,16 @@ Runner（Bridge 内）按以下循环驱动 Claude：
 - malformed 轮次计入 `max_turns` 和费用预算；
 - 单轮输出超过长度上限按截断处理，等同 malformed。
 
+> 可观测性注记（v3.1）：静态拒绝的批次按 §5.3 不推进 checkpoint，journal
+> 也因此无痕——实机 trace 曾出现模型 30 轮内 14 次复读同一文件而 journal
+> 看不到其间补丁尝试的情况，反馈环成为黑盒。实现因此在任务 artifacts 目录
+> 维护 `turn-trace.jsonl` 调试旁路（非 hash 链 journal、不参与 checkpoint）：
+> 每轮记录 model_batch / turn_feedback（turn_error + 截断消息）/ malformed /
+> run_stop。拒绝类反馈消息必须给出可自纠的有界细节（如
+> PATCH_CONTEXT_MISMATCH 的首个分歧行 expected vs actual、PATCH_PARSE_ERROR
+> 的完整 header 形状），遵守 §13 不落全文的限制——无状态执行模型只能依赖
+> 反馈消息自我纠正。
+
 ### 5.5 finish 完成声明校验
 
 Bridge 必须强制校验 finish，不允许 Claude 自报完成：
