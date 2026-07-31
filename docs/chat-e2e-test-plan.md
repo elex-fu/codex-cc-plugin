@@ -262,3 +262,4 @@
 | 2026-08-01 | 深审第十一轮（decide/result/档位/注入面）：**修复 taskResult 返工后绑定首轮 finish 的陈旧 summary/AC 缺陷（4afe3f4，回归测试 stash 验证可捕获）**；decide 双绑定与终态一次性逐行定谳；taskView 无泄漏；§9 档位双门一致；反馈注入面定谳；517 项测试全绿 |
 | 2026-08-01 | 深审第十二轮（状态机边集/boot 恢复）：**修复 boot 恢复静默翻转全部非终态任务**——收窄为仅 running→interrupted 且逐条 boot_interrupted journal 落账（blocked 控制点上下文不再被重启抹掉）；§4.1 补三条运行期边 + 收窄注记；517 项测试全绿 |
 | 2026-08-01 | 深审第十三轮（身份/漂移/注册面）：workspace_identity_hash 派生、genesis 公式、detectVersionDrift 三面、工具注册门全部定谳；boot recovery 三处陈旧注释与 §4.1 主文同步收窄语义；517 项测试全绿 |
+| 2026-08-01 | 深审第十四轮（schema 边界/prompt 尺寸）：TaskSpec/Batch/Action 全部字段有界定谳（无 DoS 面）；路径模式拒绝绝对/`..`/控制字符；turn prompt 构成闭式有界（无随历史增长的注入项） |
