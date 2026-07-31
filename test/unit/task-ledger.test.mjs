@@ -239,6 +239,34 @@ test('concurrent writers race for the same task identity exactly once', skip, ()
   b.close();
 });
 
+test('blocked transitions require a known blocked_reason; leaving clears it', skip, () => {
+  const ledger = openTaskLedger(ledgerPath('blocked-reason'));
+  const { task } = ledger.createTask(taskRecord());
+  ledger.transitionState(task.task_id, { to: 'running', from: ['created'] });
+
+  // No reason at all, and an unknown reason, are both hard errors.
+  assert.throws(
+    () => ledger.transitionState(task.task_id, { to: 'blocked', from: ['running'] }),
+    (error) => error instanceof TaskLedgerError && error.code === 'INVALID_TRANSITION',
+  );
+  assert.throws(
+    () => ledger.transitionState(task.task_id, { to: 'blocked', from: ['running'], blockedReason: 'SLEEPY' }),
+    (error) => error instanceof TaskLedgerError && error.code === 'INVALID_TRANSITION',
+  );
+
+  const blocked = ledger.transitionState(task.task_id, {
+    to: 'blocked',
+    from: ['running'],
+    blockedReason: 'BUDGET_EXHAUSTED',
+  });
+  assert.equal(blocked.status, 'transitioned');
+  assert.equal(blocked.task.blocked_reason, 'BUDGET_EXHAUSTED');
+
+  const resumed = ledger.transitionState(task.task_id, { to: 'running', from: ['blocked'] });
+  assert.equal(resumed.task.blocked_reason, null);
+  ledger.close();
+});
+
 test('unavailable runtime fails closed with a stable code', { skip: supported ? 'runtime supported' : {} }, () => {
   assert.throws(
     () => openTaskLedger(ledgerPath('unavailable')),

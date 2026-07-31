@@ -305,6 +305,7 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
     ledger.transitionState(taskId, {
       to: 'blocked',
       from: ['running'],
+      blockedReason: 'BUDGET_EXHAUSTED',
       payload: { blocked_reason: 'BUDGET_EXHAUSTED', ...detail },
     });
     return stop('blocked', { blocked_reason: 'BUDGET_EXHAUSTED', ...detail });
@@ -531,6 +532,7 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
         ledger.transitionState(taskId, {
           to: 'blocked',
           from: ['running'],
+          blockedReason: 'TEST_MODIFICATION_APPROVAL_REQUIRED',
           payload: { control_point: 'test_modification', files: patchPlan.testFilesTouched, action_id: patchAction.action_id },
         });
         return stop('blocked', { control_point: 'test_modification', files: patchPlan.testFilesTouched });
@@ -619,6 +621,7 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
       ledger.transitionState(taskId, {
         to: 'blocked',
         from: ['running'],
+        blockedReason: 'SCOPE_APPROVAL_REQUIRED',
         payload: { requested_scope: controlActions[0].arguments },
       });
       return stop('blocked', { requested_scope: controlActions[0].arguments });

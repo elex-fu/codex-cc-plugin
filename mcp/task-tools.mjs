@@ -335,6 +335,7 @@ function taskView(task, extra = {}) {
     workspace_snapshot_hash: task.workspace_snapshot_hash,
     state: task.state,
     profile: task.profile,
+    blocked_reason: task.blocked_reason ?? null,
     current_checkpoint: task.current_checkpoint,
     budget_used: JSON.parse(/** @type {string} */ (task.budget_used)),
     terminal_reason: task.terminal_reason,

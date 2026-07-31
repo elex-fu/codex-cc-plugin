@@ -69,6 +69,17 @@ export const TASK_STATES = Object.freeze([
 /** States a task can never leave (plan §4.1); `failed` is retryable. */
 export const TERMINAL_TASK_STATES = Object.freeze(['accepted', 'abandoned', 'cancelled']);
 
+/**
+ * The only legitimate reasons a task sits in `blocked` (plan §4.3/§12.1).
+ * VERSION_DRIFT is reserved for capability-binding drift handling (§16).
+ */
+export const BLOCKED_REASONS = Object.freeze([
+  'TEST_MODIFICATION_APPROVAL_REQUIRED',
+  'SCOPE_APPROVAL_REQUIRED',
+  'BUDGET_EXHAUSTED',
+  'VERSION_DRIFT',
+]);
+
 /** Ledger-local error codes (plan §13 subset the ledger can produce). */
 export const TASK_LEDGER_ERROR_CODES = Object.freeze([
   'TASK_LEDGER_UNAVAILABLE',
@@ -121,6 +132,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   expires_at TEXT,
   budget_used TEXT NOT NULL DEFAULT '{}',
   terminal_reason TEXT,
+  blocked_reason TEXT,
   UNIQUE (task_key, workspace_identity_hash, base_revision)
 );
 CREATE TABLE IF NOT EXISTS actions (
@@ -193,7 +205,7 @@ export function computeCheckpoint(journalTipHash, changedFileManifestHash, taskS
  * @property {(input: Record<string, any>) => Record<string, any>} recordPatchAction
  * @property {(input: Record<string, any>) => Record<string, any>} recordCommandAction
  * @property {(input: Record<string, any>) => Record<string, any>} recordBatch
- * @property {(taskId: string, input: {to:string, from?:string[], terminalReason?:string, kind?:string, payload?:unknown}) => Record<string, any>} transitionState
+ * @property {(taskId: string, input: {to:string, from?:string[], terminalReason?:string, blockedReason?:string, kind?:string, payload?:unknown}) => Record<string, any>} transitionState
  * @property {(taskId: string) => {tip_hash:string, seq:number}} journalTip
  * @property {(taskId: string, revision: {spec_revision:number, task_spec_hash:string, task_spec:unknown}) => Record<string, any>} reviseTaskSpec
  * @property {(taskId: string, limit?: number) => Array<Record<string, any>>} recentJournal
@@ -233,6 +245,11 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
   if (!columns.includes('task_spec_json')) {
     db.exec('ALTER TABLE tasks ADD COLUMN task_spec_json TEXT');
   }
+  // Structured blocked reason (plan §12.1): every transition INTO blocked
+  // must name why; leaving blocked clears it.
+  if (!columns.includes('blocked_reason')) {
+    db.exec('ALTER TABLE tasks ADD COLUMN blocked_reason TEXT');
+  }
   // Result payloads are stored so idempotent replays return the original
   // results, not just the original hashes (plan §5.1/§5.3).
   for (const table of ['actions', 'batches']) {
@@ -269,7 +286,7 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
       'UPDATE tasks SET workspace_snapshot_hash = ?, updated_at = ? WHERE task_id = ? AND workspace_snapshot_hash IS NULL',
     ),
     updateTaskState: db.prepare(
-      'UPDATE tasks SET state = ?, terminal_reason = ?, updated_at = ? WHERE task_id = ?',
+      'UPDATE tasks SET state = ?, terminal_reason = ?, blocked_reason = ?, updated_at = ? WHERE task_id = ?',
     ),
     updateTaskSpec: db.prepare(
       'UPDATE tasks SET spec_revision = ?, task_spec_hash = ?, task_spec_json = ?, updated_at = ? WHERE task_id = ?',
@@ -575,12 +592,15 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
       });
     },
 
-    transitionState(taskId, { to, from, terminalReason, kind = 'state_transition', payload = {} }) {
+    transitionState(taskId, { to, from, terminalReason, blockedReason, kind = 'state_transition', payload = {} }) {
       if (!TASK_STATES.includes(/** @type {any} */ (to))) {
         throw new TaskLedgerError('INVALID_TRANSITION', `unknown target state: ${to}`);
       }
       if (TERMINAL_TASK_STATES.includes(/** @type {any} */ (to)) && !terminalReason) {
         throw new TaskLedgerError('INVALID_TRANSITION', `terminal state ${to} requires a terminal_reason`);
+      }
+      if (to === 'blocked' && !BLOCKED_REASONS.includes(/** @type {any} */ (blockedReason))) {
+        throw new TaskLedgerError('INVALID_TRANSITION', 'transition to blocked requires a known blocked_reason (plan §12.1)');
       }
       return inTransaction(() => {
         const task = /** @type {Record<string, any> | undefined} */ (statements.selectTask.get(taskId));
@@ -595,7 +615,7 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
         // Every journal append advances the checkpoint so the stored value
         // always re-derives from (journal tip, manifest, spec) — §5.2.
         advanceCheckpoint(task, journal.entry_hash);
-        statements.updateTaskState.run(to, terminalReason ?? null, iso(), taskId);
+        statements.updateTaskState.run(to, terminalReason ?? null, to === 'blocked' ? /** @type {string} */ (blockedReason) : null, iso(), taskId);
         return { status: 'transitioned', state: to, task: statements.selectTask.get(taskId) };
       });
     },

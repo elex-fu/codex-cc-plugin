@@ -265,6 +265,7 @@ test('budget exhaustion blocks; a bare budget revision resumes (plan §4.3/§4.4
   const run1 = await ctx.handlers.runTask({ task_id: taskId });
   assert.equal(run1.body.run_outcome, 'blocked');
   assert.equal(/** @type {any} */ (run1.body.run_detail).blocked_reason, 'BUDGET_EXHAUSTED');
+  assert.equal(run1.body.blocked_reason, 'BUDGET_EXHAUSTED', 'status view exposes the structured reason');
   assert.equal(ctx.ledger.getTask(taskId).state, 'blocked');
 
   // A blocked task cannot be re-run directly.
