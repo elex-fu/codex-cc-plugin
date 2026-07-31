@@ -255,6 +255,68 @@ test('recordAction: replay returns original, diverging payload conflicts, stale 
   ledger.close();
 });
 
+test('verifyJournalChain re-derives every entry; middle-entry tampering is detected', skip, async () => {
+  const path = ledgerPath('chain');
+  const ledger = openTaskLedger(path);
+  const { task } = ledger.createTask(taskRecord());
+  ledger.recordAction({
+    task_id: task.task_id,
+    action_id: `act_${'a'.repeat(8)}`,
+    request_hash: hashDomain('generic-content', { n: 1 }),
+    expected_checkpoint: task.current_checkpoint,
+    result_hash: SHA,
+  });
+  const second = ledger.recordAction({
+    task_id: task.task_id,
+    action_id: `act_${'b'.repeat(8)}`,
+    request_hash: hashDomain('generic-content', { n: 2 }),
+    expected_checkpoint: ledger.getTask(task.task_id).current_checkpoint,
+    result_hash: SHA_B,
+  });
+  assert.equal(second.status, 'recorded');
+  const walked = ledger.verifyJournalChain(task.task_id);
+  assert.equal(walked.valid, true, JSON.stringify(walked));
+  assert.equal(walked.entries, 3); // task_created + 2 actions
+  ledger.close();
+
+  // Tamper with the MIDDLE entry's payload, leaving the stored hashes
+  // untouched: the tip checkpoint still re-derives, but the chain walk
+  // must catch the mismatch.
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(path);
+  db.prepare('UPDATE journal SET payload_json = ? WHERE task_id = ? AND seq = 2')
+    .run('{"forged":true}', task.task_id);
+  db.close();
+  const reopened = openTaskLedger(path);
+  assert.equal(reopened.verifyCheckpoint(task.task_id), true, 'tip-only check is blind to middle tampering');
+  const forged = reopened.verifyJournalChain(task.task_id);
+  assert.equal(forged.valid, false);
+  assert.match(/** @type {string} */ (forged.reason), /seq 2/);
+  reopened.close();
+
+  // Tamper with linkage instead (fresh ledger, prev_hash of entry 3).
+  const path2 = ledgerPath('chain-linkage');
+  const ledger2 = openTaskLedger(path2);
+  const { task: task2 } = ledger2.createTask(taskRecord({ task_id: `task_${'z'.repeat(16)}` }));
+  ledger2.recordAction({
+    task_id: task2.task_id,
+    action_id: `act_${'a'.repeat(8)}`,
+    request_hash: hashDomain('generic-content', { n: 1 }),
+    expected_checkpoint: task2.current_checkpoint,
+    result_hash: SHA,
+  });
+  ledger2.close();
+  const db2 = new DatabaseSync(path2);
+  db2.prepare('UPDATE journal SET prev_hash = ? WHERE task_id = ? AND seq = 2')
+    .run(`sha256:${'f'.repeat(64)}`, task2.task_id);
+  db2.close();
+  const relinked = openTaskLedger(path2);
+  const linkage = relinked.verifyJournalChain(task2.task_id);
+  assert.equal(linkage.valid, false);
+  assert.match(/** @type {string} */ (linkage.reason), /prev_hash mismatch at seq 2/);
+  relinked.close();
+});
+
 test('recordBatch shares the idempotency contract with actions', skip, () => {
   const ledger = openTaskLedger(ledgerPath('batch'));
   const { task } = ledger.createTask(taskRecord());

@@ -212,8 +212,12 @@ if (taskRows.length !== 1) fail(`expected exactly 1 task in the ledger, found ${
 const taskRow = taskRows[0];
 if (taskRow.state !== 'awaiting_review') fail(`ledger task state is ${taskRow.state}, expected awaiting_review`);
 const checkpointConsistent = ledger.verifyCheckpoint(/** @type {string} */ (taskRow.task_id));
+// Full-chain audit: every journal entry re-derived, linkage from genesis
+// (a tampered middle entry passes the tip-only check).
+const chain = ledger.verifyJournalChain(/** @type {string} */ (taskRow.task_id));
 ledger.close();
 if (!checkpointConsistent) fail('ledger checkpoint does not re-derive');
+if (!chain.valid) fail(`journal chain does not re-derive: ${chain.reason ?? 'unknown'}`);
 
 const evidence = {
   schema_version: 1,
@@ -229,6 +233,7 @@ const evidence = {
   task_key: taskRow.task_key,
   ledger_state: taskRow.state,
   checkpoint_consistent: checkpointConsistent,
+  journal_chain: { valid: chain.valid, entries: chain.entries },
   codex_side: { applied_cleanly: true, retest_passed: true, source_untouched: true },
   codex_last_message: lastMessage.slice(0, 2000),
   trace_root: options.traceRoot,

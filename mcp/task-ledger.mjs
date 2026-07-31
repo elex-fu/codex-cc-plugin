@@ -244,6 +244,7 @@ export function computeCheckpoint(journalTipHash, changedFileManifestHash, taskS
  * @property {(taskId: string, snapshotHash: string) => Record<string, any>} sealSnapshot
  * @property {(taskId: string, binding: {policy_hash:string, resolved:Array<{command_id:string, command_definition_hash:string}>}) => Record<string, any>} sealCommandPolicy
  * @property {(taskId: string) => boolean} verifyCheckpoint
+ * @property {(taskId: string) => {valid: boolean, entries: number, reason?: string}} verifyJournalChain
  * @property {(taskId: string, budgetUsed: Record<string, unknown>) => void} updateBudgetUsed
  * @property {(taskId: string) => Set<string>} listActionResultHashes
  * @property {(taskId: string, batchId: string) => Record<string, any> | null} getBatch
@@ -836,6 +837,36 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
       if (!task) throw new TaskLedgerError('TASK_NOT_FOUND', `unknown task: ${taskId}`);
       const tip = readJournalTip(taskId);
       return computeCheckpoint(tip.tip_hash, task.changed_file_manifest_hash, task.task_spec_hash) === task.current_checkpoint;
+    },
+
+    /**
+     * Full-chain audit (plan §5.2): re-derive EVERY journal entry hash
+     * from its stored payload and verify the prev_hash linkage from the
+     * genesis root, the tip, and the checkpoint. verifyCheckpoint alone
+     * only re-derives the tip checkpoint — a tampered MIDDLE entry whose
+     * tip value was left intact would pass it; this walk cannot.
+     * @param {string} taskId
+     * @returns {{valid: boolean, entries: number, reason?: string}}
+     */
+    verifyJournalChain(taskId) {
+      const task = /** @type {Record<string, any> | undefined} */ (statements.selectTask.get(taskId));
+      if (!task) throw new TaskLedgerError('TASK_NOT_FOUND', `unknown task: ${taskId}`);
+      const rows = /** @type {Array<Record<string, any>>} */ (
+        db.prepare('SELECT seq, entry_hash, prev_hash, kind, payload_json FROM journal WHERE task_id = ? ORDER BY seq ASC').all(taskId)
+      );
+      let prev = /** @type {string} */ (task.genesis_hash ?? GENESIS_HASH);
+      for (const [index, row] of rows.entries()) {
+        if (row.seq !== index + 1) return { valid: false, entries: index, reason: `sequence gap: expected ${index + 1}, found ${row.seq}` };
+        if (row.prev_hash !== prev) return { valid: false, entries: index, reason: `prev_hash mismatch at seq ${row.seq}` };
+        const recomputed = computeEntryHash(prev, taskId, row.kind, JSON.parse(row.payload_json));
+        if (recomputed !== row.entry_hash) return { valid: false, entries: index, reason: `entry payload/hash mismatch at seq ${row.seq}` };
+        prev = row.entry_hash;
+      }
+      if (readJournalTip(taskId).tip_hash !== prev) return { valid: false, entries: rows.length, reason: 'tip does not match the walked chain' };
+      if (computeCheckpoint(prev, task.changed_file_manifest_hash, task.task_spec_hash) !== task.current_checkpoint) {
+        return { valid: false, entries: rows.length, reason: 'checkpoint does not re-derive from the walked tip' };
+      }
+      return { valid: true, entries: rows.length };
     },
 
     markInterruptedOnBoot() {
