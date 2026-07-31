@@ -1054,8 +1054,11 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
         if (revised !== null) {
           return { body: taskFailure('TASK_SPEC_INVALID', 'approve_test_modification does not take a revised_spec', requestId), isError: true };
         }
-        if (task.state !== 'blocked') {
-          return { body: taskFailure('STALE_STATE', `no control point to approve from state: ${task.state}`, requestId), isError: true };
+        // The decision must bind to the control point it resolves: a bare
+        // state check would let a stale pending artifact "resolve" (or
+        // commit!) an unrelated BUDGET_EXHAUSTED/VERSION_DRIFT block.
+        if (task.state !== 'blocked' || task.blocked_reason !== 'TEST_MODIFICATION_APPROVAL_REQUIRED') {
+          return { body: taskFailure('STALE_STATE', `no test-modification control point to approve from state: ${task.state} (${task.blocked_reason ?? 'no blocked_reason'})`, requestId), isError: true };
         }
         const pendingPath = join(tasksDir, id, 'artifacts', 'pending-patch.json');
         if (!existsSync(pendingPath)) {
@@ -1101,8 +1104,8 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
         if (revised !== null) {
           return { body: taskFailure('TASK_SPEC_INVALID', 'reject_test_modification does not take a revised_spec', requestId), isError: true };
         }
-        if (task.state !== 'blocked') {
-          return { body: taskFailure('STALE_STATE', `no control point to reject from state: ${task.state}`, requestId), isError: true };
+        if (task.state !== 'blocked' || task.blocked_reason !== 'TEST_MODIFICATION_APPROVAL_REQUIRED') {
+          return { body: taskFailure('STALE_STATE', `no test-modification control point to reject from state: ${task.state} (${task.blocked_reason ?? 'no blocked_reason'})`, requestId), isError: true };
         }
         const pendingPath = join(tasksDir, id, 'artifacts', 'pending-patch.json');
         if (!existsSync(pendingPath)) {
@@ -1125,8 +1128,8 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
       }
 
       if (decision === 'approve_scope') {
-        if (task.state !== 'blocked') {
-          return { body: taskFailure('STALE_STATE', `approve_scope requires a blocked task, got: ${task.state}`, requestId), isError: true };
+        if (task.state !== 'blocked' || task.blocked_reason !== 'SCOPE_APPROVAL_REQUIRED') {
+          return { body: taskFailure('STALE_STATE', `approve_scope requires a scope control point, got: ${task.state} (${task.blocked_reason ?? 'no blocked_reason'})`, requestId), isError: true };
         }
         if (revised === null) {
           return { body: taskFailure('TASK_SPEC_INVALID', 'approve_scope requires a revised_spec with the widened paths', requestId), isError: true };

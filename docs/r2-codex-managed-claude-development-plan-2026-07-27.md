@@ -276,7 +276,12 @@ Codex 返工输入必须结构化：
 - Claude 在 `blocked` 期间不执行任何动作，直到 Bridge 收到新修订并回到
   `running`。
 
-`claude_task_continue` 还承载控制点决策，但不能承载最终 accept/abandon：
+`claude_task_continue` 还承载控制点决策，但不能承载最终 accept/abandon。
+控制点决策必须绑定其解除的控制点（v3.1）：`approve_test_modification` /
+`reject_test_modification` 仅在 `blocked_reason="TEST_MODIFICATION_APPROVAL_REQUIRED"`
+时受理，`approve_scope` 仅在 `blocked_reason="SCOPE_APPROVAL_REQUIRED"` 时
+受理——仅检查 `blocked` 状态会让一个陈旧 pending artifact 错误地"解除"
+（甚至提交）无关的 BUDGET_EXHAUSTED/VERSION_DRIFT 阻断。
 
 - `decision="request_changes"`：仅从 `awaiting_review` 回到 `running`；
 - `decision="approve_test_modification"` / `"reject_test_modification"`：处理

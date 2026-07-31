@@ -340,6 +340,37 @@ test('reject_test_modification drops the pending patch and injects the reasons',
   ctx.ledger.close();
 });
 
+test('control-point decisions bind to blocked_reason, not just the blocked state', skip, async () => {
+  const repo = makeRepo();
+  let taskId = '';
+  const model = scriptedModel([
+    () => batchOf(taskId, ctx.ledger.getTask(taskId).current_checkpoint, 'r', [{ type: 'read', arguments: { path: 'src/auth/service.ts' } }]),
+    () => batchOf(taskId, ctx.ledger.getTask(taskId).current_checkpoint, 'f', [finishAction(evidenceHash(ctx.ledger, taskId))]),
+  ]);
+  const ctx = makeContext(async () => model);
+  const created = ctx.handlers.createTask(specFor(repo, {
+    budgets: { max_turns: 1, max_actions: 50, max_wall_time_ms: 900_000, max_cost_usd: 1, max_changed_files: 4, max_patch_bytes: 262_144 },
+  }));
+  taskId = /** @type {string} */ (created.body.task_id);
+  const run1 = await ctx.handlers.runTask({ task_id: taskId });
+  assert.equal(run1.body.blocked_reason, 'BUDGET_EXHAUSTED');
+
+  // A stale pending artifact from an earlier control point must NOT let a
+  // test-modification decision "resolve" (or commit!) this budget block.
+  const pendingPath = join(ctx.stateRoot, 'tasks', taskId, 'artifacts', 'pending-patch.json');
+  writeFileSync(pendingPath, JSON.stringify({ batch: JSON.parse(batchOf(taskId, ctx.ledger.getTask(taskId).current_checkpoint, 'p', [patchAction(GOOD_PATCH)])), test_files_touched: ['test/auth/service.test.ts'] }));
+  const rejected = ctx.handlers.continueTask({ task_id: taskId, decision: 'reject_test_modification', feedback: ['wrong control point'] });
+  assert.equal(/** @type {any} */ (rejected.body).error.code, 'STALE_STATE');
+  assert.equal(existsSync(pendingPath), true, 'a mismatched decision must not consume the artifact');
+  const approved = ctx.handlers.continueTask({ task_id: taskId, decision: 'approve_test_modification' });
+  assert.equal(/** @type {any} */ (approved.body).error.code, 'STALE_STATE');
+  const scopeApproved = ctx.handlers.continueTask({ task_id: taskId, decision: 'approve_scope', revised_spec: specFor(repo) });
+  assert.equal(/** @type {any} */ (scopeApproved.body).error.code, 'STALE_STATE');
+  assert.equal(ctx.ledger.getTask(taskId).state, 'blocked', 'the real control point is untouched');
+  assert.equal(ctx.ledger.getTask(taskId).blocked_reason, 'BUDGET_EXHAUSTED');
+  ctx.ledger.close();
+});
+
 test('structured feedback objects are journaled and reach the resume brief with bindings (plan §4.4)', skip, async () => {
   const repo = makeRepo();
   let taskId = '';
