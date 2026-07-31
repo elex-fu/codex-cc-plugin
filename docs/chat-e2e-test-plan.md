@@ -161,6 +161,9 @@
 - [x] §15 测试矩阵全类别映射到现存测试文件；SPECIAL_FILE_PRESENT 分支判定为不可达纵深防御（git 对象模型无法把 fifo/socket 物化进全新 clone），symlink/submodule/LFS 路径均有测试，非缺口
 - [x] §5.4 方案增补 v3.1 可观测性注记：turn-trace.jsonl 旁路定位 + 拒绝反馈必须带可自纠有界细节（75d2bd4）
 - [x] §12.2 ActionRecord 补 batch_id 列（75d2bd4）：方案有字段实现无存储，批次归属只能靠 checkpoint 链推导；加列 + 迁移 + 全部 commit 路径穿线，legacy 行读 NULL
+- [x] §12.1 字段清单同步实现（changed_file_manifest_hash、genesis_hash 入列；seed_set_hash 说明为 genesis 派生输入）
+- [x] §13 载体注记补 TEST_RESULT_UNKNOWN（超时/信号退出 = checkpoint 绑定证据 {timed_out, exit_code:-1} 经 turn feedback）与 COMMAND_NOT_REGISTERED（turn feedback 载体）
+- [x] §10.1 seed 溯源分析定谳：artifact_hash 绑定内容 + genesis 记录审计已足；"引用已 accepted 上游 artifact" 属 Codex 侧工作流职责（bridge 不监管控制面），非缺口
 
 ## 执行日志
 
