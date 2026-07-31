@@ -386,7 +386,7 @@ function main() {
           },
           claudeExecutableIdentity: async () => {
             const identity = await resolveExecutableIdentity(CLAUDE_EXECUTABLE);
-            return identity.status === 'ok' ? identity.fileHash : null;
+            return identity.status === 'ok' && typeof identity.fileHash === 'string' ? identity.fileHash : null;
           },
         }),
       };
