@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -409,6 +409,38 @@ test('max_turns budget exhausts into the blocked control point', skip, async () 
   assert.equal(outcome.detail.blocked_reason, 'BUDGET_EXHAUSTED');
   assert.equal(outcome.detail.budget, 'max_turns');
   assert.equal(ledger.getTask(taskId).state, 'blocked');
+  ledger.close();
+});
+
+test('turn-trace.jsonl records every turn outcome including static rejections', skip, async () => {
+  const repo = makeRepo();
+  const { ledger, task, cloneDir, taskId } = makeRunningTask(repo);
+  const model = fakeModel([
+    () => readBatch(ledger, taskId, nextIds(), 'src/admin/panel.ts'), // gate rejection
+    (prompt) => {
+      assert.equal(JSON.parse(prompt).turn_error, 'BATCH_REJECTED');
+      return finishBatch(ledger, taskId, nextIds(), `sha256:${'0'.repeat(64)}`);
+    },
+    (prompt) => {
+      assert.equal(JSON.parse(prompt).turn_error, 'FINISH_REJECTED');
+      return readBatch(ledger, taskId, nextIds());
+    },
+    (prompt) => finishBatch(ledger, taskId, nextIds(), JSON.parse(prompt).turn_results[0].result_hash),
+  ]);
+  const outcome = await runTurnLoop({ ledger, task, cloneDir, invokeModel: model });
+  assert.equal(outcome.outcome, 'awaiting_review');
+  const trace = readFileSync(join(cloneDir, '..', 'artifacts', 'turn-trace.jsonl'), 'utf8')
+    .trim().split('\n').map((line) => JSON.parse(line));
+  const kinds = trace.map((entry) => entry.kind);
+  // Rejected turns leave no journal trace (plan §5.3) — the side-channel
+  // is the only place the feedback loop is observable.
+  assert.deepEqual(
+    trace.filter((entry) => entry.kind === 'turn_feedback').map((entry) => entry.turn_error ?? null),
+    ['BATCH_REJECTED', 'FINISH_REJECTED', null],
+  );
+  assert.equal(trace.filter((entry) => entry.kind === 'model_batch').length, 4);
+  assert.equal(kinds[kinds.length - 1], 'run_stop');
+  assert.match(trace.find((entry) => entry.turn_error === 'BATCH_REJECTED').message, /rejected/);
   ledger.close();
 });
 

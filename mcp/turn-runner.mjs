@@ -28,7 +28,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import { executeGatedAction, isTestFilePath, isPathAuthorized } from './action-gate.mjs';
@@ -212,6 +212,21 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
   // is the incremental state the checkpoint binds (plan §5.2/§7).
   const artifactsDir = join(dirname(cloneDir), 'artifacts');
   mkdirSync(artifactsDir, { recursive: true });
+
+  // Debug side-channel: every turn's outcome lands in turn-trace.jsonl.
+  // This is deliberately NOT the hash-chained journal — plan §5.3 forbids
+  // checkpoint advances for statically rejected batches, so those turns
+  // leave no journal trace and the feedback loop would otherwise be a
+  // black box (observed live: a model re-read the same file 14 times
+  // across 30 turns with zero journal evidence of the rejected patch
+  // attempts in between).
+  const tracePath = join(artifactsDir, 'turn-trace.jsonl');
+  let traceSeq = 0;
+  /** @param {Record<string, unknown>} entry */
+  function noteTurn(entry) {
+    traceSeq += 1;
+    appendFileSync(tracePath, `${JSON.stringify({ seq: traceSeq, at: new Date().toISOString(), turn: budget.turns, ...entry })}\n`, 'utf8');
+  }
   const manifestPath = join(artifactsDir, 'manifest.json');
   /** @type {Record<string, string>} */
   const changedManifest = existsSync(manifestPath)
@@ -303,6 +318,7 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
 
   /** @param {Record<string, unknown>} detail @param {string} outcome */
   function stop(outcome, detail) {
+    noteTurn({ kind: 'run_stop', outcome, blocked_reason: detail.blocked_reason, terminal_reason: detail.terminal_reason, control_point: detail.control_point });
     return { outcome, state: /** @type {Record<string, any>} */ (ledger.getTask(taskId)).state, detail };
   }
 
@@ -349,6 +365,12 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
   };
   /** @param {Record<string, unknown>} payload */
   function injectPrompt(payload) {
+    noteTurn({
+      kind: 'turn_feedback',
+      turn_error: payload.turn_error ?? null,
+      replayed: payload.replayed === true ? true : undefined,
+      message: typeof payload.message === 'string' ? payload.message.slice(0, 300) : undefined,
+    });
     return JSON.stringify({ task: taskBrief, ...payload });
   }
 
@@ -399,6 +421,7 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
       }
     }
     if (malformedReason !== null) {
+      noteTurn({ kind: 'malformed', reason: malformedReason.slice(0, 300) });
       const malformedConsecutive = budget.malformed_consecutive + 1;
       const malformedTotal = budget.malformed_total + 1;
       persistBudget({ malformed_consecutive: malformedConsecutive, malformed_total: malformedTotal });
@@ -421,6 +444,11 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
     persistBudget({ malformed_consecutive: 0 });
 
     const batch = /** @type {Record<string, any>} */ (parsed);
+    noteTurn({
+      kind: 'model_batch',
+      batch_id: batch.batch_id,
+      actions: batch.actions.map((/** @type {Record<string, any>} */ a) => `${a.action_id}:${a.type}`),
+    });
 
     // --- batch replay idempotency (plan §5.3) -------------------------
     // Replay is checked BEFORE staleness: a genuine retry carries the

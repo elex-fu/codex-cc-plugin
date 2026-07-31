@@ -112,7 +112,13 @@ test('applies a modify patch zero-fuzz and rejects context drift', () => {
     ' four',
     '',
   ].join('\n'));
-  assert.throws(() => applyPatchTransaction({ cloneDir: clone, files: drifted, authorizePath: allowAll }), (e) => e instanceof PatchRejection && e.code === 'PATCH_CONTEXT_MISMATCH');
+  assert.throws(() => applyPatchTransaction({ cloneDir: clone, files: drifted, authorizePath: allowAll }), (e) => {
+    assert.ok(e instanceof PatchRejection && e.code === 'PATCH_CONTEXT_MISMATCH');
+    // The feedback names the first diverging line (expected vs actual) so
+    // a stateless executor model can self-correct instead of re-reading.
+    assert.match(e.message, /line 2: expected "two" vs actual "TWO"/);
+    return true;
+  });
   assert.equal(readFileSync(join(clone, 'src/a.ts'), 'utf8'), 'one\nTWO\nthree\nfour\n'); // untouched
 });
 

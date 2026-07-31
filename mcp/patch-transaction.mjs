@@ -194,9 +194,21 @@ function applyHunks(current, file) {
     const actual = output.slice(at, at + expected.length);
     // Zero-fuzz: exact position, exact bytes (plan §7 step 5).
     if (actual.length !== expected.length || !expected.every((line, i) => actual[i] === line)) {
+      // Name the FIRST diverging line (expected vs actual, clipped): the
+      // executor model is stateless and re-reads files to recover, so a
+      // bare "does not match" burns whole turns on blind retries (plan §13
+      // message rules — bounded detail, never a full file dump).
+      let diverge = -1;
+      for (let i = 0; i < expected.length; i += 1) {
+        if (actual[i] !== expected[i]) { diverge = i; break; }
+      }
+      const clip = (/** @type {string | undefined} */ s) => (s === undefined ? '<missing>' : (s.length > 80 ? `${s.slice(0, 77)}...` : s));
+      const where = diverge === -1
+        ? `expected ${expected.length} line(s) at ${hunk.oldStart}, file has ${actual.length}`
+        : `line ${hunk.oldStart + diverge}: expected ${JSON.stringify(clip(expected[diverge]))} vs actual ${JSON.stringify(clip(actual[diverge]))}`;
       throw new PatchRejection(
         'PATCH_CONTEXT_MISMATCH',
-        `hunk @@ -${hunk.oldStart},${hunk.oldCount} does not match ${file.oldPath ?? file.newPath} at the stated lines`,
+        `hunk @@ -${hunk.oldStart},${hunk.oldCount} does not match ${file.oldPath ?? file.newPath}: ${where}`,
       );
     }
     const replacement = hunk.lines.filter((l) => l.type !== '-').map((l) => l.content);
