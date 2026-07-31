@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -149,6 +149,80 @@ test('parallel tasks with intersecting write scopes get TASK_SCOPE_CONFLICT', sk
   const replay = ctx.handlers.createTask(specFor(repo, { task_key: 'task-c', allowed_paths: ['src/billing/**'] }));
   assert.equal(replay.isError, false);
   assert.equal(replay.body.status, 'existing');
+  ctx.ledger.close();
+});
+
+test('clone reprovision after data loss re-applies the seed chain; unverifiable seeds fail closed', skip, async () => {
+  const repo = makeRepo();
+  writeFileSync(join(repo.dir, 'seed.patch'), SEED_PATCH);
+  const ctx = makeContext();
+  let counter = 0;
+  const batchOf = (taskId, tag, actions) => {
+    counter += 1;
+    return JSON.stringify({
+      schema_version: 1,
+      task_id: taskId,
+      batch_id: `bat_${tag}${String(counter).padStart(7, '0')}`,
+      expected_checkpoint: ctx.ledger.getTask(taskId).current_checkpoint,
+      actions: actions.map((action, index) => ({
+        schema_version: 1,
+        task_id: taskId,
+        action_id: `act_${tag}${String(counter).padStart(7, '0')}${index}`,
+        reason: 'seed-reprovision-test',
+        ...action,
+      })),
+    });
+  };
+  const handlers = createTaskToolHandlers({
+    ledger: ctx.ledger,
+    tasksDir: join(ctx.stateRoot, 'tasks'),
+    modelFactory: async () => async () => {
+      const taskId = currentTaskId;
+      if (counter === 0) {
+        return batchOf(taskId, 'r', [{ type: 'read', arguments: { path: 'src/auth/service.ts' } }]);
+      }
+      return batchOf(taskId, 'f', [{
+        type: 'finish',
+        arguments: {
+          summary: 'done',
+          acceptance_coverage: [{ criterion_id: 'AC-1', evidence_hash: [...ctx.ledger.listActionResultHashes(taskId)].pop() }],
+          known_risks: [],
+        },
+      }]);
+    },
+  });
+  let currentTaskId = '';
+  const created = handlers.createTask(specFor(repo, {
+    seed_patches: [{ artifact_hash: sha256(SEED_PATCH), patch_path: 'seed.patch' }],
+  }));
+  assert.equal(created.isError, false, JSON.stringify(created.body));
+  currentTaskId = /** @type {string} */ (created.body.task_id);
+  const snapshotSealed = /** @type {Record<string, any>} */ (ctx.ledger.getTask(currentTaskId)).workspace_snapshot_hash;
+
+  // Data loss: the clone is gone; the ledger row (and its seal) survives.
+  rmSync(join(ctx.stateRoot, 'tasks', currentTaskId, 'clone'), { recursive: true, force: true });
+  const run = await handlers.runTask({ task_id: currentTaskId });
+  assert.equal(run.isError, false, JSON.stringify(run.body));
+  assert.equal(run.body.run_outcome, 'awaiting_review');
+  // The rebuilt clone carries the seed and matches the ORIGINAL seal.
+  const rebuilt = readFileSync(join(ctx.stateRoot, 'tasks', currentTaskId, 'clone', 'src/auth/service.ts'), 'utf8');
+  assert.match(rebuilt, /seeded = true/);
+  assert.equal(/** @type {Record<string, any>} */ (ctx.ledger.getTask(currentTaskId)).workspace_snapshot_hash, snapshotSealed);
+
+  // If the seed artifact itself is no longer verifiable, reprovision
+  // fails closed instead of rebuilding a divergent workspace. (Disjoint
+  // write scope: the first task is still active with src/auth/**.)
+  const second = handlers.createTask(specFor(repo, {
+    task_key: 'seeded-task-2',
+    allowed_paths: ['src/billing/**'],
+    seed_patches: [{ artifact_hash: sha256(SEED_PATCH), patch_path: 'seed.patch' }],
+  }));
+  assert.equal(second.isError, false, JSON.stringify(second.body));
+  currentTaskId = /** @type {string} */ (second.body.task_id);
+  rmSync(join(ctx.stateRoot, 'tasks', currentTaskId, 'clone'), { recursive: true, force: true });
+  rmSync(join(repo.dir, 'seed.patch'));
+  const lost = await handlers.runTask({ task_id: currentTaskId });
+  assert.equal(/** @type {any} */ (lost.body).error.code, 'SEED_ARTIFACT_INVALID');
   ctx.ledger.close();
 });
 

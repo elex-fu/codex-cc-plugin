@@ -1262,18 +1262,31 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
       }
 
       // Tasks created before M1 (or after data loss) may lack a clone;
-      // provision it lazily under the same §6 rules.
+      // provision it lazily under the same §6 rules — INCLUDING the seed
+      // chain: a rebuilt clone without its seeds would silently diverge
+      // from the snapshot sealed at creation. Seed artifacts are
+      // re-verified against the workspace by hash; any failure closes.
       const cloneDir = resolve(tasksDir, taskId, 'clone');
       if (!existsSync(cloneDir)) {
         const repo = verifyWorkspaceRepo(spec.workspace_root, spec.base_revision);
         if (!repo.ok) {
           return { body: taskFailure(repo.code, repo.message, requestId), isError: true };
         }
+        /** @type {Array<{artifact_hash:string, content:string}>} */
+        const seedPatches = [];
+        for (const seed of /** @type {Array<{artifact_hash:string, patch_path:string}>} */ (spec.seed_patches ?? [])) {
+          const loaded = loadSeedPatch(repo.canonicalRoot, seed);
+          if (!loaded.ok) {
+            return { body: taskFailure('SEED_ARTIFACT_INVALID', `clone reprovision cannot re-verify seed: ${loaded.message}`, requestId), isError: true };
+          }
+          seedPatches.push({ artifact_hash: seed.artifact_hash, content: loaded.content });
+        }
         const clone = createIsolatedClone({
           tasksDir,
           taskId,
           canonicalRoot: repo.canonicalRoot,
           baseRevision: spec.base_revision,
+          seedPatches,
         });
         ledger.sealSnapshot(taskId, clone.snapshotHash);
       }
