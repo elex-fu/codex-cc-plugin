@@ -176,6 +176,11 @@
 - [x] §16 发布面核对：资格绑定指纹覆盖整个插件 artifact（源码变更即失效重发布，实机已验证）；控制工具（status/result/cancel/continue/decide）在 node:sqlite 可用时恒可发现，run 的模型调用经 S0-S2 资格门；verify-release.mjs R1 门 + R2 trace 脚本分工明确
 - [x] 修复浪潮后 live canary PASS（10bc68a，证据 docs/evidence/real-claude-canary-2026-08-01.json）：真实 sonnet 5 turns/3 actions/$0.11；**生产 ledger 表重建迁移实机验证**（4 列 UNIQUE 生效、存量行回填）；§4.1 boot reaper 实机首跑（boot-recovery.json，1 interrupted 标记、零残留）；turn-trace 生产落地；PATCH_PARSE_ERROR 可行动反馈实效——裸 diff 一次重试即自纠（此前需两次）
 
+### 深审第七轮（2026-08-01）：控制点决策绑定与 action-gate 深挖
+
+- [x] **控制点决策未绑定 blocked_reason（8190a7f）**：approve/reject_test_modification、approve_scope 原只查 state=blocked（+pending 文件存在）；陈旧 pending-patch.json 可让错误决策"解除"无关的 BUDGET_EXHAUSTED 阻断，approve 情形甚至会提交 Codex 以为是另一个控制点的陈旧补丁。三决策现各绑定自身 blocked_reason，回归测试入库（预算阻断 + 植入 pending → 三错误决策全部 STALE_STATE）；§4.4 补绑定规则
+- [x] action-gate read/search 深挖定谳无洞：search scope 子集检查未归一化 `..`/空段 glob，但每文件授权在 dirent 派生的真实相对路径上执行，`..` glob 永远无法匹配真实路径——conservative 方向只可能误拒不会误放；read/search 预算、二进制跳过、敏感路径（§6 硬编码）均符合方案
+
 ## 执行日志
 
 | 时间 | 事件 |
