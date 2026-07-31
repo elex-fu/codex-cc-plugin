@@ -141,6 +141,9 @@ lease 的非终态任务都先转为 `interrupted`。启动恢复必须先按持
 执行存活检查和 TERM→KILL 回收，并记录零残留证据；无法证明回收完成时保持
 `interrupted` 且禁止 resume。回收完成后由 Codex 显式选择 resume（从最后一致
 checkpoint 重新进入动作循环）或 cancel。Bridge 不自动续跑，避免重复动作。
+（v3.1 机制注记：实现采用定向 args 扫描——命令行引用托管任务目录的进程——
+代替持久化 pgid，避免 pid 复用后误杀无关进程；存活判定读取 ps 状态，僵尸不
+计为存活；扫描不可观测时 resume 保持 fail-closed。）
 
 ### 4.2 `claude_task_create`
 
