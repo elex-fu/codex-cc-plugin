@@ -174,6 +174,7 @@
 - [x] **§16 create 时能力门缺失（8221003）**：方案禁止绑定不当前时新建 patch_test 任务，实现原只在 run 时 blocked(VERSION_DRIFT)；现 create 返回 SANDBOX_UNAVAILABLE（§13 码归位于此收窄语义，v3.1 载体注记同步），可注入探针保持单测密闭
 - [x] **身份修复连锁：写域相交检查的幂等跳过未含 seed_set_hash（8221003）**——同 key 不同 seed 链的任务被误跳过，两个活跃任务可共享重叠写域；跳过条件补全四元组，回归测试入库
 - [x] §16 发布面核对：资格绑定指纹覆盖整个插件 artifact（源码变更即失效重发布，实机已验证）；控制工具（status/result/cancel/continue/decide）在 node:sqlite 可用时恒可发现，run 的模型调用经 S0-S2 资格门；verify-release.mjs R1 门 + R2 trace 脚本分工明确
+- [x] 修复浪潮后 live canary PASS（10bc68a，证据 docs/evidence/real-claude-canary-2026-08-01.json）：真实 sonnet 5 turns/3 actions/$0.11；**生产 ledger 表重建迁移实机验证**（4 列 UNIQUE 生效、存量行回填）；§4.1 boot reaper 实机首跑（boot-recovery.json，1 interrupted 标记、零残留）；turn-trace 生产落地；PATCH_PARSE_ERROR 可行动反馈实效——裸 diff 一次重试即自纠（此前需两次）
 
 ## 执行日志
 
