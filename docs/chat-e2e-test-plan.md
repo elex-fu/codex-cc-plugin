@@ -148,6 +148,13 @@
 - [x] §4.1 boot recovery 主动回收：markInterruptedOnBoot 原只翻状态，崩溃残留进程只能被拒不能清理；现重启时对命令行引用托管任务目录的进程做定向 TERM→KILL 回收，证据落 boot-recovery.json（reaped/residual/observable）；存活判定读 ps 状态（僵尸不计），扫描不可观测时 resume 保持 fail-closed；机制采用 args 定向扫描替代持久化 pgid（避免 pid 复用误杀），已记入方案 v3.1 注记。提交 4ce578d + f91dd8a
 - [x] §7–§12 复查无新偏差：补丁事务校验顺序、能力档位降级方向、§8 环境白名单（PATH/HOME/TMPDIR 固定，凭据/代理变量不存在于子进程）、Codex 侧 §10/§11 职责划分均与实现一致；507 项测试全绿
 
+### 深审第四轮（2026-07-31）：实机 trace 驱动的协议健壮性
+
+- [x] action_id 跨轮复用 → turn 反馈（b37aa64）：实机 trace 抓到一个真崩溃级 bug——真实模型每轮重编 action_id，(task_id, action_id) 唯一约束在执行后炸成 INTERNAL_ERROR；改为执行前静态预检、冲突作为 ACTION_CONFLICT turn 反馈（checkpoint 不变），回归测试入库
+- [x] 反馈环可观测性缺口（26f3057）：静态拒绝批次按方案 §5.3 不推进 checkpoint、journal 无痕——实机 trace 显示模型 30 轮内 14 次复读同一文件、journal 却看不到其间的补丁尝试，反馈环曾是黑盒。新增 per-task `turn-trace.jsonl` 旁路（非 hash 链 journal）：每轮 model_batch / turn_feedback（turn_error+message）/ malformed / run_stop 全量落盘
+- [x] PATCH_CONTEXT_MISMATCH 行级反馈（26f3057）：原消息只有 "does not match at the stated lines"，无状态模型只能盲复读；现给出首个分歧行 expected vs actual（80 字符截断，遵守 §13 不落全文的限制）
+- [ ] real Codex trace 复跑到 PASS 并入库证据（进行中）
+
 ## 执行日志
 
 | 时间 | 事件 |

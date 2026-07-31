@@ -92,7 +92,13 @@ export function parseUnifiedDiff(text) {
     if (line === '' && index === lines.length - 1) break;
     const diffMatch = /^diff --git a\/(.+) b\/(.+)$/.exec(line);
     if (!diffMatch) {
-      throw new PatchRejection('PATCH_PARSE_ERROR', `expected "diff --git" header at line ${index + 1}`);
+      // Models repeatedly emit bare ---/+++ diffs without the git header
+      // (observed live: two consecutive rejections before recovery), so
+      // the feedback must say exactly what shape is expected.
+      throw new PatchRejection(
+        'PATCH_PARSE_ERROR',
+        `expected "diff --git a/<path> b/<path>" header at line ${index + 1} — emit full git-style unified diff headers (diff --git, --- a/<path>, +++ b/<path>, @@ hunks)`,
+      );
     }
     sawFile = true;
     const gitOld = diffMatch[1];
