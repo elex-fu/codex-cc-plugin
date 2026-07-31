@@ -30,7 +30,7 @@ import { runQualification } from './qualification-runner.mjs';
 import { authorizeWorkspace, resolveWorkspacePolicy } from './workspace-policy.mjs';
 import { lookPath } from './bin-resolver.mjs';
 import { isTaskLedgerSupported } from './task-ledger.mjs';
-import { createTurnModel } from './task-model.mjs';
+import { createTurnModel, turnCapsFor } from './task-model.mjs';
 import {
   TASK_TOOL_SCHEMAS,
   createTaskToolHandlers,
@@ -374,12 +374,17 @@ function main() {
           // capability gate: no current S0-S2 qualification, no model.
           // A TaskSpec model_policy pins the resolved model + effort
           // (plan §2.1); the executable identity is checked in runTask.
-          modelFactory: async ({ spec, signal }) => {
+          modelFactory: async ({ task, spec, signal }) => {
             const gate = await consultCapability(signal);
             if (!gate.available) return null;
+            // Per-turn CLI ceilings track the task budget's remaining
+            // balance, so a single turn can never overspend the TaskSpec
+            // cap (plan §4.2) before the loop's loop-top check fires.
+            const caps = turnCapsFor(spec, JSON.parse(/** @type {string} */ (task.budget_used)), { maxTurnTimeoutMs: CONSULT_TIMEOUT_MS });
             return createTurnModel({
               executable: CLAUDE_EXECUTABLE,
-              timeoutMs: CONSULT_TIMEOUT_MS,
+              timeoutMs: caps.timeoutMs,
+              maxBudgetUsd: caps.maxBudgetUsd,
               ...(spec.model_policy?.resolved_model_id ? { model: spec.model_policy.resolved_model_id } : {}),
               ...(spec.model_policy?.effort ? { effort: spec.model_policy.effort } : {}),
             });

@@ -33,6 +33,26 @@ export class ModelTurnError extends Error {
 }
 
 /**
+ * Per-turn CLI ceilings derived from the TaskSpec budget's REMAINING
+ * balance (plan §4.2 budgets are task-level). Without this a single
+ * runaway turn could burn the adapter default ($0.5 / full timeout) even
+ * when the task cap allows far less — the loop's loop-top check only
+ * fires AFTER the overspending turn completes.
+ * @param {Record<string, any>} spec - validated TaskSpec
+ * @param {Record<string, any>} budgetUsed - parsed ledger budget_used
+ * @param {{maxTurnBudgetUsd?: number, maxTurnTimeoutMs?: number}} [limits]
+ * @returns {{maxBudgetUsd: string, timeoutMs: number}}
+ */
+export function turnCapsFor(spec, budgetUsed, { maxTurnBudgetUsd = 0.5, maxTurnTimeoutMs = 300_000 } = {}) {
+  const remainingCost = Math.max(0, Number(spec.budgets.max_cost_usd) - Number(budgetUsed.cost_usd ?? 0));
+  const remainingWall = Math.max(1_000, Number(spec.budgets.max_wall_time_ms) - Number(budgetUsed.wall_time_ms ?? 0));
+  return {
+    maxBudgetUsd: Math.min(maxTurnBudgetUsd, remainingCost).toFixed(4),
+    timeoutMs: Math.min(maxTurnTimeoutMs, remainingWall),
+  };
+}
+
+/**
  * @typedef {object} TurnUsage
  * @property {number | null} duration_ms
  * @property {number | null} cost_usd
