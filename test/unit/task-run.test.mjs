@@ -219,7 +219,7 @@ test('aborting the run signal cancels without corrupting the resumable task', sk
   ctx.ledger.close();
 });
 
-test('interrupted tasks resume through run', skip, async () => {
+test('interrupted tasks refuse run and resume via an explicit continue decision (plan §4.4)', skip, async () => {
   const repo = makeRepo();
   let taskId = '';
   const ctx = makeContext(async () => scriptedModel(null, taskId, [
@@ -233,6 +233,15 @@ test('interrupted tasks resume through run', skip, async () => {
   const created = ctx.handlers.createTask(specFor(repo));
   taskId = /** @type {string} */ (created.body.task_id);
   ctx.ledger.transitionState(taskId, { to: 'interrupted', from: ['created'] });
+
+  // Implicit resume is gone: run points Codex at the explicit decision.
+  const refused = await ctx.handlers.runTask({ task_id: taskId });
+  assert.equal(/** @type {any} */ (refused.body).error.code, 'STALE_STATE');
+  assert.match(/** @type {any} */ (refused.body).error.message, /decision=resume/);
+
+  const resumed = ctx.handlers.continueTask({ task_id: taskId, decision: 'resume' });
+  assert.equal(resumed.isError, false, JSON.stringify(resumed.body));
+  assert.equal(resumed.body.state, 'running');
 
   const run = await ctx.handlers.runTask({ task_id: taskId });
   assert.equal(run.isError, false);

@@ -49,6 +49,7 @@ export const R2_TASK_ERROR_CODES = Object.freeze([
   'TASK_CANCELLED',
   'SEED_ARTIFACT_INVALID',
   'MODEL_UNAVAILABLE',
+  'RESIDUAL_PROCESSES',
   'INTERNAL_ERROR',
 ]);
 
@@ -56,6 +57,35 @@ export const R2_TASK_ERROR_CODES = Object.freeze([
 const PROTECTED_POLICY_FILE = '.codex/claude-tasks.json';
 const PROTECTED_POLICY_DIR = '.codex';
 const PROTECTED_GIT_DIR = '.git';
+
+/**
+ * Failed-task terminal reasons a `retry` decision may resume (plan §4.4:
+ * only failures documented as retryable). MODEL_OUTPUT_INVALID must be
+ * recreated with a clarified objective (§13); COMMAND_SCOPE_VIOLATION is
+ * hostile-write evidence and never resumes the same task.
+ */
+export const RETRYABLE_TERMINAL_REASONS = Object.freeze(['MODEL_INVOCATION_FAILED']);
+
+/**
+ * Count live processes whose command line references the managed tasks
+ * directory — survivors of a crashed command run or turn. Fail-closed:
+ * an unobservable process table counts as "unknown", which the resume
+ * gate treats like a positive finding.
+ * @param {string} tasksDir
+ * @returns {number} residual count, or -1 when the scan itself failed
+ */
+export function scanResidualProcesses(tasksDir) {
+  const probe = spawnSync('ps', ['-axo', 'pid=,args='], { encoding: 'utf8', timeout: 10_000 });
+  if (probe.status !== 0 || typeof probe.stdout !== 'string') return -1;
+  let residual = 0;
+  for (const line of probe.stdout.split('\n')) {
+    const match = /^\s*(\d+)\s+(.*)$/.exec(line);
+    if (!match) continue;
+    if (Number(/** @type {string} */ (match[1])) === process.pid) continue;
+    if (/** @type {string} */ (match[2]).includes(tasksDir)) residual += 1;
+  }
+  return residual;
+}
 
 /**
  * Static prefix of a glob up to the first wildcard, cut at a path boundary.
@@ -225,14 +255,14 @@ export const TASK_TOOL_SCHEMAS = Object.freeze((() => {
     }),
     Object.freeze({
       name: 'claude_task_continue',
-      description: 'Resolve a control point: request_changes with feedback (and optional spec revision), approve or reject a blocked test-file modification, or approve a scope widening. Resumes the task to running.',
+      description: 'Resolve a control point: request_changes with feedback (and optional spec revision), approve or reject a blocked test-file modification, approve a scope widening, resume an interrupted task (requires zero residual processes), or retry a failed task with a retryable terminal reason. Resumes the task to running.',
       outputSchema: TOOL_RESULT_OUTPUT_SCHEMA,
       inputSchema: Object.freeze({
         type: 'object',
         properties: {
           task_id: { type: 'string' },
           expected_checkpoint: { type: 'string' },
-          decision: { type: 'string', enum: ['request_changes', 'approve_test_modification', 'reject_test_modification', 'approve_scope'] },
+          decision: { type: 'string', enum: ['request_changes', 'approve_test_modification', 'reject_test_modification', 'approve_scope', 'resume', 'retry'] },
           feedback: { type: 'array', items: { type: 'string', minLength: 1 }, maxItems: 16 },
           revised_spec: { type: 'object' },
         },
@@ -353,8 +383,9 @@ function taskView(task, extra = {}) {
  * @param {string} deps.tasksDir
  * @param {(input: {task: Record<string, any>, spec: Record<string, any>, signal?: AbortSignal}) => Promise<((turn: {prompt:string, turnIndex:number, signal?:AbortSignal}) => Promise<any>) | null>} [deps.modelFactory]
  * @param {() => Promise<string | null>} [deps.claudeExecutableIdentity] - resolves the CURRENT Claude executable file hash for model_policy drift checks (plan §2.1); absent → declared identities cannot be verified → fail closed
+ * @param {(tasksDir: string) => number} [deps.residualProcessScanner] - counts live processes referencing the managed task area for the resume gate (plan §4.4); -1 = unobservable (fail closed)
  */
-export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeExecutableIdentity }) {
+export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeExecutableIdentity, residualProcessScanner = scanResidualProcesses }) {
   /**
    * The hash `claude_task_decide` binds a verdict to (plan §4.5): for
    * patch profiles the sha256 of the cumulative candidate.patch artifact
@@ -614,7 +645,7 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
         };
       }
       const decision = typeof input?.decision === 'string' ? input.decision : '';
-      if (!['request_changes', 'approve_test_modification', 'reject_test_modification', 'approve_scope'].includes(decision)) {
+      if (!['request_changes', 'approve_test_modification', 'reject_test_modification', 'approve_scope', 'resume', 'retry'].includes(decision)) {
         return { body: taskFailure('TASK_SPEC_INVALID', `unknown decision: ${decision}`, requestId), isError: true };
       }
       const feedback = Array.isArray(input?.feedback)
@@ -680,6 +711,74 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
         });
         return outcome.status === 'revised' ? null : outcome;
       };
+
+      // --- resume: interrupted → running, gated on zero residual -------
+      // Plan §4.4: an interrupted task may only resume once there is
+      // evidence nothing survived the crash. The scan is live (not
+      // boot-cached) so the evidence reflects this exact moment; the
+      // journal records what was observed.
+      if (decision === 'resume') {
+        if (revised !== null || feedback.length > 0) {
+          return { body: taskFailure('TASK_SPEC_INVALID', 'resume takes neither feedback nor a revised_spec', requestId), isError: true };
+        }
+        if (task.state !== 'interrupted') {
+          return { body: taskFailure('STALE_STATE', `resume requires an interrupted task, current state: ${task.state}`, requestId), isError: true };
+        }
+        const residual = residualProcessScanner(tasksDir);
+        if (residual !== 0) {
+          return {
+            body: taskFailure(
+              'RESIDUAL_PROCESSES',
+              residual === -1
+                ? 'residual process evidence unavailable; resume refused (fail-closed)'
+                : `${residual} residual process(es) still reference the managed task area`,
+              requestId,
+            ),
+            isError: true,
+          };
+        }
+        const transition = ledger.transitionState(id, {
+          to: 'running',
+          from: ['interrupted'],
+          kind: 'continue_decision',
+          payload: { decision, residual_processes: 0 },
+        });
+        if (transition.status !== 'transitioned') {
+          return { body: taskFailure('STALE_STATE', `task left interrupted concurrently: ${transition.status}`, requestId), isError: true };
+        }
+        return { body: { status: 'completed', request_id: requestId, ...taskView(transition.task) }, isError: false };
+      }
+
+      // --- retry: failed → running, only for retryable terminal reasons --
+      if (decision === 'retry') {
+        if (revised !== null || feedback.length > 0) {
+          return { body: taskFailure('TASK_SPEC_INVALID', 'retry takes neither feedback nor a revised_spec', requestId), isError: true };
+        }
+        if (task.state !== 'failed') {
+          return { body: taskFailure('STALE_STATE', `retry requires a failed task, current state: ${task.state}`, requestId), isError: true };
+        }
+        const reason = /** @type {string | null} */ (task.terminal_reason);
+        if (reason === null || !RETRYABLE_TERMINAL_REASONS.includes(reason)) {
+          return {
+            body: taskFailure(
+              'TASK_SPEC_INVALID',
+              `terminal_reason ${reason ?? 'null'} is not retryable; recreate the task with a clarified spec or abandon it`,
+              requestId,
+            ),
+            isError: true,
+          };
+        }
+        const transition = ledger.transitionState(id, {
+          to: 'running',
+          from: ['failed'],
+          kind: 'continue_decision',
+          payload: { decision, retried_terminal_reason: reason },
+        });
+        if (transition.status !== 'transitioned') {
+          return { body: taskFailure('STALE_STATE', `task left failed concurrently: ${transition.status}`, requestId), isError: true };
+        }
+        return { body: { status: 'completed', request_id: requestId, ...taskView(transition.task) }, isError: false };
+      }
 
       if (decision === 'approve_test_modification') {
         if (revised !== null) {
@@ -826,7 +925,20 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
           isError: true,
         };
       }
-      const runnableStates = ['created', 'running', 'interrupted', 'failed'];
+      // Plan §4.4: interrupted and failed tasks do NOT resume implicitly —
+      // they require an explicit Codex decision (resume with zero-residual
+      // evidence / retry for retryable terminal reasons) via continue.
+      if (task.state === 'interrupted' || task.state === 'failed') {
+        return {
+          body: taskFailure(
+            'STALE_STATE',
+            `task is ${task.state}; resume it via claude_task_continue decision=${task.state === 'interrupted' ? 'resume' : 'retry'} first`,
+            requestId,
+          ),
+          isError: true,
+        };
+      }
+      const runnableStates = ['created', 'running'];
       if (!runnableStates.includes(task.state)) {
         return {
           body: taskFailure('STALE_STATE', `task cannot run from state: ${task.state}`, requestId),
