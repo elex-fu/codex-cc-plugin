@@ -202,6 +202,15 @@
 - [x] journal 写入路径核对：appendJournal + advanceCheckpoint 全部在 BEGIN IMMEDIATE 事务内（§12"transaction 保证 journal 与 checkpoint 一致"落地）；payload 存 canonicalJson、verifyJournalChain parse 后重推，规范化往返稳定
 - [x] task-gc 与 §16 显式 TTL job 语义一致（dry-run 默认、仅过期终态、ledger/journal 保留审计）；containment 校验（resolve 后必须是管理根直接子级）+ lstat symlink 拒绝到位
 
+### 深审第十一轮（2026-08-01）：decide/result/能力档位/注入面深读
+
+- [x] **taskResult 绑定首个 finish 记录（4afe3f4）**：listActions ASC + Array.find 在返工循环（request_changes → 重跑 → 二次 finish）后把**首轮** finish 的 summary/acceptance_coverage 绑到当前 checkpoint 与最新补丁上——陈旧验收覆盖可误导 Codex 裁决。改取最新提交 finish；回归测试驱动双 finish 循环并验证未修复时必失败（stash 验证）；注意 ES2023 findLast 超出 tsconfig lib，用 reverse().find()
+- [x] decide 实现逐行核对定谳：expected_checkpoint（蕴含 task_spec_hash，因 checkpoint 公式含之）+ candidate_artifact_hash 双绑定、awaiting_review 唯一入口、accept/abandon 枚举、task_decision 不可变 journal 事件、transitionState 终态一次性；candidateArtifactHashFor 为 result/decide 共享函数，两面不可能漂移
+- [x] taskView 暴露面核对：身份字段/状态/blocked_reason/checkpoint/budget/终态原因/时间戳，无 prompt/源码/凭据泄漏，符合 §13 消息卫生
+- [x] §9 能力档位 vs 实现：PROFILE_GATE_TYPES 三档递增与方案一致；run_registered_command 双门（profile=patch_test 且 executor 存在）+ command_ids 白名单 + 冻结定义 hash 绑定，能力探测失败不降级到更宽实现
+- [x] Codex→Claude 反馈注入面定谳：feedback 数量上限 16 条、结构化条目 schema 校验（artifact_hash 必须 sha256 形），单条长度不设限但 Codex 为受信控制面、成本由每轮 --max-budget-usd 兜底——非对抗面，不设额外截断
+- [x] flaky 观察：server-lifecycle"duplicate active IDs"项在前一个超时后台跑仍占用进程时争抢失败（单次 925s），独立重跑通过——维持既有 watch 结论（沙箱夹具争抢），非本轮改动引入
+
 ## 执行日志
 
 | 时间 | 事件 |
@@ -232,3 +241,4 @@
 | 2026-08-01 | 深审第八轮（取消并发与预算执行面）：turn 边界协作式取消（842815d，跨取消 turn 输出丢弃、不再烧模型调用）；turnCapsFor 每轮 CLI 上限绑定任务余额（0e3c8a7）；516 项测试全绿 |
 | 2026-08-01 | 深审第九轮（journal 全链审计）：verifyJournalChain 全链重推（def32a4，中间条目篡改可检出，trace 证据接 journal_chain）；turn 模型子进程环境白名单核对定谳无泄漏；516 项测试全绿 |
 | 2026-08-01 | 深审第十轮（错误模型/数据模型/预算/GC）：§13 补 BUDGET_EXHAUSTED 载体注记；§12.3 移除孤儿字段 batch_type；§12.1/12.2 全对齐；lease 后置启用符合方案；预算计量信任链（CLI 计量 + 每轮余额上限）与 journal 事务一致性定谳；task-gc 防逃逸到位 |
+| 2026-08-01 | 深审第十一轮（decide/result/档位/注入面）：**修复 taskResult 返工后绑定首轮 finish 的陈旧 summary/AC 缺陷（4afe3f4，回归测试 stash 验证可捕获）**；decide 双绑定与终态一次性逐行定谳；taskView 无泄漏；§9 档位双门一致；反馈注入面定谳；517 项测试全绿 |
