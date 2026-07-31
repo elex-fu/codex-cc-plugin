@@ -285,7 +285,12 @@ export async function runQualification(config, {
       signal: config.signal,
     });
     if (!consult || consult.status !== 'success' || !consult.value || typeof consult.value !== 'object') {
-      throw new Error('sealed S2 qualification consult failed');
+      // Surface the real failure plane (code/message/cost) — a bare throw
+      // here once hid a budget-cap abort behind an opaque stage error.
+      const detail = consult
+        ? `status=${String(consult.status)} error=${JSON.stringify(/** @type {Record<string, any>} */ (consult).error ?? null)}`
+        : 'no result returned';
+      throw new Error(`sealed S2 qualification consult failed: ${detail}`);
     }
     const raw = sealConsultResult(/** @type {Record<string,unknown>} */ (consult.value));
     const validation = validateConsultResult(raw, sources);

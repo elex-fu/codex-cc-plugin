@@ -140,6 +140,61 @@ test('happy path: read → feedback → evidence-bound finish → awaiting_revie
   ledger.close();
 });
 
+test('reused action_id with a diverging payload is fed back, not crashed (plan §5.1/§13)', skip, async () => {
+  const repo = makeRepo();
+  const { ledger, task, cloneDir, taskId } = makeRunningTask(repo);
+  // The model renumbers action ids per turn (real Claude does this): the
+  // second batch reuses act_dup00001 with a different payload. The bridge
+  // must reject it as turn feedback and let the model self-correct.
+  const model = fakeModel([
+    () => JSON.stringify({
+      schema_version: 1,
+      task_id: taskId,
+      batch_id: 'bat_dup00001',
+      expected_checkpoint: ledger.getTask(taskId).current_checkpoint,
+      actions: [{
+        schema_version: 1,
+        task_id: taskId,
+        action_id: 'act_dup00001',
+        type: 'read',
+        arguments: { path: 'src/auth/service.ts' },
+        reason: 'first read',
+      }],
+    }),
+    (prompt) => {
+      assert.equal(JSON.parse(prompt).turn_results[0].ok, true);
+      return JSON.stringify({
+        schema_version: 1,
+        task_id: taskId,
+        batch_id: 'bat_dup00002',
+        expected_checkpoint: ledger.getTask(taskId).current_checkpoint,
+        actions: [{
+          schema_version: 1,
+          task_id: taskId,
+          action_id: 'act_dup00001',
+          type: 'read',
+          arguments: { path: 'src/auth/service.ts', line_start: 1 },
+          reason: 'different payload, same id',
+        }],
+      });
+    },
+    (prompt) => {
+      const feedback = JSON.parse(prompt);
+      assert.equal(feedback.turn_error, 'ACTION_CONFLICT');
+      assert.match(feedback.message, /act_dup00001/);
+      return readBatch(ledger, taskId, nextIds());
+    },
+    (prompt) => {
+      const feedback = JSON.parse(prompt);
+      return finishBatch(ledger, taskId, nextIds(), feedback.turn_results[0].result_hash);
+    },
+  ]);
+  const outcome = await runTurnLoop({ ledger, task, cloneDir, invokeModel: model });
+  assert.equal(outcome.outcome, 'awaiting_review');
+  assert.equal(ledger.verifyCheckpoint(taskId), true);
+  ledger.close();
+});
+
 test('3 consecutive malformed outputs fail the task with MODEL_OUTPUT_INVALID', skip, async () => {
   const repo = makeRepo();
   const { ledger, task, cloneDir, taskId } = makeRunningTask(repo);

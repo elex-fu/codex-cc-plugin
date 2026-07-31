@@ -84,6 +84,7 @@ function actionContract(profile, commandIds = []) {
     'reply with exactly one JSON object (BatchV1), no prose:',
     '{"schema_version":1,"task_id":"<task_id>","batch_id":"bat_<unique>","expected_checkpoint":"<current_checkpoint>","actions":[...]}',
     'every action needs "action_id":"act_<unique>", "reason" and "schema_version":1',
+    'batch_id and every action_id must be unique across the WHOLE TASK, never renumbered per turn — reusing one with different content is rejected',
     '{"type":"read","arguments":{"path","line_start?","line_end?"}}',
     '{"type":"search","arguments":{"query","is_regex"?,"paths"?,"max_results?"}}',
     '{"type":"finish","arguments":{"summary","acceptance_coverage":[{"criterion_id","evidence_hash"}],"known_risks":[]}} as the sole action of its batch;',
@@ -468,7 +469,29 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
       continue;
     }
     const controlActions = batch.actions.filter((/** @type {Record<string,any>} */ a) => LOOP_CONTROL_TYPES.has(a.type));
-
+    // --- action id pre-flight (plan §5.1/§13) -------------------------
+    // (task_id, action_id) is unique for the task's lifetime. Models
+    // naturally renumber ids per turn, so a diverging reuse MUST be an
+    // action-level rejection fed back as turn context — never a crash
+    // after the batch already executed. Identical id+payload replays are
+    // fine: the commit phase returns the recorded result.
+    /** @type {string | null} */
+    let conflictingActionId = null;
+    for (const action of batch.actions) {
+      const existing = ledger.getAction(taskId, /** @type {string} */ (action.action_id));
+      if (existing !== null && existing.request_hash !== hashDomain(DOMAIN_TURN_BATCH_REQUEST, action)) {
+        conflictingActionId = /** @type {string} */ (action.action_id);
+        break;
+      }
+    }
+    if (conflictingActionId !== null) {
+      prompt = injectPrompt({
+        turn_error: 'ACTION_CONFLICT',
+        message: `action_id ${conflictingActionId} was already used in this task with a different payload; issue a fresh action_id unique across the whole task`,
+        current_checkpoint: current.current_checkpoint,
+      });
+      continue;
+    }
     // --- validate + execute through the gate (plan §5.3) --------------
     /** @type {Array<Record<string, unknown>>} */
     const actionResults = [];
@@ -698,7 +721,14 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
             result_payload: result.result,
           });
       if (recorded.status !== 'recorded' && recorded.status !== 'replayed') {
-        throw new TaskLedgerError('STALE_CHECKPOINT', `action commit lost checkpoint race: ${action.action_id}`);
+        // Invariant backstop: the pre-flight check feeds conflicts back as
+        // turn context, so reaching this means a genuine race (or a bug).
+        throw new TaskLedgerError(
+          recorded.status === 'conflict' ? 'ACTION_CONFLICT' : 'STALE_CHECKPOINT',
+          recorded.status === 'conflict'
+            ? `action commit conflict: ${action.action_id}`
+            : `action commit lost checkpoint race: ${action.action_id}`,
+        );
       }
       checkpoint = /** @type {string} */ (recorded.checkpoint);
     }

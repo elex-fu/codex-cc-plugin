@@ -216,6 +216,7 @@ export function computeCheckpoint(journalTipHash, changedFileManifestHash, taskS
  * @property {(taskId: string, budgetUsed: Record<string, unknown>) => void} updateBudgetUsed
  * @property {(taskId: string) => Set<string>} listActionResultHashes
  * @property {(taskId: string, batchId: string) => Record<string, any> | null} getBatch
+ * @property {(taskId: string, actionId: string) => Record<string, any> | null} getAction
  * @property {(taskId: string) => Array<Record<string, any>>} listActions
  * @property {() => number} markInterruptedOnBoot
  * @property {(taskId: string, owner: string) => {acquired:boolean, lease_epoch:number}} acquireLease
@@ -782,6 +783,10 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
      */
     getBatch(taskId, batchId) {
       return /** @type {Record<string, any> | null} */ (statements.selectBatch.get(taskId, batchId) ?? null);
+    },
+
+    getAction(taskId, actionId) {
+      return /** @type {Record<string, any> | null} */ (statements.selectAction.get(taskId, actionId) ?? null);
     },
 
     /** @param {string} taskId @returns {Array<Record<string, any>>} */
