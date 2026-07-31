@@ -293,6 +293,23 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
     return { outcome, state: /** @type {Record<string, any>} */ (ledger.getTask(taskId)).state, detail };
   }
 
+  /**
+   * Budget exhaustion is a control point (plan §4.3): the task BLOCKS
+   * with reason BUDGET_EXHAUSTED and waits for Codex to either submit a
+   * budget revision (revised_spec via claude_task_continue) or cancel —
+   * it must not silently stay runnable, or the next run would burn the
+   * same exhausted budget into an opaque loop.
+   * @param {Record<string, unknown>} detail
+   */
+  function blockOnBudget(detail) {
+    ledger.transitionState(taskId, {
+      to: 'blocked',
+      from: ['running'],
+      payload: { blocked_reason: 'BUDGET_EXHAUSTED', ...detail },
+    });
+    return stop('blocked', { blocked_reason: 'BUDGET_EXHAUSTED', ...detail });
+  }
+
   /** @param {Partial<typeof budget>} patch */
   function persistBudget(patch) {
     Object.assign(budget, patch);
@@ -330,10 +347,10 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
     signal?.throwIfAborted();
     const current = /** @type {Record<string, any>} */ (ledger.getTask(taskId));
 
-    if (budget.turns >= budgets.max_turns) return stop('budget_exhausted', { budget: 'max_turns', turns: budget.turns });
-    if (budget.actions >= budgets.max_actions) return stop('budget_exhausted', { budget: 'max_actions', actions: budget.actions });
-    if (budget.cost_usd >= budgets.max_cost_usd) return stop('budget_exhausted', { budget: 'max_cost_usd', cost_usd: budget.cost_usd });
-    if (budget.wall_time_ms >= budgets.max_wall_time_ms) return stop('budget_exhausted', { budget: 'max_wall_time_ms', wall_time_ms: budget.wall_time_ms });
+    if (budget.turns >= budgets.max_turns) return blockOnBudget({ budget: 'max_turns', turns: budget.turns });
+    if (budget.actions >= budgets.max_actions) return blockOnBudget({ budget: 'max_actions', actions: budget.actions });
+    if (budget.cost_usd >= budgets.max_cost_usd) return blockOnBudget({ budget: 'max_cost_usd', cost_usd: budget.cost_usd });
+    if (budget.wall_time_ms >= budgets.max_wall_time_ms) return blockOnBudget({ budget: 'max_wall_time_ms', wall_time_ms: budget.wall_time_ms });
     if (turnsThisRun >= maxTurnsThisRun) return stop('turn_cap_reached', { turns_this_run: turnsThisRun });
 
     const invocation = await invokeModel({ prompt, turnIndex: budget.turns, signal });

@@ -239,6 +239,63 @@ test('approve_test_modification commits the pending patch and resumes', skip, as
   ctx.ledger.close();
 });
 
+test('budget exhaustion blocks; a bare budget revision resumes (plan §4.3/§4.4)', skip, async () => {
+  const repo = makeRepo();
+  let taskId = '';
+  const model = scriptedModel([
+    () => batchOf(taskId, ctx.ledger.getTask(taskId).current_checkpoint, 'r', [{
+      type: 'read', arguments: { path: 'src/auth/service.ts' },
+    }]),
+    () => batchOf(taskId, ctx.ledger.getTask(taskId).current_checkpoint, 'p', [patchAction(GOOD_PATCH)]),
+    () => batchOf(taskId, ctx.ledger.getTask(taskId).current_checkpoint, 'f', [finishAction(evidenceHash(ctx.ledger, taskId))]),
+  ]);
+  const ctx = makeContext(async () => model);
+  const tightBudgets = {
+    max_turns: 1,
+    max_actions: 50,
+    max_wall_time_ms: 900_000,
+    max_cost_usd: 1,
+    max_changed_files: 4,
+    max_patch_bytes: 262_144,
+  };
+  const created = ctx.handlers.createTask(specFor(repo, { budgets: tightBudgets }));
+  taskId = /** @type {string} */ (created.body.task_id);
+
+  // One read consumes the single turn; the next loop top blocks the task.
+  const run1 = await ctx.handlers.runTask({ task_id: taskId });
+  assert.equal(run1.body.run_outcome, 'blocked');
+  assert.equal(/** @type {any} */ (run1.body.run_detail).blocked_reason, 'BUDGET_EXHAUSTED');
+  assert.equal(ctx.ledger.getTask(taskId).state, 'blocked');
+
+  // A blocked task cannot be re-run directly.
+  const rerun = await ctx.handlers.runTask({ task_id: taskId });
+  assert.equal(/** @type {any} */ (rerun.body).error.code, 'STALE_STATE');
+
+  // No feedback AND no revised spec is still rejected.
+  const empty = ctx.handlers.continueTask({ task_id: taskId, decision: 'request_changes', feedback: [] });
+  assert.equal(/** @type {any} */ (empty.body).error.code, 'TASK_SPEC_INVALID');
+
+  // Codex submits a budget revision (revised_task_spec carrier, §4.4).
+  const revisedSpec = specFor(repo, {
+    budgets: { ...tightBudgets, max_turns: 12 },
+  });
+  const continued = ctx.handlers.continueTask({
+    task_id: taskId,
+    decision: 'request_changes',
+    feedback: [],
+    revised_spec: revisedSpec,
+  });
+  assert.equal(continued.isError, false, JSON.stringify(continued.body));
+  assert.equal(ctx.ledger.getTask(taskId).state, 'running');
+  assert.equal(ctx.ledger.getTask(taskId).spec_revision, 2);
+
+  // The revised budget lets the task finish.
+  const run2 = await ctx.handlers.runTask({ task_id: taskId });
+  assert.equal(run2.isError, false, JSON.stringify(run2.body));
+  assert.equal(run2.body.run_outcome, 'awaiting_review');
+  ctx.ledger.close();
+});
+
 test('approve_scope widens read_paths through a spec revision', skip, async () => {
   const repo = makeRepo();
   let taskId = '';

@@ -751,7 +751,11 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory }) {
       if (!['awaiting_review', 'blocked'].includes(task.state)) {
         return { body: taskFailure('STALE_STATE', `request_changes requires awaiting_review or blocked, got: ${task.state}`, requestId), isError: true };
       }
-      if (feedback.length === 0) {
+      // Feedback is mandatory for a review rejection; a blocked task may
+      // instead be resumed by a bare spec revision (plan §4.4 — the
+      // revised_task_spec carrier resolves BUDGET_EXHAUSTED and other
+      // authorization/budget boundary changes without prose feedback).
+      if (feedback.length === 0 && (revised === null || task.state === 'awaiting_review')) {
         return { body: taskFailure('TASK_SPEC_INVALID', 'request_changes requires at least one feedback item', requestId), isError: true };
       }
       const conflict = applyRevision();

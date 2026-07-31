@@ -334,7 +334,7 @@ test('finish alongside other actions is rejected (control must be sole)', skip, 
   ledger.close();
 });
 
-test('max_turns budget stops the loop as budget_exhausted', skip, async () => {
+test('max_turns budget exhausts into the blocked control point', skip, async () => {
   const repo = makeRepo();
   const { ledger, task, cloneDir, taskId } = makeRunningTask(repo, {
     budgets: {
@@ -348,10 +348,12 @@ test('max_turns budget stops the loop as budget_exhausted', skip, async () => {
   });
   const model = fakeModel([() => readBatch(ledger, taskId, nextIds())]);
   const outcome = await runTurnLoop({ ledger, task, cloneDir, invokeModel: model });
-  assert.equal(outcome.outcome, 'budget_exhausted');
+  // Budget exhaustion is a §4.3 control point: blocked, reason
+  // BUDGET_EXHAUSTED, waiting on a Codex budget revision or cancel.
+  assert.equal(outcome.outcome, 'blocked');
+  assert.equal(outcome.detail.blocked_reason, 'BUDGET_EXHAUSTED');
   assert.equal(outcome.detail.budget, 'max_turns');
-  // Budget exhaustion is not terminal: Codex decides (plan §13).
-  assert.equal(ledger.getTask(taskId).state, 'running');
+  assert.equal(ledger.getTask(taskId).state, 'blocked');
   ledger.close();
 });
 
