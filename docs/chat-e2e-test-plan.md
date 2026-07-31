@@ -143,6 +143,11 @@
 - [x] B 组方案文本修订 v3.1 — 决策命名对齐实现（*_test_modification）、feedback 字符串兼容注记、patch batch v1 单补丁收紧注记、stop_at deferred 注记、§13 增补 RESIDUAL_PROCESSES + 三个无 MCP 载体码的归宿注记、§16 TTL job 指向脚本
 - 已知观察：一次全量测试出现 2 项瞬时失败（随后 3 次全量连续全绿未复现），疑为 sandbox 资格 fixture 并行资源竞争；持续观察
 
+### 深审第三轮（2026-07-31）
+
+- [x] §4.1 boot recovery 主动回收：markInterruptedOnBoot 原只翻状态，崩溃残留进程只能被拒不能清理；现重启时对命令行引用托管任务目录的进程做定向 TERM→KILL 回收，证据落 boot-recovery.json（reaped/residual/observable）；存活判定读 ps 状态（僵尸不计），扫描不可观测时 resume 保持 fail-closed；机制采用 args 定向扫描替代持久化 pgid（避免 pid 复用误杀），已记入方案 v3.1 注记。提交 4ce578d + f91dd8a
+- [x] §7–§12 复查无新偏差：补丁事务校验顺序、能力档位降级方向、§8 环境白名单（PATH/HOME/TMPDIR 固定，凭据/代理变量不存在于子进程）、Codex 侧 §10/§11 职责划分均与实现一致；507 项测试全绿
+
 ## 执行日志
 
 | 时间 | 事件 |
@@ -164,3 +169,4 @@
 | 2026-07-31 | 缺口 1-5 闭环：decide（0ac20dc）、预算 blocked+修订（859f2a9）、reject_test_modification（3023b08）、model_policy（ded5b96+236f569，含一次 typecheck 被管道掩盖的事故教训——必须用 grep -c "error TS" 验证）、blocked_reason 结构化（0e1f895）；486 项测试全绿 |
 | 2026-07-31 | 缺口 6 §18 场景实机化：确定性集成测试走真实 Seatbelt 执行器（控制点阻断/批准、失败证据 checkpoint 绑定、返工通过、独立 clone 验证、decide accept 绑 artifact、目标漂移 Codex 侧 repair 任务、重启裁决可验证）；修复 fixture 命令 argv（node --test 需显式文件）；489 项测试全绿，提交 dbd97a4。6 项明确剩余任务全部完成，转入持续深审对比 |
 | 2026-07-31 | 深审后续：A1 resume/retry 显式门禁 + 零残留证据（1b6ac7e）、A3 genesis 公式绑定（ef70ded）、A2 VERSION_DRIFT 漂移迁移 + 命令策略重绑定恢复（27eb45e）、B5 结构化 feedback（b8a690d）、C8 显式 TTL 清理 job（b0b333a）、方案文本修订 v3.1；505 项测试全绿（503 pass + 2 skip）|
+| 2026-07-31 | 深审第三轮：§4.1 boot recovery 主动回收残留进程（4ce578d + v3.1 机制注记 f91dd8a，修复 zombie 存活误判）；§7–§12 复查零新偏差；507 项测试全绿。方案 v3.1 与实现逐节对齐，深审进入维护性巡检 |
