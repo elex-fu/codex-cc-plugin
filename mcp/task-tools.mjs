@@ -1365,7 +1365,12 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
       const tip = ledger.journalTip(task.task_id);
       /** @type {Record<string, any> | null} */
       let candidate = null;
-      const finishRecord = ledger.listActions(task.task_id).find((action) => {
+      // The LATEST committed finish: a rework cycle (request_changes → run →
+      // finish again) commits one finish per round, and only the newest
+      // summary/acceptance_coverage describes the current candidate.
+      // (reverse().find(): listActions is a fresh ASC-ordered array; the
+      // tsconfig lib predates ES2023 findLast.)
+      const finishRecord = ledger.listActions(task.task_id).reverse().find((action) => {
         try {
           return JSON.parse(/** @type {string} */ (action.result_json))?.type === 'finish';
         } catch {

@@ -274,3 +274,39 @@ test('decide binds the journal hash for plan_only candidates', skip, async () =>
   assert.equal(decided.body.state, 'accepted');
   ledger.close();
 });
+
+test('result after a rework cycle reflects the LATEST finish, not the first', skip, async () => {
+  const repo = makeRepo();
+  const { ctx, taskId, result } = await driveToReview(repo);
+  assert.equal(/** @type {Record<string, any>} */ (result.body.candidate).summary, 'Bumped.');
+
+  // Codex sends the candidate back; Claude finishes again with a new summary.
+  const continued = ctx.handlers.continueTask({
+    task_id: taskId,
+    decision: 'request_changes',
+    feedback: ['Summary must mention the rework.'],
+  });
+  assert.equal(continued.isError, false, JSON.stringify(continued.body));
+  const reworkTurns = [
+    () => batchOf(taskId, ctx.ledger.getTask(taskId).current_checkpoint, 'g', [{
+      type: 'finish',
+      arguments: {
+        summary: 'Reworked.',
+        acceptance_coverage: [{ criterion_id: 'AC-1', evidence_hash: evidenceHash(ctx.ledger, taskId) }],
+        known_risks: [],
+      },
+    }]),
+  ];
+  let reworkIndex = 0;
+  ctx.setModel(async () => reworkTurns[Math.min(reworkIndex++, reworkTurns.length - 1)]());
+  const rerun = await ctx.handlers.runTask({ task_id: taskId });
+  assert.equal(rerun.body.run_outcome, 'awaiting_review', JSON.stringify(rerun.body));
+
+  // Two finish actions are now committed; the candidate must describe the
+  // newest one — stale acceptance coverage would mislead the verdict.
+  const reread = ctx.handlers.taskResult({ task_id: taskId });
+  const candidate = /** @type {Record<string, any>} */ (reread.body.candidate);
+  assert.equal(candidate.summary, 'Reworked.');
+  assert.equal(candidate.checkpoint_hash, reread.body.current_checkpoint);
+  ctx.ledger.close();
+});
