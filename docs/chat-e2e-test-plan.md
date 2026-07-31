@@ -188,6 +188,11 @@
 - [x] **cancel 与在途 turn 无协调（842815d）**：claude_task_cancel 落终态后 turn 循环仍继续调模型（烧钱）、在途 finish 批次完成一次静默 no-op 迁移——run_outcome 报 awaiting_review 而任务已 cancelled，终态后仍有 journal 提交。现 turn 边界协作式取消：不再发起新模型调用、跨取消的 turn 输出整体丢弃不执行、run_outcome 新增 cancelled；已执行完成的命令仍提交证据；§4.1 补语义注记
 - [x] **每轮 CLI 上限与任务预算脱钩（0e3c8a7）**：turn 模型用适配器默认（$0.5/全量超时），单个失控 turn 可在 loop-top 检查前超支 max_cost_usd；turnCapsFor 按剩余额度推导每轮上限（取适配器默认与任务余额较紧者）接入 modelFactory，单测覆盖新鲜/消耗/耗尽三态
 
+### 深审第九轮（2026-08-01）：journal 全链审计与模型进程环境卫生
+
+- [x] **verifyCheckpoint 仅校验 tip，中间条目篡改不可见（def32a4）**：journal 哈希链的价值在全链——仅重推 tip+checkpoint 时，改掉中间条目 payload（保留已存哈希）无法被检出。新增 verifyJournalChain 全链审计：seq 连续性、自 genesis 的 prev_hash 链接、逐条 computeEntryHash 重推、tip+checkpoint 复核；trace 脚本接线（证据新增 journal_chain），篡改测试覆盖 payload 伪造与链接篡改两类
+- [x] turn 模型子进程环境核对定谳无泄漏：runtime-adapter 的 spawn 不传 env → process-supervisor 走 buildMinimalEnv() 白名单基座（PATH 重建 + HOME/USER/TMPDIR/LANG/TERM），父进程凭据/代理变量（ANTHROPIC_API_KEY、AWS_*、HTTP_PROXY 等）不进子进程；Claude 认证经 HOME 下的 keychain/credentials 文件而非环境变量，与 §8 命令执行器的白名单语义一致（R1-F1-03 防线覆盖模型路径）
+
 ## 执行日志
 
 | 时间 | 事件 |
@@ -213,3 +218,7 @@
 | 2026-07-31 | 维护性巡检：补救浪潮后重跑 real Claude canary（af3ba66，证据 docs/evidence/real-claude-canary-2026-07-31.json）——生产路径 5 turns/3 actions/0 malformed/$0.11，候选应用+复测通过，源工作区零变化，实机确认无回归 |
 | 2026-07-31 | 深审第四轮（实机 trace 驱动）：action_id 跨轮复用改 turn 反馈（b37aa64，修真实崩溃）；turn-trace.jsonl 旁路可观测性 + PATCH_CONTEXT_MISMATCH 行级反馈（26f3057）；real Codex trace 复跑 PASS——8/16 轮内含 2 次补丁拒绝自纠 + 1 次 ACTION_CONFLICT 自纠，turn-trace 证实反馈环闭环；再据 trace 把 PATCH_PARSE_ERROR 头部提示补强（77a3bc0），证据 docs/evidence/real-codex-trace-2026-07-31-r2.json |
 | 2026-08-01 | 深审第五轮（数据模型/测试矩阵逐行核对）：§15 矩阵全类别有测试（SPECIAL_FILE_PRESENT 判定不可达纵深防御）；§13 载体注记补 TEST_RESULT_UNKNOWN/COMMAND_NOT_REGISTERED；§4.2 惰性 clone、§4.4 approve_scope 补入方案；ActionRecord 补 batch_id（75d2bd4）；**任务身份补 seed_set_hash 四元组 + 存量库表重建迁移（31832f7）**——修复同 key 换 seed 链误撞 TASK_CONFLICT 的 DAG 断点；§11 结果包字段全覆盖定谳；509 项测试全绿 |
+| 2026-08-01 | 深审第六轮（§7/§16 复查 + 身份修复连锁）：create 时 patch_test 能力门 SANDBOX_UNAVAILABLE（8221003）；写域相交幂等跳过补 seed_set_hash 四元组；live canary PASS（10bc68a，生产库表重建迁移 + boot reaper 实机首跑验证，证据 real-claude-canary-2026-08-01.json）；514 项测试全绿 |
+| 2026-08-01 | 深审第七轮（控制点绑定深挖）：approve/reject/approve_scope 三决策绑定各自 blocked_reason（8190a7f，陈旧 pending-patch 无法错解控制点）；懒重建 clone 重放 seed 链（95a5aa6）；action-gate read/search 深挖定谳无洞；515 项测试全绿 |
+| 2026-08-01 | 深审第八轮（取消并发与预算执行面）：turn 边界协作式取消（842815d，跨取消 turn 输出丢弃、不再烧模型调用）；turnCapsFor 每轮 CLI 上限绑定任务余额（0e3c8a7）；516 项测试全绿 |
+| 2026-08-01 | 深审第九轮（journal 全链审计）：verifyJournalChain 全链重推（def32a4，中间条目篡改可检出，trace 证据接 journal_chain）；turn 模型子进程环境白名单核对定谳无泄漏；516 项测试全绿 |
