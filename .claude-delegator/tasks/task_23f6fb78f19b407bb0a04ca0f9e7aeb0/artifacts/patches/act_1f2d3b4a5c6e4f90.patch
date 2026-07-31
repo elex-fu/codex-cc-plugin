@@ -1,0 +1,6 @@
+diff --git a/src/version.txt b/src/version.txt
+--- a/src/version.txt
++++ b/src/version.txt
+@@ -1 +1 @@
+-version=1
++version=2

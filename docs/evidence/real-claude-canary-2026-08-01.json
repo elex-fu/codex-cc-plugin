@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "kind": "real_claude_canary",
+  "started_at": "2026-07-31T16:42:09.212Z",
+  "finished_at": "2026-07-31T16:43:49.291Z",
+  "model": "sonnet",
+  "executable": "/Users/lex/.local/bin/claude",
+  "task_id": "task_23f6fb78f19b407bb0a04ca0f9e7aeb0",
+  "task_key": "canary-1785516129348",
+  "state": "awaiting_review",
+  "checkpoint": "sha256:45d0a1f516821b5ed2c31e3b098d78ae0b3e0b552c9ba92f27e507c64fd3af3e",
+  "checkpoint_consistent": true,
+  "candidate": {
+    "artifact_type": "candidate_patch_v1",
+    "patch_hash": "sha256:a131e1d30f11b5c815ad6a3b741a980778a7435ee2dd0336707fe49e562e2690",
+    "changed_file_manifest": {
+      "src/version.txt": "sha256:362c63e6ecaaaf76b2b84688235e3f01dc3823953c5850ce020101c2db0d9d86"
+    },
+    "acceptance_coverage": [
+      {
+        "criterion_id": "AC-1",
+        "evidence_hash": "sha256:94730e5eb5f4124d8088c8474a4f98050fcd8669751da36d648b0e688e4c08bf"
+      }
+    ]
+  },
+  "usage": {
+    "actions": 3,
+    "cost_usd": 0.110241,
+    "malformed_consecutive": 0,
+    "malformed_total": 0,
+    "turns": 5,
+    "wall_time_ms": 97665
+  },
+  "codex_side": {
+    "applied_cleanly": true,
+    "retest_passed": true,
+    "source_untouched": true
+  }
+}
