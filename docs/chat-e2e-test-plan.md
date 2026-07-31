@@ -224,6 +224,11 @@
 - [x] detectVersionDrift 三面复核：sandbox 资格当前性（patch_test）、命令策略 live hash vs 冻结 hash、工作区可解析性；model_policy 身份校验在 runTask 独立一段——fail-closed 齐备
 - [x] server.mjs 工具注册门：node:sqlite 可用才注册 7 个任务工具（§16 控制工具可发现性）；modelFactory 继承 consult 资格门 + model_policy 绑定 + turnCapsFor——与方案逐点吻合；三处 boot recovery 陈旧注释（task-tools 文档串、server.mjs、§4.1 主文"所有持有过执行 lease 的非终态任务"）同步收窄语义修订
 
+### 深审第十四轮（2026-08-01）：协议 schema 边界与 prompt 注入面尺寸
+
+- [x] TaskSpec/Batch/Action schema 边界全量核对定谳：预算六项均有 min/max（turns≤500、cost≤$20、patch≤1MB、changed_files≤32），allowed/read paths≤64 条，AC≤上限，seed_patches≤8，所有字符串 maxLength；RELATIVE_PATH/GLOB 模式拒绝绝对路径/`..` 段/控制字符（≤512 字符）——无无界数组/字符串的 DoS 面
+- [x] turn prompt 尺寸推导：stateless 注入内容全部有界——objective≤4096、AC 条数 capped、action contract 定长、manifest≤32 文件×512 字符、feedback≤16 条、turn results 受 read/search 字节预算与 max_results≤1000 约束；单轮 prompt 上限由构成部分闭式求和可得，不存在随任务历史增长的注入项（manifest 是增量态非累积日志）
+
 ## 执行日志
 
 | 时间 | 事件 |
