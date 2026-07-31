@@ -714,12 +714,13 @@ parent_task_id?
 seed_artifact_hashes?
 workspace_identity_hash
 base_revision
-seed_set_hash
 workspace_snapshot_hash
 state
 blocked_reason?
 profile
 current_checkpoint
+changed_file_manifest_hash
+genesis_hash
 claude_session_id?
 lease_owner?
 lease_epoch
@@ -727,6 +728,11 @@ created_at / updated_at / expires_at
 budget_used
 terminal_reason?
 ```
+
+`seed_set_hash` 不作为独立列存储：它参与 `genesis_hash` 的派生
+（§5.2：sha256(workspace_snapshot ‖ base_revision ‖ seed_set)），
+journal 首条目从该 genesis 起链；pre-genesis 的存量行 `genesis_hash`
+为 NULL，链条保持 legacy 零根。
 
 ### 12.2 ActionRecord
 
@@ -797,6 +803,10 @@ patch 校验失败经 turn feedback 回注 Claude，测试失败以 checkpoint �
 证据进入 result bundle，Codex 据此 `request_changes`；两码保留给未来需要
 同步暴露的宿主。`SANDBOX_UNAVAILABLE` 被"未通过资格即收窄 patch_test 能力 +
 在途任务 `blocked(VERSION_DRIFT)`"的设计取代，不再单独返回。
+`TEST_RESULT_UNKNOWN` 同理不作为独立 MCP 错误出现：测试结果不确定
+（超时、信号退出）以 checkpoint 绑定的结构化证据 `{timed_out: true,
+exit_code: -1}` 表达，Claude 经 turn feedback 看到并可重新运行，
+`COMMAND_NOT_REGISTERED` 也走 turn feedback 载体。
 
 错误消息不能包含源文件正文、完整 patch、原始 prompt 或凭据。
 
