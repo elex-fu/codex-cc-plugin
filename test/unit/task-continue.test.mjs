@@ -296,6 +296,49 @@ test('budget exhaustion blocks; a bare budget revision resumes (plan §4.3/§4.4
   ctx.ledger.close();
 });
 
+test('reject_test_modification drops the pending patch and injects the reasons', skip, async () => {
+  const repo = makeRepo();
+  let taskId = '';
+  /** @type {string[]} */
+  const prompts = [];
+  const model = scriptedModel([
+    () => batchOf(taskId, ctx.ledger.getTask(taskId).current_checkpoint, 'p', [patchAction(TEST_PATCH)]),
+    // After rejection the model patches only the source file, then finishes.
+    () => batchOf(taskId, ctx.ledger.getTask(taskId).current_checkpoint, 'q', [patchAction(GOOD_PATCH)]),
+    () => batchOf(taskId, ctx.ledger.getTask(taskId).current_checkpoint, 'f', [finishAction(evidenceHash(ctx.ledger, taskId))]),
+  ]);
+  const ctx = makeContext(async () => async (turn) => { prompts.push(turn.prompt); return model(turn); });
+  const created = ctx.handlers.createTask(specFor(repo, { allowed_paths: ['src/auth/**', 'test/auth/**'] }));
+  taskId = /** @type {string} */ (created.body.task_id);
+
+  const run1 = await ctx.handlers.runTask({ task_id: taskId });
+  assert.equal(run1.body.run_outcome, 'blocked');
+  const pendingPath = join(ctx.stateRoot, 'tasks', taskId, 'artifacts', 'pending-patch.json');
+  assert.equal(existsSync(pendingPath), true);
+
+  // Rejection without reasons is refused.
+  const noReasons = ctx.handlers.continueTask({ task_id: taskId, decision: 'reject_test_modification' });
+  assert.equal(/** @type {any} */ (noReasons.body).error.code, 'TASK_SPEC_INVALID');
+  assert.equal(existsSync(pendingPath), true, 'pending artifact survives a rejected reject');
+
+  const rejected = ctx.handlers.continueTask({
+    task_id: taskId,
+    decision: 'reject_test_modification',
+    feedback: ['Do not touch existing assertions; change only the implementation.'],
+  });
+  assert.equal(rejected.isError, false, JSON.stringify(rejected.body));
+  assert.equal(existsSync(pendingPath), false, 'pending artifact deleted on rejection');
+  assert.doesNotMatch(cloneFile(ctx, taskId, 'test/auth/service.test.ts'), /changed assertion/);
+  assert.equal(ctx.ledger.getTask(taskId).state, 'running');
+
+  const run2 = await ctx.handlers.runTask({ task_id: taskId });
+  assert.equal(run2.isError, false, JSON.stringify(run2.body));
+  assert.equal(run2.body.run_outcome, 'awaiting_review');
+  // The rejection reasons reached the model's resume brief.
+  assert.match(/** @type {string} */ (prompts[1]), /Do not touch existing assertions/);
+  ctx.ledger.close();
+});
+
 test('approve_scope widens read_paths through a spec revision', skip, async () => {
   const repo = makeRepo();
   let taskId = '';

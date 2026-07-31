@@ -225,14 +225,14 @@ export const TASK_TOOL_SCHEMAS = Object.freeze((() => {
     }),
     Object.freeze({
       name: 'claude_task_continue',
-      description: 'Resolve a control point: request_changes with feedback (and optional spec revision), approve a blocked test-file modification, or approve a scope widening. Resumes the task to running.',
+      description: 'Resolve a control point: request_changes with feedback (and optional spec revision), approve or reject a blocked test-file modification, or approve a scope widening. Resumes the task to running.',
       outputSchema: TOOL_RESULT_OUTPUT_SCHEMA,
       inputSchema: Object.freeze({
         type: 'object',
         properties: {
           task_id: { type: 'string' },
           expected_checkpoint: { type: 'string' },
-          decision: { type: 'string', enum: ['request_changes', 'approve_test_modification', 'approve_scope'] },
+          decision: { type: 'string', enum: ['request_changes', 'approve_test_modification', 'reject_test_modification', 'approve_scope'] },
           feedback: { type: 'array', items: { type: 'string', minLength: 1 }, maxItems: 16 },
           revised_spec: { type: 'object' },
         },
@@ -612,7 +612,7 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory }) {
         };
       }
       const decision = typeof input?.decision === 'string' ? input.decision : '';
-      if (!['request_changes', 'approve_test_modification', 'approve_scope'].includes(decision)) {
+      if (!['request_changes', 'approve_test_modification', 'reject_test_modification', 'approve_scope'].includes(decision)) {
         return { body: taskFailure('TASK_SPEC_INVALID', `unknown decision: ${decision}`, requestId), isError: true };
       }
       const feedback = Array.isArray(input?.feedback)
@@ -720,6 +720,35 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory }) {
               committed_patch: { changed_files: committed.changed_files, patch_hash: committed.patch_hash },
             }),
           },
+          isError: false,
+        };
+      }
+
+      if (decision === 'reject_test_modification') {
+        // §4.4 reject path: drop the pending artifact unapplied, inject
+        // the rejection reasons into the resume brief, back to running.
+        if (revised !== null) {
+          return { body: taskFailure('TASK_SPEC_INVALID', 'reject_test_modification does not take a revised_spec', requestId), isError: true };
+        }
+        if (task.state !== 'blocked') {
+          return { body: taskFailure('STALE_STATE', `no control point to reject from state: ${task.state}`, requestId), isError: true };
+        }
+        const pendingPath = join(tasksDir, id, 'artifacts', 'pending-patch.json');
+        if (!existsSync(pendingPath)) {
+          return { body: taskFailure('TASK_CONFLICT', 'task is blocked without a pending patch approval', requestId), isError: true };
+        }
+        if (feedback.length === 0) {
+          return { body: taskFailure('TASK_SPEC_INVALID', 'reject_test_modification requires the rejection reasons as feedback', requestId), isError: true };
+        }
+        rmSync(pendingPath, { force: true });
+        ledger.transitionState(id, {
+          to: 'running',
+          from: ['blocked'],
+          kind: 'continue_decision',
+          payload: { decision, feedback },
+        });
+        return {
+          body: { status: 'completed', request_id: requestId, ...taskView(/** @type {Record<string, any>} */ (ledger.getTask(id)), { next_action: 'run' }) },
           isError: false,
         };
       }
