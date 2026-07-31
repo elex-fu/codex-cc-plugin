@@ -69,24 +69,77 @@ const PROTECTED_GIT_DIR = '.git';
 export const RETRYABLE_TERMINAL_REASONS = Object.freeze(['MODEL_INVOCATION_FAILED']);
 
 /**
- * Count live processes whose command line references the managed tasks
- * directory — survivors of a crashed command run or turn. Fail-closed:
- * an unobservable process table counts as "unknown", which the resume
- * gate treats like a positive finding.
+ * Live pids whose command line references the managed tasks directory —
+ * survivors of a crashed command run or turn. Fail-closed: an
+ * unobservable process table is null, which callers treat like a
+ * positive finding.
+ * @param {string} tasksDir
+ * @returns {number[] | null}
+ */
+function listResidualPids(tasksDir) {
+  const probe = spawnSync('ps', ['-axo', 'pid=,args='], { encoding: 'utf8', timeout: 10_000 });
+  if (probe.status !== 0 || typeof probe.stdout !== 'string') return null;
+  /** @type {number[]} */
+  const pids = [];
+  for (const line of probe.stdout.split('\n')) {
+    const match = /^\s*(\d+)\s+(.*)$/.exec(line);
+    if (!match) continue;
+    const pid = Number(/** @type {string} */ (match[1]));
+    if (pid === process.pid) continue;
+    if (/** @type {string} */ (match[2]).includes(tasksDir)) pids.push(pid);
+  }
+  return pids;
+}
+
+/**
+ * Count live processes referencing the managed task area (resume gate,
+ * plan §4.4).
  * @param {string} tasksDir
  * @returns {number} residual count, or -1 when the scan itself failed
  */
 export function scanResidualProcesses(tasksDir) {
-  const probe = spawnSync('ps', ['-axo', 'pid=,args='], { encoding: 'utf8', timeout: 10_000 });
-  if (probe.status !== 0 || typeof probe.stdout !== 'string') return -1;
-  let residual = 0;
-  for (const line of probe.stdout.split('\n')) {
-    const match = /^\s*(\d+)\s+(.*)$/.exec(line);
-    if (!match) continue;
-    if (Number(/** @type {string} */ (match[1])) === process.pid) continue;
-    if (/** @type {string} */ (match[2]).includes(tasksDir)) residual += 1;
+  const pids = listResidualPids(tasksDir);
+  return pids === null ? -1 : pids.length;
+}
+
+/**
+ * Boot recovery reaping (plan §4.1): before interrupted tasks may resume,
+ * anything the crashed bridge left behind gets a TERM grace period, then
+ * KILL; what survives KILL is reported, never hidden. Matching is
+ * targeted at processes whose command line references the managed task
+ * area — unrelated processes are never signalled.
+ * @param {string} tasksDir @param {{graceMs?: number}} [options]
+ * @returns {{reaped: number[], residual: number[], observable: boolean}}
+ */
+export function reapResidualProcesses(tasksDir, options = {}) {
+  const graceMs = options.graceMs ?? 2_000;
+  const pids = listResidualPids(tasksDir);
+  if (pids === null) return { reaped: [], residual: [], observable: false };
+  if (pids.length === 0) return { reaped: [], residual: [], observable: true };
+  for (const pid of pids) {
+    try { process.kill(pid, 'SIGTERM'); } catch { /* already gone */ }
   }
-  return residual;
+  const deadline = Date.now() + graceMs;
+  // kill(pid, 0) also succeeds for unreaped zombies (our own children die
+  // into zombies while the event loop is blocked), so liveness comes from
+  // ps state: gone, or a zombie, counts as dead.
+  /** @param {number} pid */
+  const alive = (pid) => {
+    const probe = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8', timeout: 5_000 });
+    if (probe.status !== 0 || typeof probe.stdout !== 'string' || probe.stdout.trim() === '') return false;
+    return !probe.stdout.trim().startsWith('Z');
+  };
+  let survivors = pids.filter(alive);
+  while (survivors.length > 0 && Date.now() < deadline) {
+    spawnSync('sleep', ['0.1']);
+    survivors = survivors.filter(alive);
+  }
+  for (const pid of survivors) {
+    try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+  }
+  spawnSync('sleep', ['0.1']);
+  const residual = survivors.filter(alive);
+  return { reaped: pids.filter((pid) => !residual.includes(pid)), residual, observable: true };
 }
 
 /**
@@ -426,13 +479,26 @@ export function detectVersionDrift({ spec, taskId, tasksDir }) {
  * Open the ledger under the plugin state root and run boot recovery once:
  * every non-terminal task from a previous Bridge process becomes
  * `interrupted` and waits for an explicit Codex decision (plan §4.1).
- * @param {string} stateRoot @param {{now?: () => number, bridgeInstanceId?: string}} [options]
+ * @param {string} stateRoot @param {{now?: () => number, bridgeInstanceId?: string, reaper?: (tasksDir: string) => {reaped: number[], residual: number[], observable: boolean}}} [options]
  */
 export function openManagedTaskLedger(stateRoot, options = {}) {
   const tasksDir = resolve(stateRoot, 'tasks');
   mkdirSync(tasksDir, { recursive: true });
   const ledger = openTaskLedger(resolve(tasksDir, 'ledger.db'), options);
-  ledger.markInterruptedOnBoot();
+  const interrupted = ledger.markInterruptedOnBoot();
+  if (interrupted > 0) {
+    // Plan §4.1 boot recovery: non-terminal tasks from the crashed bridge
+    // become interrupted, and anything they left behind is actively
+    // reaped (TERM grace → KILL, survivors reported never hidden). The
+    // evidence lands next to the ledger; the resume gate re-verifies
+    // live before any interrupted task may run again.
+    const reaper = typeof options.reaper === 'function' ? options.reaper : reapResidualProcesses;
+    const report = reaper(tasksDir);
+    writeFileSync(
+      resolve(stateRoot, 'boot-recovery.json'),
+      JSON.stringify({ at: new Date().toISOString(), interrupted_tasks: interrupted, ...report }, null, 2),
+    );
+  }
   return ledger;
 }
 

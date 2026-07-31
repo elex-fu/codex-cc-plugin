@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 
 import { isTaskLedgerSupported } from '../../mcp/task-ledger.mjs';
 import { createTaskToolHandlers, openManagedTaskLedger, scanResidualProcesses } from '../../mcp/task-tools.mjs';
@@ -125,6 +125,69 @@ test('the real residual scanner ignores unrelated processes and this one', skip,
   const stateRoot = mkdtempSync(join(tmpdir(), 'task-rr-scan-'));
   // A unique tmp path no live process references: zero residuals.
   assert.equal(scanResidualProcesses(join(stateRoot, 'tasks')), 0);
+});
+
+test('boot recovery reaps leftover processes and records zero-residual evidence (plan §4.1)', skip, async () => {
+  const repo = makeRepo();
+  const stateRoot = mkdtempSync(join(tmpdir(), 'task-rr-boot-'));
+
+  // First bridge "process": a task left running when the bridge dies.
+  const first = openManagedTaskLedger(stateRoot);
+  const firstHandlers = createTaskToolHandlers({ ledger: first, tasksDir: join(stateRoot, 'tasks') });
+  const created = firstHandlers.createTask(specFor(repo));
+  const taskId = /** @type {string} */ (created.body.task_id);
+  first.transitionState(taskId, { to: 'running', from: ['created'] });
+  // A leftover process referencing the managed area survives the "crash".
+  const leftover = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)', join(stateRoot, 'tasks')], { stdio: 'ignore' });
+  await new Promise((resolvePromise) => leftover.on('spawn', resolvePromise));
+  // Let exec(2) replace the image so ps sees the final command line.
+  await new Promise((resolvePromise) => setTimeout(resolvePromise, 150));
+  first.close();
+
+  // Bridge restarts: the task becomes interrupted and the leftover is reaped.
+  const reopened = openManagedTaskLedger(stateRoot);
+  assert.equal(reopened.getTask(taskId).state, 'interrupted');
+  const evidence = JSON.parse(readFileSync(join(stateRoot, 'boot-recovery.json'), 'utf8'));
+  assert.equal(evidence.interrupted_tasks, 1);
+  assert.deepEqual(evidence.reaped, [leftover.pid]);
+  assert.deepEqual(evidence.residual, []);
+  assert.equal(evidence.observable, true);
+  // Let the loop reap the zombie, then prove the pid is really gone.
+  await new Promise((resolvePromise) => setTimeout(resolvePromise, 200));
+  assert.throws(() => process.kill(leftover.pid, 0), /ESRCH/);
+
+  // With zero residual evidence the explicit resume succeeds.
+  const handlers = createTaskToolHandlers({ ledger: reopened, tasksDir: join(stateRoot, 'tasks') });
+  const resumed = handlers.continueTask({ task_id: taskId, decision: 'resume' });
+  assert.equal(resumed.isError, false, JSON.stringify(resumed.body));
+  reopened.close();
+});
+
+test('boot recovery tolerates an unobservable process table (resume stays fail-closed)', skip, () => {
+  const repo = makeRepo();
+  const stateRoot = mkdtempSync(join(tmpdir(), 'task-rr-bootblind-'));
+  const first = openManagedTaskLedger(stateRoot);
+  const firstHandlers = createTaskToolHandlers({ ledger: first, tasksDir: join(stateRoot, 'tasks') });
+  const created = firstHandlers.createTask(specFor(repo));
+  const taskId = /** @type {string} */ (created.body.task_id);
+  first.transitionState(taskId, { to: 'running', from: ['created'] });
+  first.close();
+
+  const reopened = openManagedTaskLedger(stateRoot, {
+    reaper: () => ({ reaped: [], residual: [], observable: false }),
+  });
+  const evidence = JSON.parse(readFileSync(join(stateRoot, 'boot-recovery.json'), 'utf8'));
+  assert.equal(evidence.observable, false);
+  // The live resume gate does its own scan; here the scanner is blind too.
+  const handlers = createTaskToolHandlers({
+    ledger: reopened,
+    tasksDir: join(stateRoot, 'tasks'),
+    residualProcessScanner: () => -1,
+  });
+  const refused = handlers.continueTask({ task_id: taskId, decision: 'resume' });
+  assert.equal(/** @type {any} */ (refused.body).error.code, 'RESIDUAL_PROCESSES');
+  assert.equal(reopened.getTask(taskId).state, 'interrupted');
+  reopened.close();
 });
 
 test('retry requires failed state and a retryable terminal reason', skip, async () => {
