@@ -108,12 +108,15 @@ test('declared executable identity: match runs, drift and unverifiable fail clos
   assert.equal(/** @type {any} */ (okRun.body.run_detail).terminal_reason, 'MODEL_OUTPUT_INVALID');
   ok.ledger.close();
 
-  // Drifted executable: fail closed before any model invocation.
+  // Drifted executable: the task blocks with VERSION_DRIFT (plan §16)
+  // before any model invocation — control tools stay available.
   const drifted = makeContext({ identity: IDENTITY_B });
   const driftedTask = drifted.handlers.createTask(specFor(repo, { task_key: 'mp-drift', model_policy: policy }));
   const driftedRun = await drifted.handlers.runTask({ task_id: /** @type {string} */ (driftedTask.body.task_id) });
-  assert.equal(/** @type {any} */ (driftedRun.body).error.code, 'MODEL_UNAVAILABLE');
-  assert.match(/** @type {any} */ (driftedRun.body).error.message, /drifted/);
+  assert.equal(driftedRun.isError, false, JSON.stringify(driftedRun.body));
+  assert.equal(driftedRun.body.run_outcome, 'blocked');
+  assert.equal(driftedRun.body.blocked_reason, 'VERSION_DRIFT');
+  assert.equal(/** @type {any} */ (driftedRun.body.run_detail).signal, 'claude_executable');
   drifted.ledger.close();
 
   // No resolver wired on this bridge: cannot verify → fail closed.

@@ -365,6 +365,45 @@ export function computeGenesisHash(canonicalRoot, baseRevision, seedArtifactHash
 }
 
 /**
+ * Plan §16 binding-drift sweep (run-time half): capability-relevant
+ * bindings are re-verified before a task executes. A binding that no
+ * longer matches returns drift evidence; the caller BLOCKS the task with
+ * VERSION_DRIFT instead of running, keeping control tools available so a
+ * fresh qualification or spec revision can recover it (§4.4).
+ * @param {{spec: Record<string, any>, taskId: string, tasksDir: string}} input
+ * @returns {{signal: string, message: string} | null}
+ */
+export function detectVersionDrift({ spec, taskId, tasksDir }) {
+  if (spec.profile === 'patch_test') {
+    const qualification = loadSandboxQualification(resolve(tasksDir, '..'));
+    if (!qualification.qualified) {
+      return {
+        signal: 'sandbox_qualification',
+        message: 'sandbox qualification missing, expired, or backend identity changed',
+      };
+    }
+  }
+  if (Array.isArray(spec.command_ids) && spec.command_ids.length > 0) {
+    const frozenPath = join(tasksDir, taskId, 'artifacts', 'resolved-commands.json');
+    if (existsSync(frozenPath)) {
+      const frozen = /** @type {{policy_hash?: string}} */ (JSON.parse(readFileSync(frozenPath, 'utf8')));
+      const repo = verifyWorkspaceRepo(spec.workspace_root, spec.base_revision);
+      if (!repo.ok) {
+        return { signal: 'workspace', message: repo.message };
+      }
+      const live = loadCommandPolicy(repo.canonicalRoot);
+      if (!live.ok || live.policyHash !== frozen.policy_hash) {
+        return {
+          signal: 'command_policy',
+          message: 'workspace command policy drifted from the frozen task binding',
+        };
+      }
+    }
+  }
+  return null;
+}
+
+/**
  * Open the ledger under the plugin state root and run boot recovery once:
  * every non-terminal task from a previous Bridge process becomes
  * `interrupted` and waits for an explicit Codex decision (plan §4.1).
@@ -426,6 +465,33 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
     const candidatePatchPath = join(tasksDir, task.task_id, 'artifacts', 'candidate.patch');
     const patchText = existsSync(candidatePatchPath) ? readFileSync(candidatePatchPath, 'utf8') : '';
     return `sha256:${createHash('sha256').update(patchText).digest('hex')}`;
+  }
+
+  /**
+   * Plan §16: binding drift moves the task to blocked(VERSION_DRIFT) —
+   * never a silent failure, never an implicit resume. Control tools stay
+   * available; recovery is a fresh qualification or a spec revision.
+   * @param {string} taskId @param {string} requestId @param {{signal:string, message:string}} drift
+   */
+  function blockOnVersionDrift(taskId, requestId, drift) {
+    const transition = ledger.transitionState(taskId, {
+      to: 'blocked',
+      from: ['created', 'running'],
+      blockedReason: 'VERSION_DRIFT',
+      kind: 'version_drift',
+      payload: drift,
+    });
+    const current = transition.status === 'transitioned'
+      ? transition.task
+      : /** @type {Record<string, any>} */ (ledger.getTask(taskId));
+    return {
+      body: {
+        status: 'completed',
+        request_id: requestId,
+        ...taskView(current, { run_outcome: 'blocked', run_detail: drift }),
+      },
+      isError: false,
+    };
   }
 
   return {
@@ -733,6 +799,29 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
         revised = { spec: typed, hash: hashDomain(DOMAIN_TASK_SPEC, typed) };
       }
 
+      // Command re-binding (plan §16 recovery): a revision carrying
+      // command_ids re-resolves them against the LIVE workspace policy.
+      // This is the explicit re-authorization that clears a VERSION_DRIFT
+      // command_policy block — without it the frozen artifact could never
+      // catch up with a legitimately changed policy file.
+      /** @type {{policyHash:string, resolved:Array<{command_id:string, definition:Record<string, any>, command_definition_hash:string}>} | null} */
+      let revisedCommandBinding = null;
+      if (revised !== null && revised.spec.command_ids.length > 0) {
+        const repo = verifyWorkspaceRepo(revised.spec.workspace_root, revised.spec.base_revision);
+        if (!repo.ok) {
+          return { body: taskFailure(repo.code, repo.message, requestId), isError: true };
+        }
+        const policy = loadCommandPolicy(repo.canonicalRoot);
+        if (!policy.ok) {
+          return { body: taskFailure(policy.code, policy.message, requestId), isError: true };
+        }
+        const resolution = resolveTaskCommands(policy.policy, revised.spec.command_ids);
+        if ('error' in resolution) {
+          return { body: taskFailure('TASK_SPEC_INVALID', resolution.error, requestId), isError: true };
+        }
+        revisedCommandBinding = { policyHash: policy.policyHash, resolved: resolution.resolved };
+      }
+
       /** Apply the queued spec revision, mapping ledger conflicts. */
       const applyRevision = () => {
         if (revised === null) return null;
@@ -741,7 +830,16 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
           task_spec_hash: revised.hash,
           task_spec: revised.spec,
         });
-        return outcome.status === 'revised' ? null : outcome;
+        if (outcome.status !== 'revised') return outcome;
+        if (revisedCommandBinding !== null) {
+          const artifactsDir = join(tasksDir, id, 'artifacts');
+          mkdirSync(artifactsDir, { recursive: true });
+          writeFileSync(
+            join(artifactsDir, 'resolved-commands.json'),
+            JSON.stringify({ policy_hash: revisedCommandBinding.policyHash, commands: revisedCommandBinding.resolved }, null, 2),
+          );
+        }
+        return null;
       };
 
       // --- resume: interrupted → running, gated on zero residual -------
@@ -901,7 +999,11 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
           to: 'running',
           from: ['blocked'],
           kind: 'continue_decision',
-          payload: { decision, feedback },
+          payload: {
+            decision,
+            feedback,
+            ...(revisedCommandBinding !== null ? { command_policy_hash: revisedCommandBinding.policyHash } : {}),
+          },
         });
         return {
           body: { status: 'completed', request_id: requestId, ...taskView(/** @type {Record<string, any>} */ (ledger.getTask(id)), { next_action: 'run' }) },
@@ -928,7 +1030,11 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
         to: 'running',
         from: ['awaiting_review', 'blocked'],
         kind: 'continue_decision',
-        payload: { decision, feedback },
+        payload: {
+          decision,
+          feedback,
+          ...(revisedCommandBinding !== null ? { command_policy_hash: revisedCommandBinding.policyHash } : {}),
+        },
       });
       return {
         body: { status: 'completed', request_id: requestId, ...taskView(/** @type {Record<string, any>} */ (ledger.getTask(id)), { next_action: 'run' }) },
@@ -981,9 +1087,17 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
         return { body: taskFailure('MODEL_UNAVAILABLE', 'no turn model is configured on this bridge', requestId), isError: true };
       }
       const spec = JSON.parse(/** @type {string} */ (task.task_spec_json));
-      // model_policy executable binding (plan §2.1): a declared identity
-      // must match the CURRENT executable — drift fails closed, and an
-      // unverifiable identity (no resolver wired) fails closed too.
+      // Plan §16 binding-drift sweep: sandbox qualification and frozen
+      // command policy are re-verified before any execution; drift blocks
+      // the task (VERSION_DRIFT) instead of running on stale bindings.
+      const drift = detectVersionDrift({ spec, taskId, tasksDir });
+      if (drift !== null) {
+        return blockOnVersionDrift(taskId, requestId, drift);
+      }
+      // model_policy executable binding (plan §2.1/§16): a declared identity
+      // must match the CURRENT executable. Drift blocks the task with
+      // VERSION_DRIFT; an unverifiable identity (no resolver wired) is not
+      // drift evidence and fails closed as MODEL_UNAVAILABLE.
       const declaredIdentity = /** @type {string | undefined} */ (spec.model_policy?.claude_executable_identity);
       if (declaredIdentity !== undefined) {
         const currentIdentity = typeof claudeExecutableIdentity === 'function'
@@ -993,7 +1107,10 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
           return { body: taskFailure('MODEL_UNAVAILABLE', 'claude executable identity cannot be verified for this model_policy', requestId), isError: true };
         }
         if (currentIdentity !== declaredIdentity) {
-          return { body: taskFailure('MODEL_UNAVAILABLE', 'claude executable drifted from the TaskSpec model_policy identity', requestId), isError: true };
+          return blockOnVersionDrift(taskId, requestId, {
+            signal: 'claude_executable',
+            message: 'claude executable drifted from the TaskSpec model_policy identity',
+          });
         }
       }
       const invokeModel = await modelFactory({ task, spec, signal: context.signal });
