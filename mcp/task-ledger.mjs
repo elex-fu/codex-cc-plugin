@@ -201,6 +201,7 @@ export function computeCheckpoint(journalTipHash, changedFileManifestHash, taskS
  * @property {(taskId: string) => Record<string, any> | null} getTask
  * @property {(taskKey: string, workspaceIdentityHash: string, baseRevision: string) => Record<string, any> | null} findTaskByIdentity
  * @property {(workspaceIdentityHash: string) => Array<Record<string, any>>} listActiveTasksByWorkspace
+ * @property {(nowIso: string) => Array<Record<string, any>>} listExpiredTerminalTasks
  * @property {(input: Record<string, any>) => Record<string, any>} recordAction
  * @property {(input: Record<string, any>) => Record<string, any>} recordPatchAction
  * @property {(input: Record<string, any>) => Record<string, any>} recordCommandAction
@@ -284,6 +285,9 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
     ),
     selectActiveTasksByWorkspace: db.prepare(
       "SELECT * FROM tasks WHERE workspace_identity_hash = ? AND state NOT IN ('accepted', 'abandoned', 'cancelled')",
+    ),
+    selectExpiredTerminalTasks: db.prepare(
+      "SELECT * FROM tasks WHERE state IN ('accepted', 'abandoned', 'cancelled') AND expires_at IS NOT NULL AND expires_at < ?",
     ),
     updateTaskCheckpoint: db.prepare(
       'UPDATE tasks SET current_checkpoint = ?, changed_file_manifest_hash = ?, updated_at = ? WHERE task_id = ?',
@@ -493,6 +497,16 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
      */
     listActiveTasksByWorkspace(workspaceIdentityHash) {
       return /** @type {Array<Record<string, any>>} */ (statements.selectActiveTasksByWorkspace.all(workspaceIdentityHash));
+    },
+
+    /**
+     * Terminal tasks past their TTL — the explicit GC job's candidate set
+     * (plan §16). Ledger rows and journals are NEVER deleted, only the
+     * on-disk working directories these rows point at.
+     * @param {string} nowIso
+     */
+    listExpiredTerminalTasks(nowIso) {
+      return /** @type {Array<Record<string, any>>} */ (statements.selectExpiredTerminalTasks.all(nowIso));
     },
 
     recordAction(input) {
