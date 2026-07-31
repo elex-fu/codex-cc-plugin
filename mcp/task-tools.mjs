@@ -351,8 +351,9 @@ function taskView(task, extra = {}) {
  * @param {import('./task-ledger.mjs').TaskLedger} deps.ledger
  * @param {string} deps.tasksDir
  * @param {(input: {task: Record<string, any>, spec: Record<string, any>, signal?: AbortSignal}) => Promise<((turn: {prompt:string, turnIndex:number, signal?:AbortSignal}) => Promise<any>) | null>} [deps.modelFactory]
+ * @param {() => Promise<string | null>} [deps.claudeExecutableIdentity] - resolves the CURRENT Claude executable file hash for model_policy drift checks (plan §2.1); absent → declared identities cannot be verified → fail closed
  */
-export function createTaskToolHandlers({ ledger, tasksDir, modelFactory }) {
+export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeExecutableIdentity }) {
   /**
    * The hash `claude_task_decide` binds a verdict to (plan §4.5): for
    * patch profiles the sha256 of the cumulative candidate.patch artifact
@@ -835,6 +836,21 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory }) {
         return { body: taskFailure('MODEL_UNAVAILABLE', 'no turn model is configured on this bridge', requestId), isError: true };
       }
       const spec = JSON.parse(/** @type {string} */ (task.task_spec_json));
+      // model_policy executable binding (plan §2.1): a declared identity
+      // must match the CURRENT executable — drift fails closed, and an
+      // unverifiable identity (no resolver wired) fails closed too.
+      const declaredIdentity = /** @type {string | undefined} */ (spec.model_policy?.claude_executable_identity);
+      if (declaredIdentity !== undefined) {
+        const currentIdentity = typeof claudeExecutableIdentity === 'function'
+          ? await claudeExecutableIdentity().catch(() => null)
+          : null;
+        if (currentIdentity === null) {
+          return { body: taskFailure('MODEL_UNAVAILABLE', 'claude executable identity cannot be verified for this model_policy', requestId), isError: true };
+        }
+        if (currentIdentity !== declaredIdentity) {
+          return { body: taskFailure('MODEL_UNAVAILABLE', 'claude executable drifted from the TaskSpec model_policy identity', requestId), isError: true };
+        }
+      }
       const invokeModel = await modelFactory({ task, spec, signal: context.signal });
       if (invokeModel === null) {
         return { body: taskFailure('MODEL_UNAVAILABLE', 'turn model capability is unavailable', requestId), isError: true };

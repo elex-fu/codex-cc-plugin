@@ -17,6 +17,7 @@ import {
 import { scanForSecrets } from './secret-canary.mjs';
 import { CONSULT_INPUT_SCHEMA, LIMITS, validateConsultInput } from './schema/consult-schema.mjs';
 import { evaluateCapability } from './capability-gate.mjs';
+import { resolveExecutableIdentity } from './setup-probe.mjs';
 import { assertValidFailureEnvelope, failureEnvelope } from './schema/error-envelope.mjs';
 import { isValidErrorCode } from './errors.mjs';
 import { createJsonlReader, createJsonlWriter } from './jsonl-transport.mjs';
@@ -371,10 +372,21 @@ function main() {
           tasksDir: resolve(RUNTIME_STATE.state_root, 'tasks'),
           // The run tool spawns Claude, so it inherits the consult
           // capability gate: no current S0-S2 qualification, no model.
-          modelFactory: async ({ signal }) => {
+          // A TaskSpec model_policy pins the resolved model + effort
+          // (plan §2.1); the executable identity is checked in runTask.
+          modelFactory: async ({ spec, signal }) => {
             const gate = await consultCapability(signal);
             if (!gate.available) return null;
-            return createTurnModel({ executable: CLAUDE_EXECUTABLE, timeoutMs: CONSULT_TIMEOUT_MS });
+            return createTurnModel({
+              executable: CLAUDE_EXECUTABLE,
+              timeoutMs: CONSULT_TIMEOUT_MS,
+              ...(spec.model_policy?.resolved_model_id ? { model: spec.model_policy.resolved_model_id } : {}),
+              ...(spec.model_policy?.effort ? { effort: spec.model_policy.effort } : {}),
+            });
+          },
+          claudeExecutableIdentity: async () => {
+            const identity = await resolveExecutableIdentity(CLAUDE_EXECUTABLE);
+            return identity.status === 'ok' ? identity.fileHash : null;
           },
         }),
       };

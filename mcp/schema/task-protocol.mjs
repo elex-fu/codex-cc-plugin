@@ -72,6 +72,19 @@ export const TASK_SPEC_SCHEMA = Object.freeze({
     base_revision: { type: 'string', pattern: COMMIT_SHA_PATTERN },
     objective: { type: 'string', minLength: 1, maxLength: 4096 },
     profile: { type: 'string', enum: [...TASK_PROFILES] },
+    // §2.1/§4.2 determinism: when present, the bridge must run the task
+    // with EXACTLY this resolved model + effort, and (when declared) the
+    // Claude executable whose file hash matches — drift fails closed.
+    model_policy: {
+      type: 'object',
+      properties: {
+        resolved_model_id: { type: 'string', minLength: 1, maxLength: 128 },
+        effort: { type: 'string', enum: ['low', 'medium', 'high'] },
+        claude_executable_identity: sha256String,
+      },
+      required: ['resolved_model_id', 'effort'],
+      additionalProperties: false,
+    },
     allowed_paths: {
       type: 'array',
       items: globString,
