@@ -168,6 +168,13 @@
 - [x] §4.4 补 approve_scope 决策条目：blocked(SCOPE_APPROVAL_REQUIRED) + 必须随附放宽路径的 revised_task_spec → revision 落账 → running（实现早已存在，方案漏记）
 - [x] **§12.1/§4.4 任务身份缺 seed_set_hash（31832f7）**：去重身份原是三元组 (task_key, workspace, base)，方案为四元组——同 key 换 seed 链重建任务会误撞 TASK_CONFLICT（DAG 重建工作流断）。补列 + 回填 + SQLite 表重建迁移（外键关闭、规范 schema 单一来源、幂等检测），含模拟存量库迁移测试；509 项测试全绿
 
+### 深审第六轮（2026-08-01）：§7/§16 复查与身份修复的连锁影响
+
+- [x] §7 补丁事务校验顺序逐步核对：字节预算→路径授权→解析（binary/mode 禁项前置）→zero-fuzz→内存后像→文本检查→原子替换+回滚，与方案一致；越界/逃逸经授权检查 fail-closed
+- [x] **§16 create 时能力门缺失（8221003）**：方案禁止绑定不当前时新建 patch_test 任务，实现原只在 run 时 blocked(VERSION_DRIFT)；现 create 返回 SANDBOX_UNAVAILABLE（§13 码归位于此收窄语义，v3.1 载体注记同步），可注入探针保持单测密闭
+- [x] **身份修复连锁：写域相交检查的幂等跳过未含 seed_set_hash（8221003）**——同 key 不同 seed 链的任务被误跳过，两个活跃任务可共享重叠写域；跳过条件补全四元组，回归测试入库
+- [x] §16 发布面核对：资格绑定指纹覆盖整个插件 artifact（源码变更即失效重发布，实机已验证）；控制工具（status/result/cancel/continue/decide）在 node:sqlite 可用时恒可发现，run 的模型调用经 S0-S2 资格门；verify-release.mjs R1 门 + R2 trace 脚本分工明确
+
 ## 执行日志
 
 | 时间 | 事件 |
