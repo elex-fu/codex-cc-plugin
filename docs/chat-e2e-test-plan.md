@@ -217,6 +217,13 @@
 - [x] **boot 恢复把全部非终态任务静默翻转为 interrupted**：裸 UPDATE 无 journal 条目（审计链上出现无记录状态翻转），且把 blocked（抹掉 blocked_reason 控制点上下文，resume 绕开待决审批）与 awaiting_review（候选已完整却强制 resume 重进循环）一并翻转。收窄为仅 running→interrupted（唯一可能在途执行/残留进程的态，与 mermaid 一致），每次中断以 boot_interrupted journal 条目落账并同事务推进 checkpoint；两处测试改写（quiescent 保留 + 留痕验证），方案 §4.1 补收窄注记
 - [x] 连带修复：`return {}` 改 `const api = {}` 后丢失上下文类型导致 20 个 implicit-any——JSDoc @type TaskLedger 注解恢复（typecheck 管道教训复用：grep -c "error TS" 退出码非零不代表有错，要看计数）
 
+### 深审第十三轮（2026-08-01）：身份派生/漂移扫描/工具注册面
+
+- [x] workspace_identity_hash 派生核对：realpathSync 规范化后 hashDomain（macOS /tmp→/private/tmp 别名、符号链接路径归一）；身份绑路径不绑仓库历史——同路径删重建仓库 + 同 base 属保守误拒方向，可接受；verifyWorkspaceRepo 的 base_revision 必须可解析为 commit（§13 BASE_REVISION_MISMATCH 落点）
+- [x] genesis 公式复核：§5.2 sha256(workspace_snapshot ‖ base_revision ‖ seed_set)，snapshot 取 base commit tree hash（clone 存在前即可得的内容寻址快照），seed 集排序规范化——与 A3 修复一致
+- [x] detectVersionDrift 三面复核：sandbox 资格当前性（patch_test）、命令策略 live hash vs 冻结 hash、工作区可解析性；model_policy 身份校验在 runTask 独立一段——fail-closed 齐备
+- [x] server.mjs 工具注册门：node:sqlite 可用才注册 7 个任务工具（§16 控制工具可发现性）；modelFactory 继承 consult 资格门 + model_policy 绑定 + turnCapsFor——与方案逐点吻合；三处 boot recovery 陈旧注释（task-tools 文档串、server.mjs、§4.1 主文"所有持有过执行 lease 的非终态任务"）同步收窄语义修订
+
 ## 执行日志
 
 | 时间 | 事件 |
@@ -249,3 +256,4 @@
 | 2026-08-01 | 深审第十轮（错误模型/数据模型/预算/GC）：§13 补 BUDGET_EXHAUSTED 载体注记；§12.3 移除孤儿字段 batch_type；§12.1/12.2 全对齐；lease 后置启用符合方案；预算计量信任链（CLI 计量 + 每轮余额上限）与 journal 事务一致性定谳；task-gc 防逃逸到位 |
 | 2026-08-01 | 深审第十一轮（decide/result/档位/注入面）：**修复 taskResult 返工后绑定首轮 finish 的陈旧 summary/AC 缺陷（4afe3f4，回归测试 stash 验证可捕获）**；decide 双绑定与终态一次性逐行定谳；taskView 无泄漏；§9 档位双门一致；反馈注入面定谳；517 项测试全绿 |
 | 2026-08-01 | 深审第十二轮（状态机边集/boot 恢复）：**修复 boot 恢复静默翻转全部非终态任务**——收窄为仅 running→interrupted 且逐条 boot_interrupted journal 落账（blocked 控制点上下文不再被重启抹掉）；§4.1 补三条运行期边 + 收窄注记；517 项测试全绿 |
+| 2026-08-01 | 深审第十三轮（身份/漂移/注册面）：workspace_identity_hash 派生、genesis 公式、detectVersionDrift 三面、工具注册门全部定谳；boot recovery 三处陈旧注释与 §4.1 主文同步收窄语义；517 项测试全绿 |

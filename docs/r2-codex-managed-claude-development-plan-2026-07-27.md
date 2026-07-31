@@ -136,8 +136,9 @@ stateDiagram-v2
 `candidate_artifact_hash`，只能从 `awaiting_review` 执行，并作为不可变 journal
 事件落盘。
 
-`interrupted` 由 Bridge 启动恢复流程产生：Bridge 进程重启后，所有持有过执行
-lease 的非终态任务都先转为 `interrupted`。启动恢复必须先按持久化的进程组标识
+`interrupted` 由 Bridge 启动恢复流程产生：Bridge 进程重启后，此前进程遗留在
+`running` 状态的任务（唯一可能存在在途执行与残留进程的状态）转为
+`interrupted`。启动恢复必须先按持久化的进程组标识
 执行存活检查和 TERM→KILL 回收，并记录零残留证据；无法证明回收完成时保持
 `interrupted` 且禁止 resume。回收完成后由 Codex 显式选择 resume（从最后一致
 checkpoint 重新进入动作循环）或 cancel。Bridge 不自动续跑，避免重复动作。

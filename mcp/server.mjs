@@ -358,7 +358,7 @@ function main() {
   // R2 managed-task tools: capability-gated on node:sqlite (plan §16 —
   // tools appear only when the ledger backend is qualified). The ledger is
   // opened lazily so hosts that never use R2 pay nothing, and boot recovery
-  // (non-terminal → interrupted) runs exactly once on first open.
+  // (running → interrupted, journaled) runs exactly once on first open.
   /** @type {{ledger: import('./task-ledger.mjs').TaskLedger, handlers: ReturnType<typeof createTaskToolHandlers>} | null} */
   let taskToolState = null;
   function taskHandlers() {

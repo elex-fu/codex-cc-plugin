@@ -478,8 +478,9 @@ export function detectVersionDrift({ spec, taskId, tasksDir }) {
 
 /**
  * Open the ledger under the plugin state root and run boot recovery once:
- * every non-terminal task from a previous Bridge process becomes
- * `interrupted` and waits for an explicit Codex decision (plan §4.1).
+ * tasks left RUNNING by a previous Bridge process (the only state with
+ * possible in-flight execution) become `interrupted` — journaled per task —
+ * and wait for an explicit Codex decision (plan §4.1).
  * @param {string} stateRoot @param {{now?: () => number, bridgeInstanceId?: string, reaper?: (tasksDir: string) => {reaped: number[], residual: number[], observable: boolean}}} [options]
  */
 export function openManagedTaskLedger(stateRoot, options = {}) {
@@ -488,7 +489,7 @@ export function openManagedTaskLedger(stateRoot, options = {}) {
   const ledger = openTaskLedger(resolve(tasksDir, 'ledger.db'), options);
   const interrupted = ledger.markInterruptedOnBoot();
   if (interrupted > 0) {
-    // Plan §4.1 boot recovery: non-terminal tasks from the crashed bridge
+    // Plan §4.1 boot recovery: running tasks from the crashed bridge
     // become interrupted, and anything they left behind is actively
     // reaped (TERM grace → KILL, survivors reported never hidden). The
     // evidence lands next to the ledger; the resume gate re-verifies
