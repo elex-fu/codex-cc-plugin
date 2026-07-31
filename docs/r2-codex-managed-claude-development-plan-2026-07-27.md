@@ -2,6 +2,7 @@
 
 > 日期：2026-07-27  
 > 修订：2026-07-30（v3：闭合 review decision、Turn/Batch 事务、TaskSpec 权限修订、checkpoint genesis、seed 身份、target drift 责任和分档资格绑定）
+> 修订：2026-07-31（v3.1：控制点决策命名对齐实现（*_test_modification）、feedback 兼容字符串、patch batch v1 收紧为单补丁、stop_at 标注 deferred、§13 增补 RESIDUAL_PROCESSES 并注明无 MCP 载体码的归宿）
 > 状态：Proposed  
 > 前置基线：R1 `claude_setup` / `claude_consult` 已在 Codex CLI 0.146.0、Claude Code 2.1.216 实机通过  
 > 目标：Codex 负责设计、拆分、调度和验收；Claude 在隔离副本中完成边界确定的编码、测试与返工  
@@ -225,6 +226,8 @@ checkpoint 重新进入动作循环）或 cancel。Bridge 不自动续跑，避�
 ```
 
 `expected_checkpoint` 实现乐观并发控制，旧 Codex 任务或重复请求不能覆盖新状态。
+`stop_at` 当前唯一合法值就是默认行为（跑到控制点），v1 暂不实现该字段；
+实现侧另提供 `max_turns`（每次 run 的轮数上限）作为调度扩展。
 
 ### 4.4 `claude_task_continue`
 
@@ -246,6 +249,10 @@ Codex 返工输入必须结构化：
 }
 ```
 
+反馈条目可以是上述结构对象（`summary` 必填，`id`/`type`/`artifact_hash` 可选），
+也可以是非空字符串（等价于仅含 `summary` 的简写）；结构在 journal 中原样保留，
+并以绑定完整的形式注入 Claude 的恢复简报。
+
 反馈不能隐式改变任何授权或验收边界。`allowed_paths`、`read_paths`、
 `command_ids`、`budgets`、`acceptance_criteria`、`profile` 或 `model_policy`
 任一变化，都必须由 Codex 提交完整的修订后 TaskSpec。范围修订采用显式版本语义，
@@ -262,7 +269,7 @@ Codex 返工输入必须结构化：
 `claude_task_continue` 还承载控制点决策，但不能承载最终 accept/abandon：
 
 - `decision="request_changes"`：仅从 `awaiting_review` 回到 `running`；
-- `decision="approve_test_change"` / `"reject_test_change"`：处理
+- `decision="approve_test_modification"` / `"reject_test_modification"`：处理
   `blocked_reason="TEST_MODIFICATION_APPROVAL_REQUIRED"`；批准后提交 pending patch，
   拒绝后删除 pending artifact，并将拒绝原因回注 Claude，两者随后回到 `running`；
 - `decision="resume"`：仅在 `interrupted` 已有零残留进程证据时恢复；
@@ -390,7 +397,8 @@ checkpoint_hash = sha256(journal_tip_hash || changed_file_manifest_hash || task_
 - 乐观并发控制在批次级：批次内动作不再携带 `expected_checkpoint`；
 - 每个批次只能是以下一种类型：
   - observation batch：仅含 `read` / `search`；
-  - patch batch：仅含 `apply_patch`；
+  - patch batch：仅含 `apply_patch`（v1 进一步收紧为每批恰好一个 `apply_patch`；
+    多补丁原子批的机器已具备，后续版本放宽时无需改协议）；
   - command batch：恰好一个 `run_registered_command`；
 - Bridge 在执行前完成整批 schema、权限、预算和 checkpoint 静态校验；任一静态
   校验失败，整批不执行且 checkpoint 不变；
@@ -769,6 +777,13 @@ started_at / finished_at
 | `TASK_SCOPE_CONFLICT` | 调整任务拆分，使并行任务写路径不相交 |
 | `SEED_ARTIFACT_INVALID` | 确认上游 artifact 状态后重建任务 |
 | `MODEL_OUTPUT_INVALID` | 澄清任务目标后重建或放弃 |
+| `RESIDUAL_PROCESSES` | 终止残留进程后重试 resume，或取消任务 |
+
+载体注记（v3.1）：`PATCH_REJECTED` 与 `TEST_FAILED` 不作为 MCP 错误出现——
+patch 校验失败经 turn feedback 回注 Claude，测试失败以 checkpoint 绑定的
+证据进入 result bundle，Codex 据此 `request_changes`；两码保留给未来需要
+同步暴露的宿主。`SANDBOX_UNAVAILABLE` 被"未通过资格即收窄 patch_test 能力 +
+在途任务 `blocked(VERSION_DRIFT)`"的设计取代，不再单独返回。
 
 错误消息不能包含源文件正文、完整 patch、原始 prompt 或凭据。
 
@@ -875,7 +890,8 @@ turn feedback 回注给 Claude（见 5.4），不直接作为 MCP 错误返回 C
   控制工具保持可用，已有任务统一进入 `blocked`，并设置
   `blocked_reason="VERSION_DRIFT"`。
 - 插件回滚不删除任务工件；旧 schema 只读可导出，不能继续执行。
-- 清理由显式 TTL job 完成，禁止猜测 Claude session 路径后递归删除。
+- 清理由显式 TTL job 完成（`scripts/task-gc.mjs`，默认 dry-run；仅删除过期终态任务的
+  工作目录，ledger/journal 保留可审计），禁止猜测 Claude session 路径后递归删除。
 
 ## 17. 推荐首个交付范围
 

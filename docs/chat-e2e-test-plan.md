@@ -131,6 +131,18 @@
 - [x] 缺口 5：`blocked_reason` 结构化 — BLOCKED_REASONS 枚举、tasks 表加列（additive 迁移）、transitionState 强制（blocked 必须带已知原因，离开即清除）、taskView 暴露；VERSION_DRIFT 保留为预留值。提交 0e1f895
 - [x] 缺口 6：§18 场景实机化 — 确定性集成测试走真实 Seatbelt 执行器：测试修改控制点阻断→批准、注册命令失败（checkpoint 绑定证据）→同任务返工→通过、Codex 独立 clone 验候选 + decide(accept) 绑 artifact、目标漂移由 Codex 侧停手并开 repair 任务（Bridge 不误报漂移检测）、重启后裁决可验证。提交 dbd97a4，`test/integration/task-acceptance-s18.test.mjs`；489 项测试全绿
 
+### 深审后续修复（2026-07-31，A/B/C 组）
+
+6 项清单完成后继续深审，按优先级再关闭 5 项偏差 + 方案文本修订 v3.1：
+
+- [x] A1：resume/retry 显式门禁（§4.4）— runTask 不再隐式恢复 interrupted/failed；`decision="resume"` 需实时零残留进程证据（ps 扫描托管目录，不可观测即 fail-closed，观测值入 journal）；`decision="retry"` 仅限 retryable 终态原因（MODEL_INVOCATION_FAILED）；新增 RESIDUAL_PROCESSES 错误码。提交 1b6ac7e
+- [x] A3：checkpoint genesis（§5.2）— journal 链根从固定零哈希改为 genesis_hash = hash(workspace tree ‖ base_revision ‖ seed_set)；workspace 快照分量取 base commit 的 git tree hash（内容寻址，懒 clone 之前可得）；additive 列迁移，旧行保持零根。提交 ef70ded
+- [x] A2：VERSION_DRIFT 绑定漂移迁移（§16）— runTask 执行前重验绑定：sandbox 资格失效（patch_test）、冻结命令策略 vs 工作区实时策略漂移、model_policy 可执行体漂移（原裸 MODEL_UNAVAILABLE 改为 blocked）；恢复路径显式化——spec 修订对实时策略重冻结 resolved-commands.json、model_policy 身份经修订链更新、重新资格化清除 sandbox 信号。提交 27eb45e
+- [x] B5：结构化 feedback（§4.4）— 字符串或对象 {summary 必填, id/type/artifact_hash 可选}，journal 保留结构，恢复简报带绑定渲染。提交 b8a690d
+- [x] C8：显式 TTL 清理 job（§16）— `scripts/task-gc.mjs`（默认 dry-run）；候选仅来自 ledger（过期终态），只删 tasksDir/<task_id> 工作目录，symlink/逃逸拒绝，ledger/journal 保留可审计。提交 b0b333a
+- [x] B 组方案文本修订 v3.1 — 决策命名对齐实现（*_test_modification）、feedback 字符串兼容注记、patch batch v1 单补丁收紧注记、stop_at deferred 注记、§13 增补 RESIDUAL_PROCESSES + 三个无 MCP 载体码的归宿注记、§16 TTL job 指向脚本
+- 已知观察：一次全量测试出现 2 项瞬时失败（随后 3 次全量连续全绿未复现），疑为 sandbox 资格 fixture 并行资源竞争；持续观察
+
 ## 执行日志
 
 | 时间 | 事件 |
@@ -151,3 +163,4 @@
 | 2026-07-31 | 方案深审（代码 vs v3 文档逐节对照）：4 功能缺口（decide 终态/预算 blocked/reject 对称/model_policy 绑定）+ 4 部分偏差（blocked_reason、§18 实机化等）；用户批准 6 项修复清单，/loop 每小时监督恢复 |
 | 2026-07-31 | 缺口 1-5 闭环：decide（0ac20dc）、预算 blocked+修订（859f2a9）、reject_test_modification（3023b08）、model_policy（ded5b96+236f569，含一次 typecheck 被管道掩盖的事故教训——必须用 grep -c "error TS" 验证）、blocked_reason 结构化（0e1f895）；486 项测试全绿 |
 | 2026-07-31 | 缺口 6 §18 场景实机化：确定性集成测试走真实 Seatbelt 执行器（控制点阻断/批准、失败证据 checkpoint 绑定、返工通过、独立 clone 验证、decide accept 绑 artifact、目标漂移 Codex 侧 repair 任务、重启裁决可验证）；修复 fixture 命令 argv（node --test 需显式文件）；489 项测试全绿，提交 dbd97a4。6 项明确剩余任务全部完成，转入持续深审对比 |
+| 2026-07-31 | 深审后续：A1 resume/retry 显式门禁 + 零残留证据（1b6ac7e）、A3 genesis 公式绑定（ef70ded）、A2 VERSION_DRIFT 漂移迁移 + 命令策略重绑定恢复（27eb45e）、B5 结构化 feedback（b8a690d）、C8 显式 TTL 清理 job（b0b333a）、方案文本修订 v3.1；505 项测试全绿（503 pass + 2 skip）|
