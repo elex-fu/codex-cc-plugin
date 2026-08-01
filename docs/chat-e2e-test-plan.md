@@ -233,6 +233,7 @@
 
 - [x] canonical.mjs 全层复核定谳：深递归键排序（根键 replacer 模式明文禁止，R1-F0-01/06 教训）、非标量/稀疏数组/Symbol 键/非 plain object/孤代理对全部响亮拒绝、域分隔 + frame 版本前缀；canonicalJson→parse→canonicalJson 往返稳定（verifyJournalChain 重推的前提成立）
 - [x] journal payload 的 undefined 通路排查：recordIdempotent 调用点 `?? null` 归一；理论漏网值会在事务内抛错→回滚→响亮失败（fail-closed 方向），不会写入半态
+- [x] 修复浪潮后 live canary 复跑 PASS（证据 docs/evidence/real-claude-canary-2026-08-01-r2.json）：真实 sonnet 5 turns/3 actions/0 malformed/$0.10/78s wall，checkpoint 一致、候选应用+复测通过、源工作区零变化——第七至十五轮全部行为修复（控制点绑定、协作取消、turnCapsFor、全链审计、finish 选取、boot 收窄）实机无回归，boot 恢复新语义经真实服务器启动路径验证
 
 ## 执行日志
 
@@ -268,3 +269,4 @@
 | 2026-08-01 | 深审第十二轮（状态机边集/boot 恢复）：**修复 boot 恢复静默翻转全部非终态任务**——收窄为仅 running→interrupted 且逐条 boot_interrupted journal 落账（blocked 控制点上下文不再被重启抹掉）；§4.1 补三条运行期边 + 收窄注记；517 项测试全绿 |
 | 2026-08-01 | 深审第十三轮（身份/漂移/注册面）：workspace_identity_hash 派生、genesis 公式、detectVersionDrift 三面、工具注册门全部定谳；boot recovery 三处陈旧注释与 §4.1 主文同步收窄语义；517 项测试全绿 |
 | 2026-08-01 | 深审第十四轮（schema 边界/prompt 尺寸）：TaskSpec/Batch/Action 全部字段有界定谳（无 DoS 面）；路径模式拒绝绝对/`..`/控制字符；turn prompt 构成闭式有界（无随历史增长的注入项） |
+| 2026-08-01 | 深审第十五轮（canonical JSON 基岩）：深排序/域分隔/标量拒绝全层定谳，往返稳定；journal undefined 通路 `?? null` 归一；**live canary 复跑 PASS**（real-claude-canary-2026-08-01-r2.json，5 turns/$0.10/0 malformed），第七至十五轮修复实机无回归 |
