@@ -287,6 +287,12 @@
 - [x] process-supervisor.mjs 全文件通读定谳：env 白名单（非名单键丢弃+审计行、显式 null 删除基值）、首因仲裁、超帽即终止+UTF-8 安全截断、detached 进程组 TERM→grace→KILL→close 双观察、EPERM 保守判存活、残留组检测（close 已观察而组仍存活即残留）、raw pgid 防御变体标注 unverified 不作资格证据——与 §8 进程组管理吻合
 - [x] **command-runner 未复用 supervisor 且缺直子进程 KILL 升级——抗 TERM 注册命令可永久挂死 run**：第二十二轮"进程组 TERM→grace→KILL"定谳对直子进程不成立——timeout/abort 只发 SIGTERM，随后无限等 close，grace→KILL 升级仅在 close 之后为残留组存在；`trap '' TERM` 型命令使 run 永不返回（墙钟预算在 turn 边界记账，turn 不结束即不借记；可用性缺口，argv 固定故非模型面安全缺口）。修复：termGroup() 统一 TERM+武装 KILL 升级定时器（2s grace），close 后解除；回归测试（SIGTERM-trapping node 进程，3.5s 内 bounded 返回 timed_out=true；**stash 验证以挂死形式实证**—— buggy 代码 120s 不返回被强杀，挂死本身就是缺陷证明；教训：hang 类缺陷的 stash 验证需 shell 级超时护栏，node --test 的 per-test timeout 救不了永不 resolve 的 await）
 
+### 深审第二十六轮（2026-08-01）：runtime-adapter / task-model / errors 通读（纯分析，零代码变更）
+
+- [x] runtime-adapter.mjs 全文件定谳：一次性密封调用构造（`--tools ''`/空 MCP/disableAllHooks/无 memory/无 git instructions/临时 cwd 用后即焚/进程组监督）与 §2.2"sessions are not state"吻合；截断即 OUTPUT_TOO_LARGE fail-closed（截断 envelope 不可信）；auth stderr 识别、envelope 版本门、extractUsage 空值安全；outputSchema 缺省的 undefined 入 argv 边界会被 spawn 同步抛错兜住（fail-closed，内部 API 不设防）
+- [x] task-model.mjs 全文件定谳：每轮独立密封调用、协议专用系统提示（无工具幻觉）、turnCapsFor 每轮 CLI 上限绑定任务余额（.toFixed(4) 序列化）、ModelTurnError 与 runTask 的 MODEL_INVOCATION_FAILED/可重试集闭环——与 §5.4 吻合
+- [x] errors.mjs 全文件定谳：code→recommended_handler_action 全表双射、retryable 闭集（仅 QUEUE_FULL/QUEUE_TIMEOUT）、detail 字段白名单带类型校验、未知码 fail-closed do_not_retry——与 §13 稳定错误模型吻合
+
 ## 执行日志
 
 | 时间 | 事件 |
@@ -332,3 +338,4 @@
 | 2026-08-01 | 深审第二十三轮（continueTask 全路径 + 控制点可观测性）：七类决策路径定谳；**修复 taskStatus 不暴露控制点描述符——重启后 Codex 无法得知待决内容**（control_point 有界描述符：pending 测试文件/请求 scope，回归测试×2 stash 验证）；523 项测试全绿 |
 | 2026-08-01 | 深审第二十四轮（command-policy/sandbox-backend/runTask 通读）：command-policy 与 §8 逐条吻合、runTask 主体与 §4.3/§4.4/§16 吻合；sandbox-backend 修文档注释虚称 + 误清"冗余"被 bypass 静态守卫当场捕获（守卫有效性反向实证，恢复计算值写法）；523 项测试全绿 |
 | 2026-08-01 | 深审第二十五轮（process-supervisor 通读）：supervisor 全文件定谳；**修复 command-runner 缺直子进程 TERM→grace→KILL 升级——抗 TERM 注册命令永久挂死 run**（第二十二轮定谳的误判面；stash 验证以 120s 挂死形式实证）；524 项测试全绿 |
+| 2026-08-01 | 深审第二十六轮（runtime-adapter/task-model/errors 通读）：三面全文件定谳零缺口——密封调用构造与 §2.2 吻合、截断即 fail-closed、turnCapsFor 余额绑定闭环、错误注册表 code↔action 双射 + retryable 闭集；524 项测试全绿（纯分析轮） |
