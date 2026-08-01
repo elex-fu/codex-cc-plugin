@@ -235,6 +235,11 @@
 - [x] journal payload 的 undefined 通路排查：recordIdempotent 调用点 `?? null` 归一；理论漏网值会在事务内抛错→回滚→响亮失败（fail-closed 方向），不会写入半态
 - [x] 修复浪潮后 live canary 复跑 PASS（证据 docs/evidence/real-claude-canary-2026-08-01-r2.json）：真实 sonnet 5 turns/3 actions/0 malformed/$0.10/78s wall，checkpoint 一致、候选应用+复测通过、源工作区零变化——第七至十五轮全部行为修复（控制点绑定、协作取消、turnCapsFor、全链审计、finish 选取、boot 收窄）实机无回归，boot 恢复新语义经真实服务器启动路径验证
 
+### 深审第十六轮（2026-08-01）：spec 修订路径与 consult 资格门
+
+- [x] request_changes/approve_scope 的 revised_spec 逐闸核对定谳：server 管理字段拒绝 → 全 schema 重验 → 身份/seed 五字段跨修订不可变（task_key/workspace_root/base_revision/profile/seed_patches）→ 保护路径重查 → 与其他活跃任务写域相交重查（TASK_SCOPE_CONFLICT）→ command_ids 对 live 策略重绑定（VERSION_DRIFT command_policy 恢复路径）；Codex 经修订扩宽写域属控制面固有权限（等价于新建更宽任务），非绕控洞
+- [x] capability-gate.mjs 全层复核（R2 run 继承的 consult 门）：TOCTOU 稳定报告读取（O_NOFOLLOW + fstat 前后比对 + 尺寸校验）、symlink/越界拒绝、S0-S2 逐段绑定重推导、stale/未资格化/宿主档案不匹配各自拒绝码、无票据缓存（调用方须即用即评）——R1 审计基件，R2 继承无回归
+
 ## 执行日志
 
 | 时间 | 事件 |
