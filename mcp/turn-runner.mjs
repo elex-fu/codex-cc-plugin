@@ -515,7 +515,7 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
     if (soleActions.length > 0 && batch.actions.length > 1) {
       prompt = injectPrompt({
         turn_error: 'BATCH_REJECTED',
-        message: 'finish, request_scope and apply_patch must each be the sole action of their batch',
+        message: 'finish, request_scope, apply_patch and run_registered_command must each be the sole action of their batch',
         current_checkpoint: current.current_checkpoint,
       });
       continue;

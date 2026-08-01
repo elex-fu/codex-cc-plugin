@@ -315,6 +315,12 @@
 
 - [x] real Claude canary 复跑 **PASS**（证据 docs/evidence/real-claude-canary-2026-08-01-r3.json）：真实 sonnet 7 turns/4 actions/0 malformed/$0.16/130s，候选 patch 独立应用干净、复测通过、源工作区零变化——重放拒绝（19）、search 硬门（20）、补丁回滚（21）、控制点描述符（23）、KILL 升级（25）全部执行语义修复实机无回归
 
+### 深审第三十一轮（2026-08-01）：turn-runner.mjs 端到端通读
+
+- [x] 主循环逐行定谳：loop-top 顺序（abort→协作取消→四维预算→本次轮帽）、模型调用后即记账、await 期间落取消则整轮输出丢弃不执行、malformed 双阈值 3/6、批次重放先于 OCC 短路、sole-action 规则、动作 ID 预检（19 轮修复在案）、批次拒绝带 partial_results+checkpoint_unchanged、命令路径资格门+COMMAND_SCOPE_VIOLATION 终态、补丁控制点先阻断后落 pending、finish 强制覆盖+证据池绑定、提交段 checkpoint 逐动作穿线——与 §5.3/§5.4/§5.5/§7/§8 逐点吻合
+- [x] commitApprovedPatch 逐行定谳：持久批次零信任（重校验/重规划/当前树下重放/当前 checkpoint 提交，漂移 fail-closed）、isTestFile 关闭恰因批准即决议——与 §4.3 批准语义吻合
+- [x] 修一处反馈消息失真：sole-action 拒绝消息漏列 run_registered_command（规则实际覆盖四类，消息只列三类——live trace 证明这类消息是模型自纠的主要依据，失真即误导）
+
 ## 执行日志
 
 | 时间 | 事件 |
@@ -365,3 +371,4 @@
 | 2026-08-01 | 深审第二十八轮（createTask/continueTask 逐行通读）：六决策路径与 §4.3/§4.4 逐点吻合；transitionState 未检返回值疑点证伪（handler 全同步、单事件循环不可交错，非缺陷）；524 项测试全绿（纯分析轮） |
 | 2026-08-01 | 深审第二十九轮（task-protocol schema 通读）：四线形全字段有界定谳、语义校验器与 §5.5/§10 吻合、路径模式边界维持第十四轮定谳；524 项测试全绿（纯分析轮） |
 | 2026-08-01 | 深审第三十轮（live canary 复验）：真实 sonnet 7 turns/4 actions/0 malformed/$0.16，候选应用+复测通过、源工作区零变化（证据 real-claude-canary-2026-08-01-r3.json）——第十九至二十八轮执行语义修复实机无回归 |
+| 2026-08-01 | 深审第三十一轮（turn-runner 端到端通读）：主循环与 commitApprovedPatch 逐行定谳；修 sole-action 拒绝消息漏列 run_registered_command 的反馈失真；524 项测试全绿 |
