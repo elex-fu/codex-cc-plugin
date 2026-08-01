@@ -525,13 +525,20 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
     // (task_id, action_id) is unique for the task's lifetime. Models
     // naturally renumber ids per turn, so a diverging reuse MUST be an
     // action-level rejection fed back as turn context — never a crash
-    // after the batch already executed. Identical id+payload replays are
-    // fine: the commit phase returns the recorded result.
+    // after the batch already executed. Identical id+payload replays of
+    // PURE actions (read/search) are harmless; but a side-effecting
+    // action (run_registered_command, apply_patch) replayed identically
+    // would re-execute before the commit phase could return the recorded
+    // result — running the same command twice. The batch-level replay
+    // path above already covers genuine whole-batch retries, so any
+    // side-effecting id reuse is rejected here.
     /** @type {string | null} */
     let conflictingActionId = null;
     for (const action of batch.actions) {
       const existing = ledger.getAction(taskId, /** @type {string} */ (action.action_id));
-      if (existing !== null && existing.request_hash !== hashDomain(DOMAIN_TURN_BATCH_REQUEST, action)) {
+      if (existing === null) continue;
+      const diverged = existing.request_hash !== hashDomain(DOMAIN_TURN_BATCH_REQUEST, action);
+      if (diverged || action.type === 'run_registered_command' || action.type === 'apply_patch') {
         conflictingActionId = /** @type {string} */ (action.action_id);
         break;
       }
@@ -539,7 +546,7 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
     if (conflictingActionId !== null) {
       prompt = injectPrompt({
         turn_error: 'ACTION_CONFLICT',
-        message: `action_id ${conflictingActionId} was already used in this task with a different payload; issue a fresh action_id unique across the whole task`,
+        message: `action_id ${conflictingActionId} was already used in this task; issue a fresh action_id unique across the whole task (re-issuing a side-effecting action would execute it again)`,
         current_checkpoint: current.current_checkpoint,
       });
       continue;

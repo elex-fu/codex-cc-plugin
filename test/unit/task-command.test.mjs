@@ -264,6 +264,54 @@ test('command wall time debits the task wall budget (plan §4.2)', skip, async (
   ctx.ledger.close();
 });
 
+test('an identically replayed command action is rejected, never re-executed (plan §5.1)', skip, async () => {
+  const repo = makeRepo({ 'write-report': REPORT_COMMAND });
+  const ctx = makeContext();
+  const created = ctx.handlers.createTask(specFor(repo));
+  const taskId = /** @type {string} */ (created.body.task_id);
+  ctx.ledger.transitionState(taskId, { to: 'running', from: ['created'] });
+
+  let executions = 0;
+  const countingExecutor = async (inv) => {
+    executions += 1;
+    return runRegisteredCommand(inv);
+  };
+  const commandBatch = (batchId) => JSON.stringify({
+    schema_version: 1,
+    task_id: taskId,
+    batch_id: batchId,
+    expected_checkpoint: ctx.ledger.getTask(taskId).current_checkpoint,
+    actions: [{
+      schema_version: 1,
+      task_id: taskId,
+      // The SAME action_id + payload in a fresh batch: a verbatim re-issue.
+      action_id: 'act_dupcmd0001',
+      reason: 'test',
+      type: 'run_registered_command',
+      arguments: { command_id: 'write-report' },
+    }],
+  });
+  const model = scriptedModel([
+    () => commandBatch('bat_dupcmd0001a'),
+    () => commandBatch('bat_dupcmd0001b'), // identical action replay
+    () => batchOf(taskId, ctx.ledger.getTask(taskId).current_checkpoint, 'f', [finishAction(evidenceHash(ctx.ledger, taskId))]),
+  ]);
+  const outcome = await runTurnLoop({
+    ledger: ctx.ledger,
+    task: /** @type {Record<string, any>} */ (ctx.ledger.getTask(taskId)),
+    cloneDir: join(ctx.stateRoot, 'tasks', taskId, 'clone'),
+    invokeModel: model,
+    commandExecutor: countingExecutor,
+  });
+  assert.equal(outcome.outcome, 'awaiting_review', JSON.stringify(outcome.detail));
+  assert.equal(executions, 1, 'a replayed command action must never run twice');
+
+  // The replay turn was fed back as an ACTION_CONFLICT rejection.
+  const trace = readFileSync(join(ctx.stateRoot, 'tasks', taskId, 'artifacts', 'turn-trace.jsonl'), 'utf8');
+  assert.match(trace, /ACTION_CONFLICT/);
+  ctx.ledger.close();
+});
+
 test('unregistered command and disabled backend both fail closed without side effects', skip, async () => {
   const repo = makeRepo({ 'write-report': REPORT_COMMAND });
   const ctx = makeContext();

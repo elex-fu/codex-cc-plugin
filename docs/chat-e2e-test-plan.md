@@ -251,6 +251,11 @@
 - [x] renderCumulativePatch 边界情形：git add -A 收编未跟踪文件、--full-index/quotepath=false 输出确定性；命令 writable_paths 产出的二进制文件在候选补丁中退化为 "Binary files differ" 占位——git apply 在 Codex 侧响亮失败（fail-closed，无静默损坏），文本产出不受影响
 - [x] **real Codex trace 复跑 PASS**（证据 docs/evidence/real-codex-trace-2026-08-01.json，codex-cli 0.146.0-alpha.3.1）：真实 Codex 自主完成全旅程（create→run→result→新 clone 应用→复测），任务 awaiting_review、checkpoint 一致、**journal_chain 全链 13 条目实机验证通过**、源工作区零变化——第七至十八轮全部修复在真实控制面下端到端无回归
 
+### 深审第十九轮（2026-08-01）：修复面回归审查（批次/动作重放语义）
+
+- [x] 批次级重放短路核实：相同 batch_id+payload 在执行前判重、原样返回已录结果（先于 STALE_CHECKPOINT 判定——真实重试带旧 checkpoint 不死循环）——§5.3 吻合
+- [x] **副作用动作的逐条同 payload 重放会真实重执行**：预检只拒分歧复用，相同 action_id+payload 的 run_registered_command 在新批次中会先执行（命令跑两遍）commit 阶段才判 replayed；apply_patch 靠 zero-fuzz 上下文失配自防御但语义不明。修复：副作用动作（run_registered_command/apply_patch）的任何 ID 复用执行前拒绝（ACTION_CONFLICT 反馈换新 ID），纯动作（read/search）保留重放宽容；finish/request_scope 天然幂等不受影响；回归测试（执行计数=1 + trace 含 ACTION_CONFLICT，stash 验证可捕获）；§5.1 补 v3.1 细化注记
+
 ## 执行日志
 
 | 时间 | 事件 |
@@ -289,3 +294,4 @@
 | 2026-08-01 | 深审第十六轮（修订路径/资格门）：revised_spec 五闸（server 字段拒绝/全 schema 重验/身份五字段不可变/保护路径/写域相交）+ 命令重绑定定谳；capability-gate TOCTOU 稳定读取与逐段绑定复核无回归 |
 | 2026-08-01 | 深审第十七轮（turn 循环重读）：**修复命令执行时间逃墙钟预算（b389256，duration_ms 与模型时间同账借记，回归测试 stash 验证）**；turn 循环主体与 §5.3-5.5 逐点吻合；518 项测试全绿 |
 | 2026-08-01 | 深审第十八轮（隔离工作区/实机总验收）：task-workspace 与候选补丁渲染定谳；**real Codex trace 复跑 PASS**（real-codex-trace-2026-08-01.json）——真实 Codex 全旅程、journal_chain 13 条目全链实机验证、源工作区零变化，第七至十八轮修复端到端无回归 |
+| 2026-08-01 | 深审第十九轮（修复面回归审查）：**修复副作用命令动作同 payload 重放双执行**（执行前拒绝 ID 复用，§5.1 补纯度区分注记；回归测试 stash 验证）；批次级重放短路核实吻合；519 项测试全绿 |

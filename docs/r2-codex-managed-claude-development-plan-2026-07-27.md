@@ -391,6 +391,13 @@ Claude 仍不获得原生工具。每一轮只输出一个 `TurnOutputV1`。普�
 - `expected_checkpoint` 不匹配返回 `STALE_CHECKPOINT`。
 - Bridge 只有在动作结果和 journal 同步落盘后才推进 checkpoint。
 
+（v3.1 细化：相同 ID+payload 的"返回原结果"按动作纯度区分——纯动作
+（read/search）重放可重执行，无副作用；副作用动作
+（run_registered_command、apply_patch）的逐条重放在执行前拒绝
+（ACTION_CONFLICT turn 反馈），否则命令会在 commit 阶段判重之前真实
+运行第二次。整批重试由批次级重放路径（相同 batch_id+payload 原样
+返回已录结果）覆盖，不经过逐条执行。）
+
 ### 5.2 Checkpoint 定义
 
 checkpoint 同时用作并发控制令牌和证据锚点，必须精确定义，不允许依赖全树重算。
