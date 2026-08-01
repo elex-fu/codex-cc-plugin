@@ -311,6 +311,10 @@
 - [x] 语义校验器定谳：depends_on 去重+自环拒绝（跨任务环属 Codex DAG 职责 §10）、command_ids 仅 patch_test、seed 仅补丁档、criterion id 唯一、read 行窗有序、finish 覆盖必须引 artifact_hash 或 evidence_hash（§5.5）；未知 action 类型无验证器即 fail-closed；TASK_PROTOCOL_SCHEMA_HASH 绑定协议身份（§16）
 - [x] 路径模式复核：RELATIVE/GLOB 拒绝绝对/`..`/控制字符（`\x7f` 无害）；反斜杠在 macOS 非分隔符不构成逃逸——第十四轮边界定谳维持
 
+### 深审第三十轮（2026-08-01）：live canary 实机复验（第十九至二十八轮修复的总验收）
+
+- [x] real Claude canary 复跑 **PASS**（证据 docs/evidence/real-claude-canary-2026-08-01-r3.json）：真实 sonnet 7 turns/4 actions/0 malformed/$0.16/130s，候选 patch 独立应用干净、复测通过、源工作区零变化——重放拒绝（19）、search 硬门（20）、补丁回滚（21）、控制点描述符（23）、KILL 升级（25）全部执行语义修复实机无回归
+
 ## 执行日志
 
 | 时间 | 事件 |
@@ -360,3 +364,4 @@
 | 2026-08-01 | 深审第二十七轮（server.mjs 通读）：启动配置/请求管线/生命周期三面定谳零缺口——secret 扫描先于 capsule、资格门动态工具暴露、创建/运行分离语义、INTERNAL_ERROR 双通道落盘、取消与关闭路径闭环；524 项测试全绿（纯分析轮） |
 | 2026-08-01 | 深审第二十八轮（createTask/continueTask 逐行通读）：六决策路径与 §4.3/§4.4 逐点吻合；transitionState 未检返回值疑点证伪（handler 全同步、单事件循环不可交错，非缺陷）；524 项测试全绿（纯分析轮） |
 | 2026-08-01 | 深审第二十九轮（task-protocol schema 通读）：四线形全字段有界定谳、语义校验器与 §5.5/§10 吻合、路径模式边界维持第十四轮定谳；524 项测试全绿（纯分析轮） |
+| 2026-08-01 | 深审第三十轮（live canary 复验）：真实 sonnet 7 turns/4 actions/0 malformed/$0.16，候选应用+复测通过、源工作区零变化（证据 real-claude-canary-2026-08-01-r3.json）——第十九至二十八轮执行语义修复实机无回归 |
