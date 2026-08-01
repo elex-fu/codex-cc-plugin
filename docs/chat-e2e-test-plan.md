@@ -245,6 +245,11 @@
 - [x] **命令执行时间不计入 max_wall_time_ms**：wall 预算原只累计模型 duration_ms，patch_test 任务的命令执行（单命令可达其定义 timeout）在 loop-top 检查间完全逃账——命令密集型任务可超墙钟预算数倍而不触发 BUDGET_EXHAUSTED。修复：命令证据 duration_ms 与模型时间同账借记，下一个 loop-top 即阻断；回归测试（120s 假命令 vs 60s 墙预算 → blocked，stash 验证可捕获）
 - [x] turn 循环主体逐行复核（接第八轮取消修复后首次全读）：无状态 brief 每轮重携（objective/AC/contract）、ACTION_CONFLICT 转 turn 反馈、批次整拒不留痕 + 部分结果回注、pending-patch 控制点先于任何字节写入、候选补丁累积渲染与 manifest 重哈希同事务——与 §5.3-5.5 逐点吻合
 
+### 深审第十八轮（2026-08-01）：隔离工作区与候选补丁渲染
+
+- [x] task-workspace.mjs 全文件定谳：--no-local 对象库隔离、detach 精确 base、submodule/LFS/symlink/特殊文件硬拒绝（dirent+lstat 双判）、seed 链快照前零模糊应用（hash 绑定即授权）、merkle 快照一次计算——§6 逐步吻合
+- [x] renderCumulativePatch 边界情形：git add -A 收编未跟踪文件、--full-index/quotepath=false 输出确定性；命令 writable_paths 产出的二进制文件在候选补丁中退化为 "Binary files differ" 占位——git apply 在 Codex 侧响亮失败（fail-closed，无静默损坏），文本产出不受影响
+
 ## 执行日志
 
 | 时间 | 事件 |
