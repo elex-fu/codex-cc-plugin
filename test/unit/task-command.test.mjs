@@ -203,6 +203,67 @@ test('patch_test turn loop executes a registered command and binds the evidence'
   ctx.ledger.close();
 });
 
+test('command wall time debits the task wall budget (plan §4.2)', skip, async () => {
+  const repo = makeRepo({ 'write-report': REPORT_COMMAND });
+  const ctx = makeContext();
+  const created = ctx.handlers.createTask(specFor(repo, {
+    budgets: {
+      max_turns: 10,
+      max_actions: 50,
+      max_wall_time_ms: 60_000,
+      max_cost_usd: 1,
+      max_changed_files: 8,
+      max_patch_bytes: 262_144,
+    },
+  }));
+  const taskId = /** @type {string} */ (created.body.task_id);
+  ctx.ledger.transitionState(taskId, { to: 'running', from: ['created'] });
+
+  // A fake executor reporting 120s of wall time against a 60s wall budget:
+  // the debit must land with the command evidence, and the NEXT loop-top
+  // check must block instead of burning another model turn.
+  const fakeExecutor = async () => ({
+    evidence: {
+      command_id: 'write-report',
+      input_checkpoint_hash: 'sha256:' + '0'.repeat(64),
+      resulting_checkpoint_hash: null,
+      command_definition_hash: 'sha256:' + '1'.repeat(64),
+      environment_hash: 'sha256:' + '2'.repeat(64),
+      exit_code: 0,
+      timed_out: false,
+      duration_ms: 120_000,
+      stdout_hash: 'sha256:' + '3'.repeat(64),
+      stderr_hash: 'sha256:' + '4'.repeat(64),
+      truncated: false,
+      stdout_truncated: false,
+      stderr_truncated: false,
+      residual_processes: 0,
+      sandbox_backend: null,
+    },
+    stdout: '',
+    stderr: '',
+    scopeDiff: { changed: [], created: [], deleted: [] },
+  });
+  const model = scriptedModel([
+    () => batchOf(taskId, ctx.ledger.getTask(taskId).current_checkpoint, 'c', [commandAction('write-report')]),
+    () => batchOf(taskId, ctx.ledger.getTask(taskId).current_checkpoint, 'f', [finishAction(evidenceHash(ctx.ledger, taskId))]),
+  ]);
+  const outcome = await runTurnLoop({
+    ledger: ctx.ledger,
+    task: /** @type {Record<string, any>} */ (ctx.ledger.getTask(taskId)),
+    cloneDir: join(ctx.stateRoot, 'tasks', taskId, 'clone'),
+    invokeModel: model,
+    commandExecutor: fakeExecutor,
+  });
+  assert.equal(outcome.outcome, 'blocked', JSON.stringify(outcome.detail));
+  assert.equal(outcome.detail.blocked_reason, 'BUDGET_EXHAUSTED');
+  assert.equal(outcome.detail.budget, 'max_wall_time_ms');
+  const budgetUsed = JSON.parse(/** @type {string} */ (ctx.ledger.getTask(taskId).budget_used));
+  assert.ok(budgetUsed.wall_time_ms >= 120_000, `command wall time must debit the budget: ${JSON.stringify(budgetUsed)}`);
+  assert.equal(ctx.ledger.getTask(taskId).state, 'blocked');
+  ctx.ledger.close();
+});
+
 test('unregistered command and disabled backend both fail closed without side effects', skip, async () => {
   const repo = makeRepo({ 'write-report': REPORT_COMMAND });
   const ctx = makeContext();

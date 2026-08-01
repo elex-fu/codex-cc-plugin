@@ -292,6 +292,12 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
       inputCheckpointHash: /** @type {string} */ (/** @type {Record<string, any>} */ (ledger.getTask(taskId)).current_checkpoint),
       signal,
     });
+    // Command wall time debits the task budget exactly like model time
+    // (plan §4.2): max_wall_time_ms covers the whole task, and the
+    // loop-top check can only fire between turns — without this debit a
+    // command-heavy task would outrun its wall budget undetected.
+    const commandWallMs = Number(executed.evidence?.duration_ms ?? 0);
+    if (commandWallMs > 0) persistBudget({ wall_time_ms: budget.wall_time_ms + commandWallMs });
     for (const path of executed.scopeDiff.deleted) delete changedManifest[path];
     rehashIntoManifest([...executed.scopeDiff.changed, ...executed.scopeDiff.created]);
     const manifestHash = commitManifest();

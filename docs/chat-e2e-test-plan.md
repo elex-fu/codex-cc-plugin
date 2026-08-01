@@ -240,6 +240,11 @@
 - [x] request_changes/approve_scope 的 revised_spec 逐闸核对定谳：server 管理字段拒绝 → 全 schema 重验 → 身份/seed 五字段跨修订不可变（task_key/workspace_root/base_revision/profile/seed_patches）→ 保护路径重查 → 与其他活跃任务写域相交重查（TASK_SCOPE_CONFLICT）→ command_ids 对 live 策略重绑定（VERSION_DRIFT command_policy 恢复路径）；Codex 经修订扩宽写域属控制面固有权限（等价于新建更宽任务），非绕控洞
 - [x] capability-gate.mjs 全层复核（R2 run 继承的 consult 门）：TOCTOU 稳定报告读取（O_NOFOLLOW + fstat 前后比对 + 尺寸校验）、symlink/越界拒绝、S0-S2 逐段绑定重推导、stale/未资格化/宿主档案不匹配各自拒绝码、无票据缓存（调用方须即用即评）——R1 审计基件，R2 继承无回归
 
+### 深审第十七轮（2026-08-01）：turn 循环逐行重读与墙钟预算缺口
+
+- [x] **命令执行时间不计入 max_wall_time_ms**：wall 预算原只累计模型 duration_ms，patch_test 任务的命令执行（单命令可达其定义 timeout）在 loop-top 检查间完全逃账——命令密集型任务可超墙钟预算数倍而不触发 BUDGET_EXHAUSTED。修复：命令证据 duration_ms 与模型时间同账借记，下一个 loop-top 即阻断；回归测试（120s 假命令 vs 60s 墙预算 → blocked，stash 验证可捕获）
+- [x] turn 循环主体逐行复核（接第八轮取消修复后首次全读）：无状态 brief 每轮重携（objective/AC/contract）、ACTION_CONFLICT 转 turn 反馈、批次整拒不留痕 + 部分结果回注、pending-patch 控制点先于任何字节写入、候选补丁累积渲染与 manifest 重哈希同事务——与 §5.3-5.5 逐点吻合
+
 ## 执行日志
 
 | 时间 | 事件 |
