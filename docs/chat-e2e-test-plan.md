@@ -249,6 +249,7 @@
 
 - [x] task-workspace.mjs 全文件定谳：--no-local 对象库隔离、detach 精确 base、submodule/LFS/symlink/特殊文件硬拒绝（dirent+lstat 双判）、seed 链快照前零模糊应用（hash 绑定即授权）、merkle 快照一次计算——§6 逐步吻合
 - [x] renderCumulativePatch 边界情形：git add -A 收编未跟踪文件、--full-index/quotepath=false 输出确定性；命令 writable_paths 产出的二进制文件在候选补丁中退化为 "Binary files differ" 占位——git apply 在 Codex 侧响亮失败（fail-closed，无静默损坏），文本产出不受影响
+- [x] **real Codex trace 复跑 PASS**（证据 docs/evidence/real-codex-trace-2026-08-01.json，codex-cli 0.146.0-alpha.3.1）：真实 Codex 自主完成全旅程（create→run→result→新 clone 应用→复测），任务 awaiting_review、checkpoint 一致、**journal_chain 全链 13 条目实机验证通过**、源工作区零变化——第七至十八轮全部修复在真实控制面下端到端无回归
 
 ## 执行日志
 
@@ -287,3 +288,4 @@
 | 2026-08-01 | 深审第十五轮（canonical JSON 基岩）：深排序/域分隔/标量拒绝全层定谳，往返稳定；journal undefined 通路 `?? null` 归一；**live canary 复跑 PASS**（real-claude-canary-2026-08-01-r2.json，5 turns/$0.10/0 malformed），第七至十五轮修复实机无回归 |
 | 2026-08-01 | 深审第十六轮（修订路径/资格门）：revised_spec 五闸（server 字段拒绝/全 schema 重验/身份五字段不可变/保护路径/写域相交）+ 命令重绑定定谳；capability-gate TOCTOU 稳定读取与逐段绑定复核无回归 |
 | 2026-08-01 | 深审第十七轮（turn 循环重读）：**修复命令执行时间逃墙钟预算（b389256，duration_ms 与模型时间同账借记，回归测试 stash 验证）**；turn 循环主体与 §5.3-5.5 逐点吻合；518 项测试全绿 |
+| 2026-08-01 | 深审第十八轮（隔离工作区/实机总验收）：task-workspace 与候选补丁渲染定谳；**real Codex trace 复跑 PASS**（real-codex-trace-2026-08-01.json）——真实 Codex 全旅程、journal_chain 13 条目全链实机验证、源工作区零变化，第七至十八轮修复端到端无回归 |

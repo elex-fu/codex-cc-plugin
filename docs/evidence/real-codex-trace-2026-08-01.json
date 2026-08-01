@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "kind": "real_codex_trace",
+  "started_at": "2026-08-01T00:24:02.670Z",
+  "finished_at": "2026-08-01T00:29:27.801Z",
+  "codex_version": "codex-cli 0.146.0-alpha.3.1",
+  "model": "codex-default",
+  "qualification": {
+    "published": true,
+    "model_invocations": 2
+  },
+  "task_id": "task_ea05520001e74a0b816103437981b042",
+  "task_key": "codex-trace-1785543860720",
+  "ledger_state": "awaiting_review",
+  "checkpoint_consistent": true,
+  "journal_chain": {
+    "valid": true,
+    "entries": 13
+  },
+  "codex_side": {
+    "applied_cleanly": true,
+    "retest_passed": true,
+    "source_untouched": true
+  },
+  "codex_last_message": "{\"task_id\":\"task_ea05520001e74a0b816103437981b042\",\"run_outcome\":\"awaiting_review\",\"applied\":true,\"retest_passed\":true}",
+  "trace_root": "/var/folders/w0/qd85jr9j09130_t65s7q48700000gn/T/r2-codex-trace-UdSTsO"
+}
