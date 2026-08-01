@@ -611,6 +611,13 @@ Bridge 在 TaskSpec 校验时硬编码拒绝以下路径出现在 `allowed_paths
 - 命令执行绑定
   `input_checkpoint_hash + command_definition_hash + environment_hash`。
 
+（v3.1 注记：侦探式写域 diff 的树哈希排除 `.git/`——sandbox 合格档
+（patch_test 强制）以 Seatbelt 预防层挡掉 `.git` 写入；仅当策略显式
+声明全 clone 可写（`writable_paths: ["**"]`）时 `.git` 可写且不被
+diff 侦测。该残余风险由 Codex 侧策略审查承担：全 clone 可写命令
+（如 git 工具链）应以策略评审确认其不会篡改 `.git/info/exclude`
+等影响 Bridge 后续 git 渲染的路径。）
+
 测试证据：
 
 ```json

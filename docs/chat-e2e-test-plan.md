@@ -266,6 +266,11 @@
 - [x] **phase 3 写期失败只回滚已存在文件的备份，新建文件残留**：writes 顺序由补丁给出（模型可控）——先建文件 A 成功、后续写失败（如父路径是既有文件导致 mkdir 抛错）时 catch 仅恢复 backups，A 残留于 clone；manifest 无记录，但被拒补丁的内容会经下一次成功补丁的 `git add -A` 折进 candidate.patch——违反 §7 step 8"失败补丁不留树变更"。修复：按写入时存在性追踪 created（含 rename 目标——其 existed 标记指源文件，旧逻辑同样漏）统一 rm 回滚；回归测试（制造 phase-3 中段失败断言零残留，stash 验证可捕获）
 - [x] 解析器/零模糊应用其余路径复核：rename 双头一致性与双路径授权、hunk 计数校验、-0,0 新文件边界、`\ No newline` 归一化（桥自身写文件故 candidate 一致）、.json 后像语法检查、重复目标拒绝——与 §5/§7 吻合
 
+### 深审第二十二轮（2026-08-01）：command-runner 全文件通读
+
+- [x] 执行器主体复核吻合：固定 PATH 解析、cwd 限 clone 内、任务私有 HOME + 环境白名单 hash、进程组 TERM→grace→KILL 残留计数（存活即报绝不隐藏）、abort/超时的范围违规优先判定（更重证据先行）、stdout 超帽丢弃不积内存、每命令全树前后哈希（20 万文件上限 fail-closed）
+- [x] 残余风险立档（非缺口）：侦探式树哈希排除 `.git/`——Seatbelt 预防层（patch_test 强制合格档）挡 `.git` 写入；仅 `writable_paths:["**"]` 时 `.git` 可写且不可侦测（如 `.git/info/exclude` 可影响后续 git add -A 渲染）。威胁链需 Codex 注册命令本身作恶/失察，属控制面策略评审职责；§8 补 v3.1 注记明示该盲点的归属
+
 ## 执行日志
 
 | 时间 | 事件 |
