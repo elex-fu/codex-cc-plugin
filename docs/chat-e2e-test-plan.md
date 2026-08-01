@@ -256,6 +256,11 @@
 - [x] 批次级重放短路核实：相同 batch_id+payload 在执行前判重、原样返回已录结果（先于 STALE_CHECKPOINT 判定——真实重试带旧 checkpoint 不死循环）——§5.3 吻合
 - [x] **副作用动作的逐条同 payload 重放会真实重执行**：预检只拒分歧复用，相同 action_id+payload 的 run_registered_command 在新批次中会先执行（命令跑两遍）commit 阶段才判 replayed；apply_patch 靠 zero-fuzz 上下文失配自防御但语义不明。修复：副作用动作（run_registered_command/apply_patch）的任何 ID 复用执行前拒绝（ACTION_CONFLICT 反馈换新 ID），纯动作（read/search）保留重放宽容；finish/request_scope 天然幂等不受影响；回归测试（执行计数=1 + trace 含 ACTION_CONFLICT，stash 验证可捕获）；§5.1 补 v3.1 细化注记
 
+### 深审第二十轮（2026-08-01）：action-gate 全文件通读——search 授权旁路
+
+- [x] **search 每文件授权用模型自选 scopeGlobs 而非 read_paths——读面可扩权**：子集预检 literalPrefix 为空前缀的授权 glob（如 `*.ts`、`**/*.md`）会放行任意请求 scope；随后逐文件判定 `isPathAuthorized(rel, scopeGlobs)` 用的是模型自选 glob——read_paths=['*.ts']（意图仅根级 ts）下模型可 paths:['src/**'] 读遍 src。**这是第七轮"逐文件授权在真实路径上执行故无洞"定谳的漏网**：`..` glob 维度正确，但 scopeGlobs 替代 read_paths 的维度未查。修复：逐文件判定追加 read_paths 硬门（子集检查降级为纵深），回归测试（src/** 下 0 命中 + 授权文件仍可达，stash 验证可捕获）
+- [x] ReDoS 护栏补强：量化交替组 `(a|aa)+` 指数回溯（gate 同步运行于 bridge 事件循环，挂起即全插件停滞）——与嵌套量化组同级拒绝；read/search 其余边界（read 窗口截断旗标、search 尺寸/二进制/结果上限、.git 跳过）复核吻合
+
 ## 执行日志
 
 | 时间 | 事件 |
@@ -295,3 +300,4 @@
 | 2026-08-01 | 深审第十七轮（turn 循环重读）：**修复命令执行时间逃墙钟预算（b389256，duration_ms 与模型时间同账借记，回归测试 stash 验证）**；turn 循环主体与 §5.3-5.5 逐点吻合；518 项测试全绿 |
 | 2026-08-01 | 深审第十八轮（隔离工作区/实机总验收）：task-workspace 与候选补丁渲染定谳；**real Codex trace 复跑 PASS**（real-codex-trace-2026-08-01.json）——真实 Codex 全旅程、journal_chain 13 条目全链实机验证、源工作区零变化，第七至十八轮修复端到端无回归 |
 | 2026-08-01 | 深审第十九轮（修复面回归审查）：**修复副作用命令动作同 payload 重放双执行**（执行前拒绝 ID 复用，§5.1 补纯度区分注记；回归测试 stash 验证）；批次级重放短路核实吻合；519 项测试全绿 |
+| 2026-08-01 | 深审第二十轮（action-gate 通读）：**修复 search 授权旁路——逐文件判定误用模型自选 scopeGlobs，空字面前缀 read_paths（如 '*.ts'）下读面可任意扩权**（第七轮定谳的漏网维度）；ReDoS 护栏补量化交替组拒绝；520 项测试全绿 |

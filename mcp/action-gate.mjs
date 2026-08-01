@@ -124,11 +124,18 @@ function normalizeRelativePath(value) {
 /**
  * Catastrophic-backtracking guard for the restricted regex mode: nested
  * quantified groups are the classic ReDoS shape and are rejected outright.
+ * Quantified ALTERNATION groups ((a|aa)+) backtrack exponentially too and
+ * get the same treatment — the gate runs synchronously on the bridge's
+ * event loop, so a hung regex stalls the whole plugin; conservative
+ * rejection is the fail-closed direction.
  * @param {string} pattern @returns {RegExp}
  */
 function compileRestrictedRegExp(pattern) {
   if (/\([^)]*[+*][^)]*\)[+*{]/.test(pattern) || /(\.\*)[+*]/.test(pattern)) {
     throw new ActionRejection('REGEX_UNSAFE', 'regex contains nested quantifiers');
+  }
+  if (/\([^)]*\|[^)]*\)[+*{]/.test(pattern)) {
+    throw new ActionRejection('REGEX_UNSAFE', 'regex contains a quantified alternation group');
   }
   try {
     return new RegExp(pattern);
@@ -214,6 +221,13 @@ export function executeSearch(cloneDir, readPaths, args) {
         continue;
       }
       if (!entry.isFile() || !isPathAuthorized(rel, scopeGlobs)) continue;
+      // The subset check above is only a conservative pre-filter (an
+      // authorized glob with an empty literal prefix, e.g. "*.ts" or
+      // "**/*.md", passes ANY candidate scope). The authoritative gate is
+      // per-file: every candidate must match the task's read_paths
+      // themselves, or a model-chosen scope would silently widen the read
+      // surface beyond them.
+      if (!isPathAuthorized(rel, readPaths)) continue;
       const absolute = join(dir, entry.name);
       if (lstatSync(absolute).size > ACTION_GATE_LIMITS.MAX_SEARCH_FILE_BYTES) continue;
       const content = readFileSync(absolute, 'utf8');

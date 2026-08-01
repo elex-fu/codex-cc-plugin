@@ -111,6 +111,20 @@ test('search regex mode and ReDoS guard', () => {
     },
   });
   assert.equal(unsafe.ok === false && unsafe.rejection.code, 'REGEX_UNSAFE');
+
+  // Quantified alternation backtracks exponentially too (the gate runs
+  // synchronously on the bridge event loop — a hung regex stalls everything).
+  const alternation = executeGatedAction({
+    cloneDir: clone,
+    readPaths: READ_PATHS,
+    action: {
+      ...readAction({ path: 'x' }),
+      type: 'search',
+      action_id: `act_${'r'.repeat(8)}`,
+      arguments: { query: '(a|aa)+$', is_regex: true },
+    },
+  });
+  assert.equal(alternation.ok === false && alternation.rejection.code, 'REGEX_UNSAFE');
 });
 
 test('search scope widening is rejected; scope narrowing is allowed', () => {
@@ -129,6 +143,19 @@ test('search scope widening is rejected; scope narrowing is allowed', () => {
     },
   });
   assert.equal(widened.ok === false && widened.rejection.code, 'PATH_NOT_AUTHORIZED');
+});
+
+test('search per-file gate binds read_paths even when the subset pre-filter passes (empty literal prefix)', () => {
+  const clone = makeClone();
+  // read_paths whose literal prefix is empty: the subset pre-filter passes
+  // ANY requested scope, so per-file authorization against read_paths is
+  // the only thing standing between the model and a widened read surface.
+  const rootOnly = executeSearch(clone, ['*.ts'], { query: 'secret', paths: ['src/**'] });
+  assert.equal(rootOnly.results.length, 0, 'model-chosen scope must not widen beyond read_paths');
+  // The authorized file itself is still reachable through the scope.
+  writeFileSync(join(clone, 'root.ts'), 'const secret = "root-level";\n');
+  const authorized = executeSearch(clone, ['*.ts'], { query: 'secret', paths: ['**'] });
+  assert.deepEqual(authorized.results.map((r) => r.path), ['root.ts']);
 });
 
 test('search max_results truncates deterministically', () => {
