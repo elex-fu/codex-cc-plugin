@@ -311,12 +311,17 @@ export function applyPatchTransaction({ cloneDir, files, authorizePath, isTestFi
   mkdirSync(tmpRoot, { recursive: true });
   /** @type {Array<{backup:string, target:string}>} */
   const backups = [];
+  /** Targets this transaction CREATED — rolled back (removed) on failure,
+   * or a rejected patch would leave residue the manifest never recorded
+   * (plan §7 step 8: a failed patch leaves no tree change). @type {string[]} */
+  const created = [];
   const tag = `${process.pid}-${writes.length}`;
   try {
     writes.forEach((write, index) => {
       const target = join(cloneDir, write.path);
       const backup = join(tmpRoot, `backup-${tag}-${index}`);
-      if (write.existed && existsSync(target)) {
+      const targetExistedBefore = existsSync(target);
+      if (write.existed && targetExistedBefore) {
         copyFileSync(target, backup);
         backups.push({ backup, target });
       }
@@ -327,9 +332,13 @@ export function applyPatchTransaction({ cloneDir, files, authorizePath, isTestFi
         mkdirSync(resolve(target, '..'), { recursive: true });
         writeFileSync(staged, write.content, 'utf8');
         renameSync(staged, target);
+        if (!targetExistedBefore) created.push(target);
       }
     });
   } catch (error) {
+    for (const target of created) {
+      try { rmSync(target, { force: true }); } catch { /* best-effort rollback */ }
+    }
     for (const { backup, target } of backups) {
       try { copyFileSync(backup, target); } catch { /* best-effort rollback */ }
     }

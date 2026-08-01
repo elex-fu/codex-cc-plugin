@@ -165,6 +165,35 @@ test('multi-file patch is atomic: a late mismatch rolls back every earlier file'
   assert.equal(readFileSync(join(clone, 'src/a.ts'), 'utf8'), 'ONE\ntwo\nthree\nfour\n');
 });
 
+test('a mid-write failure also removes files this transaction created (plan §7 step 8)', () => {
+  const clone = makeClone();
+  // 'src/blocker' is a FILE, so the second new-file write fails in phase 3
+  // (mkdir of the parent) — AFTER the first new file was already created.
+  writeFileSync(join(clone, 'src/blocker'), 'not a directory\n');
+  const files = parseUnifiedDiff([
+    'diff --git a/src/newfile.ts b/src/newfile.ts',
+    'new file mode 100644',
+    '--- /dev/null',
+    '+++ b/src/newfile.ts',
+    '@@ -0,0 +1,1 @@',
+    '+created first',
+    'diff --git a/src/blocker/y.ts b/src/blocker/y.ts',
+    'new file mode 100644',
+    '--- /dev/null',
+    '+++ b/src/blocker/y.ts',
+    '@@ -0,0 +1,1 @@',
+    '+fails here',
+    '',
+  ].join('\n'));
+  assert.throws(
+    () => applyPatchTransaction({ cloneDir: clone, files, authorizePath: allowAll }),
+    (e) => e instanceof PatchRejection && e.code === 'PATCH_CONTEXT_MISMATCH',
+  );
+  // A rejected patch leaves no tree change: the created file must be gone,
+  // not silently folded into the NEXT candidate patch by git add -A.
+  assert.equal(existsSync(join(clone, 'src/newfile.ts')), false, 'created-file residue survived the rollback');
+});
+
 test('new-file create/delete/rename paths and post-image JSON check', () => {
   const clone = makeClone();
   const create = parseUnifiedDiff([

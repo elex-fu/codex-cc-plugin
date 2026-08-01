@@ -261,6 +261,11 @@
 - [x] **search 每文件授权用模型自选 scopeGlobs 而非 read_paths——读面可扩权**：子集预检 literalPrefix 为空前缀的授权 glob（如 `*.ts`、`**/*.md`）会放行任意请求 scope；随后逐文件判定 `isPathAuthorized(rel, scopeGlobs)` 用的是模型自选 glob——read_paths=['*.ts']（意图仅根级 ts）下模型可 paths:['src/**'] 读遍 src。**这是第七轮"逐文件授权在真实路径上执行故无洞"定谳的漏网**：`..` glob 维度正确，但 scopeGlobs 替代 read_paths 的维度未查。修复：逐文件判定追加 read_paths 硬门（子集检查降级为纵深），回归测试（src/** 下 0 命中 + 授权文件仍可达，stash 验证可捕获）
 - [x] ReDoS 护栏补强：量化交替组 `(a|aa)+` 指数回溯（gate 同步运行于 bridge 事件循环，挂起即全插件停滞）——与嵌套量化组同级拒绝；read/search 其余边界（read 窗口截断旗标、search 尺寸/二进制/结果上限、.git 跳过）复核吻合
 
+### 深审第二十一轮（2026-08-01）：patch-transaction 全文件通读——原子性残余漏洞
+
+- [x] **phase 3 写期失败只回滚已存在文件的备份，新建文件残留**：writes 顺序由补丁给出（模型可控）——先建文件 A 成功、后续写失败（如父路径是既有文件导致 mkdir 抛错）时 catch 仅恢复 backups，A 残留于 clone；manifest 无记录，但被拒补丁的内容会经下一次成功补丁的 `git add -A` 折进 candidate.patch——违反 §7 step 8"失败补丁不留树变更"。修复：按写入时存在性追踪 created（含 rename 目标——其 existed 标记指源文件，旧逻辑同样漏）统一 rm 回滚；回归测试（制造 phase-3 中段失败断言零残留，stash 验证可捕获）
+- [x] 解析器/零模糊应用其余路径复核：rename 双头一致性与双路径授权、hunk 计数校验、-0,0 新文件边界、`\ No newline` 归一化（桥自身写文件故 candidate 一致）、.json 后像语法检查、重复目标拒绝——与 §5/§7 吻合
+
 ## 执行日志
 
 | 时间 | 事件 |
@@ -301,3 +306,4 @@
 | 2026-08-01 | 深审第十八轮（隔离工作区/实机总验收）：task-workspace 与候选补丁渲染定谳；**real Codex trace 复跑 PASS**（real-codex-trace-2026-08-01.json）——真实 Codex 全旅程、journal_chain 13 条目全链实机验证、源工作区零变化，第七至十八轮修复端到端无回归 |
 | 2026-08-01 | 深审第十九轮（修复面回归审查）：**修复副作用命令动作同 payload 重放双执行**（执行前拒绝 ID 复用，§5.1 补纯度区分注记；回归测试 stash 验证）；批次级重放短路核实吻合；519 项测试全绿 |
 | 2026-08-01 | 深审第二十轮（action-gate 通读）：**修复 search 授权旁路——逐文件判定误用模型自选 scopeGlobs，空字面前缀 read_paths（如 '*.ts'）下读面可任意扩权**（第七轮定谳的漏网维度）；ReDoS 护栏补量化交替组拒绝；520 项测试全绿 |
+| 2026-08-01 | 深审第二十一轮（patch-transaction 通读）：**修复 phase-3 写期失败的新建文件残留**（被拒补丁内容可经下一次 git add -A 折进 candidate.patch，违反 §7 step 8；created 追踪含 rename 目标）；521 项测试全绿 |
