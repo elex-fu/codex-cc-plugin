@@ -321,6 +321,12 @@
 - [x] commitApprovedPatch 逐行定谳：持久批次零信任（重校验/重规划/当前树下重放/当前 checkpoint 提交，漂移 fail-closed）、isTestFile 关闭恰因批准即决议——与 §4.3 批准语义吻合
 - [x] 修一处反馈消息失真：sole-action 拒绝消息漏列 run_registered_command（规则实际覆盖四类，消息只列三类——live trace 证明这类消息是模型自纠的主要依据，失真即误导）
 
+### 深审第三十二轮（2026-08-01）：task-ledger.mjs 端到端通读——生产 retry 路径死亡缺陷
+
+- [x] **terminal_reason 列从未在生产失败路径落值——§4.4 retry 对真实任务全灭**：全部 4 个 `to:'failed'` 生产调用点（turn-runner×2、runTask ModelTurnError、clone 拒绝）只把原因写进 journal payload，而 retry 门读的是 `terminal_reason` 列——列恒为 NULL，真实 MODEL_INVOCATION_FAILED 任务 retry 必被拒（"terminal_reason null is not retryable"）。**测试为何绿：retry 测试用手工 `terminalReason:` 选项构造 failed 态——生产从未使用的载体，测试与生产脱节**。修复：transitionState 对 failed 接受列或 payload 双载体并镜像入列、无理由失败迁移 INVALID_TRANSITION fail-closed；clone 拒绝点补 terminal_reason: 'CLONE_REJECTED'；回归测试×2（生产 ModelTurnError 全路径：run→failed→列断言→retry→running；无理由失败拒绝；stash 验证可捕获）
+- [x] 其余逐行定谳：身份四元组 ON CONFLICT + changes 检查、recordIdempotent 单事务 replay/conflict/stale、recordPatch/CommandAction 与 manifest 换入同事务（§7 step 9/§8）、journal 追加+checkpoint 推进单事务（§5.2）、verifyJournalChain 全链重推含 seq 连续性、sealSnapshot 幂等/冲突、reviseTaskSpec 修订号 CAS、lease 后置列——与 §5.1/§5.2/§12 吻合
+- [x] 文件头 docstring 同步：boot 恢复旧表述"all non-terminal → interrupted"与第十二轮收窄语义不符，改为 running-only（第十三轮三处注释修复的漏网——第四处在本文件头部）
+
 ## 执行日志
 
 | 时间 | 事件 |
@@ -372,3 +378,4 @@
 | 2026-08-01 | 深审第二十九轮（task-protocol schema 通读）：四线形全字段有界定谳、语义校验器与 §5.5/§10 吻合、路径模式边界维持第十四轮定谳；524 项测试全绿（纯分析轮） |
 | 2026-08-01 | 深审第三十轮（live canary 复验）：真实 sonnet 7 turns/4 actions/0 malformed/$0.16，候选应用+复测通过、源工作区零变化（证据 real-claude-canary-2026-08-01-r3.json）——第十九至二十八轮执行语义修复实机无回归 |
 | 2026-08-01 | 深审第三十一轮（turn-runner 端到端通读）：主循环与 commitApprovedPatch 逐行定谳；修 sole-action 拒绝消息漏列 run_registered_command 的反馈失真；524 项测试全绿 |
+| 2026-08-01 | 深审第三十二轮（task-ledger 端到端通读）：**修复 terminal_reason 列生产路径恒 NULL——retry 门读列而生产只写 payload，§4.4 retry 对真实失败任务全灭**（测试用手工载体构造故全绿，测试与生产脱节）；failed 迁移双载体镜像 + 无理由 fail-closed；头部 docstring 同步 running-only；526 项测试全绿 |

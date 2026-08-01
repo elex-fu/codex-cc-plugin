@@ -15,9 +15,10 @@
  *   - Checkpoint consistency: journal append + checkpoint advance happen in
  *     one transaction; the stored checkpoint is always derivable from
  *     `sha256(journal_tip || changed_manifest || task_spec)` (plan §5.2).
- *   - Crash recovery: WAL + synchronous=FULL; on boot all non-terminal
- *     tasks transition to `interrupted` and wait for an explicit Codex
- *     resume/cancel decision (plan §4.1).
+ *   - Crash recovery: WAL + synchronous=FULL; on boot all RUNNING tasks
+ *     transition to `interrupted` (journaled) and wait for an explicit
+ *     Codex resume/cancel decision; quiescent non-terminal states keep
+ *     their control-point semantics (plan §4.1).
  *   - Lease/fencing columns are part of the schema from day one; M0 is
  *     single-writer (lease_owner = bridge instance id), multi-worker
  *     executors enable later (plan §12).
@@ -719,6 +720,18 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
       if (to === 'blocked' && !BLOCKED_REASONS.includes(/** @type {any} */ (blockedReason))) {
         throw new TaskLedgerError('INVALID_TRANSITION', 'transition to blocked requires a known blocked_reason (plan §12.1)');
       }
+      // `failed` is retryable (plan §4.4), so its reason must land in the
+      // terminal_reason COLUMN — the retry gate reads the column, not the
+      // journal payload. Callers historically carried the reason only in
+      // the payload, which silently wedged every production retry; accept
+      // either carrier, but refuse a reason-less failure outright.
+      const payloadReason = payload !== null && typeof payload === 'object'
+        ? /** @type {unknown} */ (/** @type {Record<string, unknown>} */ (payload).terminal_reason)
+        : undefined;
+      const failureReason = terminalReason ?? (typeof payloadReason === 'string' ? payloadReason : undefined);
+      if (to === 'failed' && failureReason === undefined) {
+        throw new TaskLedgerError('INVALID_TRANSITION', 'transition to failed requires a terminal_reason (column or payload) — plan §12.1/§4.4');
+      }
       return inTransaction(() => {
         const task = /** @type {Record<string, any> | undefined} */ (statements.selectTask.get(taskId));
         if (!task) throw new TaskLedgerError('TASK_NOT_FOUND', `unknown task: ${taskId}`);
@@ -732,7 +745,7 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
         // Every journal append advances the checkpoint so the stored value
         // always re-derives from (journal tip, manifest, spec) — §5.2.
         advanceCheckpoint(task, journal.entry_hash);
-        statements.updateTaskState.run(to, terminalReason ?? null, to === 'blocked' ? /** @type {string} */ (blockedReason) : null, iso(), taskId);
+        statements.updateTaskState.run(to, terminalReason ?? failureReason ?? null, to === 'blocked' ? /** @type {string} */ (blockedReason) : null, iso(), taskId);
         return { status: 'transitioned', state: to, task: statements.selectTask.get(taskId) };
       });
     },

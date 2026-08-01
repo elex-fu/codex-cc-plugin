@@ -7,6 +7,7 @@ import { execFileSync, spawn } from 'node:child_process';
 
 import { isTaskLedgerSupported } from '../../mcp/task-ledger.mjs';
 import { createTaskToolHandlers, openManagedTaskLedger, scanResidualProcesses } from '../../mcp/task-tools.mjs';
+import { ModelTurnError } from '../../mcp/task-model.mjs';
 
 const supported = isTaskLedgerSupported();
 const skip = supported ? {} : { skip: 'node:sqlite unavailable on this runtime' };
@@ -242,5 +243,44 @@ test('retry resumes a MODEL_INVOCATION_FAILED task and journals it', skip, () =>
     payload: { decision: 'retry', retried_terminal_reason: 'MODEL_INVOCATION_FAILED' },
   });
   assert.equal(ctx.ledger.verifyCheckpoint(taskId), true);
+  ctx.ledger.close();
+});
+
+test('a production ModelTurnError failure lands the reason in the COLUMN and retries (plan §4.4)', skip, async () => {
+  const repo = makeRepo();
+  // The production failure path carries terminal_reason only in the journal
+  // payload — the retry gate reads the COLUMN, so the ledger must mirror it.
+  const ctx = makeContext({
+    modelFactory: async () => async () => {
+      throw new ModelTurnError('CLAUDE_PROCESS_FAILED', 'simulated CLI death');
+    },
+  });
+  const created = ctx.handlers.createTask(specFor(repo));
+  const taskId = /** @type {string} */ (created.body.task_id);
+
+  const run = await ctx.handlers.runTask({ task_id: taskId });
+  assert.equal(run.isError, true);
+  assert.equal(/** @type {any} */ (run.body).error.code, 'MODEL_UNAVAILABLE');
+  const failed = /** @type {Record<string, any>} */ (ctx.ledger.getTask(taskId));
+  assert.equal(failed.state, 'failed');
+  assert.equal(failed.terminal_reason, 'MODEL_INVOCATION_FAILED', 'column must mirror the payload reason');
+
+  const retried = ctx.handlers.continueTask({ task_id: taskId, decision: 'retry' });
+  assert.equal(retried.isError, false, JSON.stringify(retried.body));
+  assert.equal(ctx.ledger.getTask(taskId).state, 'running');
+  ctx.ledger.close();
+});
+
+test('a reason-less failure transition is refused (fail-closed)', skip, () => {
+  const repo = makeRepo();
+  const ctx = makeContext();
+  const created = ctx.handlers.createTask(specFor(repo));
+  const taskId = /** @type {string} */ (created.body.task_id);
+  ctx.ledger.transitionState(taskId, { to: 'running', from: ['created'] });
+  assert.throws(
+    () => ctx.ledger.transitionState(taskId, { to: 'failed', from: ['running'] }),
+    (error) => /** @type {any} */ (error).code === 'INVALID_TRANSITION' && /terminal_reason/.test(/** @type {any} */ (error).message),
+  );
+  assert.equal(ctx.ledger.getTask(taskId).state, 'running');
   ctx.ledger.close();
 });

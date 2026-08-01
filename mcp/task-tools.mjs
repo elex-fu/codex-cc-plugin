@@ -747,7 +747,7 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
           if (error instanceof CloneRejection) {
             ledger.transitionState(outcome.task.task_id, {
               to: 'failed',
-              payload: { clone_rejection: error.reason },
+              payload: { terminal_reason: 'CLONE_REJECTED', clone_rejection: error.reason },
             });
             const code = error.reason === 'SEED_PATCH_INVALID' ? 'SEED_ARTIFACT_INVALID' : 'TASK_SPEC_INVALID';
             return {
