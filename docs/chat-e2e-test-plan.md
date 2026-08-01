@@ -271,6 +271,11 @@
 - [x] 执行器主体复核吻合：固定 PATH 解析、cwd 限 clone 内、任务私有 HOME + 环境白名单 hash、进程组 TERM→grace→KILL 残留计数（存活即报绝不隐藏）、abort/超时的范围违规优先判定（更重证据先行）、stdout 超帽丢弃不积内存、每命令全树前后哈希（20 万文件上限 fail-closed）
 - [x] 残余风险立档（非缺口）：侦探式树哈希排除 `.git/`——Seatbelt 预防层（patch_test 强制合格档）挡 `.git` 写入；仅 `writable_paths:["**"]` 时 `.git` 可写且不可侦测（如 `.git/info/exclude` 可影响后续 git add -A 渲染）。威胁链需 Codex 注册命令本身作恶/失察，属控制面策略评审职责；§8 补 v3.1 注记明示该盲点的归属
 
+### 深审第二十三轮（2026-08-01）：continueTask 决策路径全量复核 + 控制点可观测性缺口
+
+- [x] continueTask 七类决策逐路径定谳：approve_test_modification（blocked_reason 绑定 + commitApprovedPatch 重校验）、reject_test_modification（对称 + 强制 feedback）、approve_scope（强制 revised_spec 走五闸修订）、request_changes（feedback 规则）、resume（零残留扫描）、retry（仅可重试原因）、cancel（幂等）——与 §4.3/§4.4 吻合
+- [x] **taskStatus 对 blocked 任务不暴露控制点描述符——重启后裁决信息断供**：待决测试文件清单（TEST_MODIFICATION_APPROVAL_REQUIRED）与请求 scope（SCOPE_APPROVAL_REQUIRED）只在阻断时的 run 响应里；bridge 重启后 Codex 只剩 blocked_reason 一个枚举值，无法知道要批准什么。修复：taskStatus 补有界 control_point 描述符（test_modification → 从 pending-patch.json 读 files；scope_approval → 从 recentJournal(16) 扫最新 requested_scope；均不落补丁正文，符合 §13 有界元数据）；回归测试×2（阻断中可见 + 决议后消失，stash 验证可捕获）
+
 ## 执行日志
 
 | 时间 | 事件 |
@@ -312,3 +317,5 @@
 | 2026-08-01 | 深审第十九轮（修复面回归审查）：**修复副作用命令动作同 payload 重放双执行**（执行前拒绝 ID 复用，§5.1 补纯度区分注记；回归测试 stash 验证）；批次级重放短路核实吻合；519 项测试全绿 |
 | 2026-08-01 | 深审第二十轮（action-gate 通读）：**修复 search 授权旁路——逐文件判定误用模型自选 scopeGlobs，空字面前缀 read_paths（如 '*.ts'）下读面可任意扩权**（第七轮定谳的漏网维度）；ReDoS 护栏补量化交替组拒绝；520 项测试全绿 |
 | 2026-08-01 | 深审第二十一轮（patch-transaction 通读）：**修复 phase-3 写期失败的新建文件残留**（被拒补丁内容可经下一次 git add -A 折进 candidate.patch，违反 §7 step 8；created 追踪含 rename 目标）；521 项测试全绿 |
+| 2026-08-01 | 深审第二十二轮（command-runner 通读）：执行器主体定谳（固定 PATH/cwd 限域/进程组回收/超帽丢弃/全树前后哈希）；`.git/` 侦探盲点立档并补 §8 v3.1 注记（归属 Codex 策略评审）；521 项测试全绿 |
+| 2026-08-01 | 深审第二十三轮（continueTask 全路径 + 控制点可观测性）：七类决策路径定谳；**修复 taskStatus 不暴露控制点描述符——重启后 Codex 无法得知待决内容**（control_point 有界描述符：pending 测试文件/请求 scope，回归测试×2 stash 验证）；523 项测试全绿 |

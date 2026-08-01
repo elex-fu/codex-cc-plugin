@@ -483,3 +483,66 @@ test('approve_scope widens read_paths through a spec revision', skip, async () =
   assert.deepEqual(JSON.parse(task.task_spec_json).read_paths, ['src/**', 'test/auth/**']);
   ctx.ledger.close();
 });
+
+test('taskStatus exposes the test-modification control point while blocked (plan §13)', skip, async () => {
+  const repo = makeRepo();
+  let taskId = '';
+  const model = scriptedModel([
+    () => batchOf(taskId, ctx.ledger.getTask(taskId).current_checkpoint, 'p', [patchAction(TEST_PATCH)]),
+  ]);
+  const ctx = makeContext(async () => model);
+  const created = ctx.handlers.createTask(specFor(repo, { allowed_paths: ['src/auth/**', 'test/auth/**'] }));
+  taskId = /** @type {string} */ (created.body.task_id);
+
+  const run1 = await ctx.handlers.runTask({ task_id: taskId });
+  assert.equal(run1.body.run_outcome, 'blocked');
+  assert.equal(run1.body.blocked_reason, 'TEST_MODIFICATION_APPROVAL_REQUIRED');
+
+  // A coordinator resuming after a bridge restart must recover WHAT is
+  // pending from the status view alone — the run response is long gone.
+  const status = ctx.handlers.taskStatus({ task_id: taskId });
+  assert.equal(status.isError, false, JSON.stringify(status.body));
+  assert.deepEqual(/** @type {any} */ (status.body).control_point, {
+    type: 'test_modification',
+    files: ['test/auth/service.test.ts'],
+  });
+
+  // Once the control point is resolved the descriptor disappears with it.
+  const approved = ctx.handlers.continueTask({ task_id: taskId, decision: 'approve_test_modification' });
+  assert.equal(approved.isError, false, JSON.stringify(approved.body));
+  const after = ctx.handlers.taskStatus({ task_id: taskId });
+  assert.equal(/** @type {any} */ (after.body).control_point, undefined);
+  ctx.ledger.close();
+});
+
+test('taskStatus exposes the scope-approval control point while blocked (plan §13)', skip, async () => {
+  const repo = makeRepo();
+  let taskId = '';
+  const requestedScope = {
+    requested_allowed_paths: [],
+    requested_read_paths: ['src/**'],
+    requested_command_ids: [],
+    justification: 'need wider reads',
+  };
+  const model = scriptedModel([
+    () => batchOf(taskId, ctx.ledger.getTask(taskId).current_checkpoint, 's', [{
+      type: 'request_scope',
+      arguments: requestedScope,
+    }]),
+  ]);
+  const ctx = makeContext(async () => model);
+  const created = ctx.handlers.createTask(specFor(repo));
+  taskId = /** @type {string} */ (created.body.task_id);
+
+  const run1 = await ctx.handlers.runTask({ task_id: taskId });
+  assert.equal(run1.body.run_outcome, 'blocked');
+  assert.equal(run1.body.blocked_reason, 'SCOPE_APPROVAL_REQUIRED');
+
+  const status = ctx.handlers.taskStatus({ task_id: taskId });
+  assert.equal(status.isError, false, JSON.stringify(status.body));
+  assert.deepEqual(/** @type {any} */ (status.body).control_point, {
+    type: 'scope_approval',
+    requested_scope: requestedScope,
+  });
+  ctx.ledger.close();
+});

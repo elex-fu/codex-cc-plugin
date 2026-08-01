@@ -777,6 +777,33 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
         return { body: taskFailure('TASK_NOT_FOUND', 'unknown task_id', requestId), isError: true };
       }
       const tip = ledger.journalTip(task.task_id);
+      // A blocked task's control-point descriptor must be recoverable from
+      // the status view: the run response carried it at block time, but a
+      // coordinator resuming after a restart has only status left (§13 —
+      // bounded metadata, never patch content).
+      /** @type {Record<string, unknown> | undefined} */
+      let controlPoint;
+      if (task.state === 'blocked' && task.blocked_reason === 'TEST_MODIFICATION_APPROVAL_REQUIRED') {
+        const pendingPath = join(tasksDir, /** @type {string} */ (task.task_id), 'artifacts', 'pending-patch.json');
+        if (existsSync(pendingPath)) {
+          try {
+            const pending = /** @type {{test_files_touched?: string[]}} */ (JSON.parse(readFileSync(pendingPath, 'utf8')));
+            controlPoint = { type: 'test_modification', files: pending.test_files_touched ?? [] };
+          } catch { /* descriptor unavailable; blocked_reason still guides */ }
+        }
+      } else if (task.state === 'blocked' && task.blocked_reason === 'SCOPE_APPROVAL_REQUIRED') {
+        const scopeEntry = ledger.recentJournal(/** @type {string} */ (task.task_id), 16).find((entry) => {
+          try {
+            return JSON.parse(/** @type {string} */ (entry.payload_json))?.payload?.requested_scope !== undefined;
+          } catch {
+            return false;
+          }
+        });
+        if (scopeEntry !== undefined) {
+          const requested = JSON.parse(/** @type {string} */ (scopeEntry.payload_json)).payload.requested_scope;
+          controlPoint = { type: 'scope_approval', requested_scope: requested };
+        }
+      }
       return {
         body: {
           status: 'completed',
@@ -784,6 +811,7 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
           ...taskView(task, {
             journal_seq: tip.seq,
             checkpoint_consistent: ledger.verifyCheckpoint(task.task_id),
+            ...(controlPoint !== undefined ? { control_point: controlPoint } : {}),
           }),
         },
         isError: false,
