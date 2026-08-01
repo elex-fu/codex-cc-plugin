@@ -280,3 +280,5 @@
 | 2026-08-01 | 深审第十三轮（身份/漂移/注册面）：workspace_identity_hash 派生、genesis 公式、detectVersionDrift 三面、工具注册门全部定谳；boot recovery 三处陈旧注释与 §4.1 主文同步收窄语义；517 项测试全绿 |
 | 2026-08-01 | 深审第十四轮（schema 边界/prompt 尺寸）：TaskSpec/Batch/Action 全部字段有界定谳（无 DoS 面）；路径模式拒绝绝对/`..`/控制字符；turn prompt 构成闭式有界（无随历史增长的注入项） |
 | 2026-08-01 | 深审第十五轮（canonical JSON 基岩）：深排序/域分隔/标量拒绝全层定谳，往返稳定；journal undefined 通路 `?? null` 归一；**live canary 复跑 PASS**（real-claude-canary-2026-08-01-r2.json，5 turns/$0.10/0 malformed），第七至十五轮修复实机无回归 |
+| 2026-08-01 | 深审第十六轮（修订路径/资格门）：revised_spec 五闸（server 字段拒绝/全 schema 重验/身份五字段不可变/保护路径/写域相交）+ 命令重绑定定谳；capability-gate TOCTOU 稳定读取与逐段绑定复核无回归 |
+| 2026-08-01 | 深审第十七轮（turn 循环重读）：**修复命令执行时间逃墙钟预算（b389256，duration_ms 与模型时间同账借记，回归测试 stash 验证）**；turn 循环主体与 §5.3-5.5 逐点吻合；518 项测试全绿 |
