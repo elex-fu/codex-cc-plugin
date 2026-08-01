@@ -293,6 +293,12 @@
 - [x] task-model.mjs 全文件定谳：每轮独立密封调用、协议专用系统提示（无工具幻觉）、turnCapsFor 每轮 CLI 上限绑定任务余额（.toFixed(4) 序列化）、ModelTurnError 与 runTask 的 MODEL_INVOCATION_FAILED/可重试集闭环——与 §5.4 吻合
 - [x] errors.mjs 全文件定谳：code→recommended_handler_action 全表双射、retryable 闭集（仅 QUEUE_FULL/QUEUE_TIMEOUT）、detail 字段白名单带类型校验、未知码 fail-closed do_not_retry——与 §13 稳定错误模型吻合
 
+### 深审第二十七轮（2026-08-01）：server.mjs 全文件通读（纯分析，零代码变更）
+
+- [x] 启动配置面定谳：integerConfig 全部环境数值有界、HOST_ID 白名单非法即抛（boot fail-closed）、invokedDirectly realpath 双判定
+- [x] 请求面定谳：consult 管线顺序正确（schema→workspace→sources→**secret 扫描先于 capsule 构建**→尺寸界→adapter→结果校验）；工具列表按资格门动态暴露（§9/§16），R2 任务工具仅门 node:sqlite——run 时 modelFactory 无资格即 null → MODEL_UNAVAILABLE，创建/运行分离语义正确；重复活跃请求 ID 多点拒绝；INTERNAL_ERROR 客户端屏蔽但 stderr+bridge-error.log 双通道落盘（trace 教训的固化）；setup 成功发布后发 tools/list_changed 通知
+- [x] 生命周期面定谳：notifications/cancelled → scheduler.cancel → run abort 通道；响应 commit 协议（writer 失败即 shutdown）；beginShutdown 单例 draining + deadline 强退 + ledger best-effort close
+
 ## 执行日志
 
 | 时间 | 事件 |
@@ -339,3 +345,4 @@
 | 2026-08-01 | 深审第二十四轮（command-policy/sandbox-backend/runTask 通读）：command-policy 与 §8 逐条吻合、runTask 主体与 §4.3/§4.4/§16 吻合；sandbox-backend 修文档注释虚称 + 误清"冗余"被 bypass 静态守卫当场捕获（守卫有效性反向实证，恢复计算值写法）；523 项测试全绿 |
 | 2026-08-01 | 深审第二十五轮（process-supervisor 通读）：supervisor 全文件定谳；**修复 command-runner 缺直子进程 TERM→grace→KILL 升级——抗 TERM 注册命令永久挂死 run**（第二十二轮定谳的误判面；stash 验证以 120s 挂死形式实证）；524 项测试全绿 |
 | 2026-08-01 | 深审第二十六轮（runtime-adapter/task-model/errors 通读）：三面全文件定谳零缺口——密封调用构造与 §2.2 吻合、截断即 fail-closed、turnCapsFor 余额绑定闭环、错误注册表 code↔action 双射 + retryable 闭集；524 项测试全绿（纯分析轮） |
+| 2026-08-01 | 深审第二十七轮（server.mjs 通读）：启动配置/请求管线/生命周期三面定谳零缺口——secret 扫描先于 capsule、资格门动态工具暴露、创建/运行分离语义、INTERNAL_ERROR 双通道落盘、取消与关闭路径闭环；524 项测试全绿（纯分析轮） |
