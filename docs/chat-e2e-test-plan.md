@@ -305,6 +305,12 @@
 - [x] continueTask 六决策逐行定谳：feedback 结构化校验（summary 强制/hash 形状）、revision 五闸（server 字段/全 schema/身份五字段不可变/保护路径/写域相交）、命令重绑定走 LIVE 策略（§16 恢复语义）、resume 零残留门（-1 fail-closed）、retry 可重试集、approve/reject/approve_scope 各自 blocked_reason 绑定、request_changes 反馈强制规则（awaiting_review 必须反馈、blocked 可裸修订走预算路径）——与 §4.3/§4.4 吻合
 - [x] 疑点排除：approve/reject/approve_scope/request_changes 的 transitionState 返回值未检（resume/retry 检了）——看似并发 CAS 漏检，实则 handler 全同步（node:sqlite 同步 + 无 await），单事件循环内状态检查与迁移之间不可能插入第二个请求；非缺陷，立档说明
 
+### 深审第二十九轮（2026-08-01）：schema/task-protocol.mjs 全文件通读（纯分析，零代码变更）
+
+- [x] 四个线形 schema 逐字段定谳：TaskSpec 全字段有界（预算绝对上限 turns≤500/wall≤2h/cost≤$20/files≤32/patch≤1MiB）、model_policy 三元组（§2.1）、Action 六类型参数逐一有界（patch 绝对 1MiB 上限与预算双层）、Batch ≤32 + 批内 action_id 唯一 + task_id 一致、ResultBundle 全必填有界——与 §4.2/§5.3/§5.5/§11/§12 吻合
+- [x] 语义校验器定谳：depends_on 去重+自环拒绝（跨任务环属 Codex DAG 职责 §10）、command_ids 仅 patch_test、seed 仅补丁档、criterion id 唯一、read 行窗有序、finish 覆盖必须引 artifact_hash 或 evidence_hash（§5.5）；未知 action 类型无验证器即 fail-closed；TASK_PROTOCOL_SCHEMA_HASH 绑定协议身份（§16）
+- [x] 路径模式复核：RELATIVE/GLOB 拒绝绝对/`..`/控制字符（`\x7f` 无害）；反斜杠在 macOS 非分隔符不构成逃逸——第十四轮边界定谳维持
+
 ## 执行日志
 
 | 时间 | 事件 |
@@ -353,3 +359,4 @@
 | 2026-08-01 | 深审第二十六轮（runtime-adapter/task-model/errors 通读）：三面全文件定谳零缺口——密封调用构造与 §2.2 吻合、截断即 fail-closed、turnCapsFor 余额绑定闭环、错误注册表 code↔action 双射 + retryable 闭集；524 项测试全绿（纯分析轮） |
 | 2026-08-01 | 深审第二十七轮（server.mjs 通读）：启动配置/请求管线/生命周期三面定谳零缺口——secret 扫描先于 capsule、资格门动态工具暴露、创建/运行分离语义、INTERNAL_ERROR 双通道落盘、取消与关闭路径闭环；524 项测试全绿（纯分析轮） |
 | 2026-08-01 | 深审第二十八轮（createTask/continueTask 逐行通读）：六决策路径与 §4.3/§4.4 逐点吻合；transitionState 未检返回值疑点证伪（handler 全同步、单事件循环不可交错，非缺陷）；524 项测试全绿（纯分析轮） |
+| 2026-08-01 | 深审第二十九轮（task-protocol schema 通读）：四线形全字段有界定谳、语义校验器与 §5.5/§10 吻合、路径模式边界维持第十四轮定谳；524 项测试全绿（纯分析轮） |
