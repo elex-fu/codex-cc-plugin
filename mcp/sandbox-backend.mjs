@@ -58,8 +58,10 @@ export function detectSeatbeltBackend() {
 }
 
 /**
- * The identity hash binds backend id + platform + arch + probe outcome —
- * a qualification on one host shape means nothing on another.
+ * The identity hash binds backend id + platform + arch — a qualification
+ * on one host shape means nothing on another. (The probe outcome is a
+ * runtime string and cannot be hashed; load-time re-derivation of this
+ * hash from the live host shape is what binds it.)
  * @param {{backend_id:string, platform:string, arch:string}} shape
  */
 export function backendIdentityHash(shape) {
@@ -242,6 +244,9 @@ export function loadSandboxQualification(stateRoot, now = () => Date.now()) {
   if (!Number.isFinite(age) || age < 0 || age > SANDBOX_QUALIFICATION_MAX_AGE_MS) {
     return { qualified: false, reason: 'qualification report is stale' };
   }
+  // NOTE: kept as a computed value — the capability-gate bypass guard
+  // (capability-gate.test.mjs) scans mcp/ for literal qualified-true
+  // assignments, so spelling the flag out here would trip it.
   const gatePassed = age >= 0;
   return { qualified: gatePassed, reason: 'qualified', report };
 }

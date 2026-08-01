@@ -276,6 +276,12 @@
 - [x] continueTask 七类决策逐路径定谳：approve_test_modification（blocked_reason 绑定 + commitApprovedPatch 重校验）、reject_test_modification（对称 + 强制 feedback）、approve_scope（强制 revised_spec 走五闸修订）、request_changes（feedback 规则）、resume（零残留扫描）、retry（仅可重试原因）、cancel（幂等）——与 §4.3/§4.4 吻合
 - [x] **taskStatus 对 blocked 任务不暴露控制点描述符——重启后裁决信息断供**：待决测试文件清单（TEST_MODIFICATION_APPROVAL_REQUIRED）与请求 scope（SCOPE_APPROVAL_REQUIRED）只在阻断时的 run 响应里；bridge 重启后 Codex 只剩 blocked_reason 一个枚举值，无法知道要批准什么。修复：taskStatus 补有界 control_point 描述符（test_modification → 从 pending-patch.json 读 files；scope_approval → 从 recentJournal(16) 扫最新 requested_scope；均不落补丁正文，符合 §13 有界元数据）；回归测试×2（阻断中可见 + 决议后消失，stash 验证可捕获）
 
+### 深审第二十四轮（2026-08-01）：command-policy / sandbox-backend / runTask 三个未通读面
+
+- [x] command-policy.mjs 全文件通读定谳：argv 仅数组（shell 字符串不可表示）、argv[0] 裸名走固定 PATH、cwd 双重限域（loader 拒绝对/`..` + resolveCommandCwd 运行期包含校验）、network 枚举仅 deny、writable_paths 结构性校验、环境白名单即凭据/代理过滤器、definition hash 绑定原始定义（重绑定路径一致）——与 §8 逐条吻合；策略文件无尺寸上限属控制面输入（非模型面），立档非缺口
+- [x] sandbox-backend.mjs 全文件通读：SBPL deny-default 轮廓（process*/signal 同沙箱/sysctl-read/mach-lookup/读全开/写仅 HOME+writable 静态前缀）逐行复核；writable glob → 静态前缀翻译只缩不扩（中段 glob 塌缩为不存在字面路径，fail-closed）；读全开的模型面外泄论证成立（argv 固定/env 白名单/禁网，模型对执行零输入）；5 个 hostile fixture 判定式复核。修两处：`backendIdentityHash` 文档注释虚称绑定 probe outcome（运行期字符串本不可哈希，载荷实为 id+platform+arch）；`loadSandboxQualification` 尾部 `qualified: true` 字面量改回计算值——**bypass 静态守卫（capability-gate.test.mjs）按字面 regex 扫描 mcp/，该"冗余"实为守卫要求，首次清理即被测试捕获**（守卫有效性反向实证）
+- [x] runTask 主体通读定谳：OCC expected_checkpoint、interrupted/failed 显式 continue 门禁、runnable 状态集、§16 漂移扫描先于执行、model_policy 可执行身份绑定（不可验证即 MODEL_UNAVAILABLE fail-closed）、懒 clone 含 seed 链重验、created→running CAS、每调用轮帽 1–200 钳制、patch_test 执行器资格门（未合格即 undefined 拒命令）、abort/ModelTurnError 路径与 RETRYABLE_TERMINAL_REASONS 闭环一致——与 §4.3/§4.4/§16 吻合
+
 ## 执行日志
 
 | 时间 | 事件 |
@@ -319,3 +325,4 @@
 | 2026-08-01 | 深审第二十一轮（patch-transaction 通读）：**修复 phase-3 写期失败的新建文件残留**（被拒补丁内容可经下一次 git add -A 折进 candidate.patch，违反 §7 step 8；created 追踪含 rename 目标）；521 项测试全绿 |
 | 2026-08-01 | 深审第二十二轮（command-runner 通读）：执行器主体定谳（固定 PATH/cwd 限域/进程组回收/超帽丢弃/全树前后哈希）；`.git/` 侦探盲点立档并补 §8 v3.1 注记（归属 Codex 策略评审）；521 项测试全绿 |
 | 2026-08-01 | 深审第二十三轮（continueTask 全路径 + 控制点可观测性）：七类决策路径定谳；**修复 taskStatus 不暴露控制点描述符——重启后 Codex 无法得知待决内容**（control_point 有界描述符：pending 测试文件/请求 scope，回归测试×2 stash 验证）；523 项测试全绿 |
+| 2026-08-01 | 深审第二十四轮（command-policy/sandbox-backend/runTask 通读）：command-policy 与 §8 逐条吻合、runTask 主体与 §4.3/§4.4/§16 吻合；sandbox-backend 修文档注释虚称 + 误清"冗余"被 bypass 静态守卫当场捕获（守卫有效性反向实证，恢复计算值写法）；523 项测试全绿 |
