@@ -111,6 +111,24 @@ test('timeout kills the process group and marks the evidence', async () => {
   assert.equal(evidence.residual_processes === 0 || evidence.residual_processes === 1, true);
 });
 
+test('a SIGTERM-trapping command is SIGKILLed after the grace window (plan §8)', { timeout: 20_000 }, async () => {
+  const clone = makeClone();
+  const definition = {
+    // Traps SIGTERM and keeps the loop alive: without TERM→grace→KILL
+    // escalation the close-wait would hang the run forever.
+    argv: ['node', '-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'],
+    cwd: '.', timeout_ms: 1500, writable_paths: [], max_stdout_bytes: 65_536, max_stderr_bytes: 65_536,
+  };
+  const started = Date.now();
+  const { evidence } = await runRegisteredCommand({
+    cloneDir: clone, homeDir: home(), commandId: 'term-trap-test', definition,
+    commandDefinitionHash: commandDefinitionHash(definition), inputCheckpointHash: 'sha256:' + '0'.repeat(64),
+  });
+  assert.equal(evidence.timed_out, true);
+  assert.notEqual(evidence.exit_code, 0);
+  assert.ok(Date.now() - started < 15_000, 'KILL escalation must bound a TERM-resistant child');
+});
+
 test('output caps truncate and flag', async () => {
   const clone = makeClone();
   const definition = {

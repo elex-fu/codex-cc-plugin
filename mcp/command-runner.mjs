@@ -176,14 +176,25 @@ export async function runRegisteredCommand({
 
   let timedOut = false;
   let aborted = false;
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let killEscalation;
+  /** TERM the group, then guarantee KILL escalation: a child that traps
+   * SIGTERM must not hang the run past the grace window — timeout/cancel
+   * manage the WHOLE group (plan §8), including a resistant direct child. */
+  function termGroup() {
+    killGroup('SIGTERM');
+    if (killEscalation === undefined) {
+      killEscalation = setTimeout(() => killGroup('SIGKILL'), KILL_GRACE_MS);
+    }
+  }
   const timeout = setTimeout(() => {
     timedOut = true;
-    killGroup('SIGTERM');
+    termGroup();
   }, timeoutMs);
   /** Kill the group when the caller's signal aborts. */
   const onAbort = () => {
     aborted = true;
-    killGroup('SIGTERM');
+    termGroup();
   };
   signal?.addEventListener('abort', onAbort, { once: true });
 
@@ -196,10 +207,12 @@ export async function runRegisteredCommand({
     });
   } catch (error) {
     clearTimeout(timeout);
+    if (killEscalation !== undefined) clearTimeout(killEscalation);
     signal?.removeEventListener('abort', onAbort);
     throw new CommandExecutionError('COMMAND_SPAWN_FAILED', `spawn failed: ${/** @type {Error} */ (error).message}`);
   }
   clearTimeout(timeout);
+  if (killEscalation !== undefined) clearTimeout(killEscalation);
   signal?.removeEventListener('abort', onAbort);
 
   // Reap anything the group left behind, then count what survived.
