@@ -226,7 +226,7 @@
 
 ### 深审第十四轮（2026-08-01）：协议 schema 边界与 prompt 注入面尺寸
 
-- [x] TaskSpec/Batch/Action schema 边界全量核对定谳：预算六项均有 min/max（turns≤500、cost≤$20、patch≤1MB、changed_files≤32），allowed/read paths≤64 条，AC≤上限，seed_patches≤8，所有字符串 maxLength；RELATIVE_PATH/GLOB 模式拒绝绝对路径/`..` 段/控制字符（≤512 字符）——无无界数组/字符串的 DoS 面
+- [x] TaskSpec/Batch/Action schema 边界全量核对定谳：预算六项均有 min/max（turns≤1000、cost≤$20、patch≤1MB、changed_files≤32），allowed/read paths≤64 条，AC≤上限，seed_patches≤8，所有字符串 maxLength；RELATIVE_PATH/GLOB 模式拒绝绝对路径/`..` 段/控制字符（≤512 字符）——无无界数组/字符串的 DoS 面
 - [x] turn prompt 尺寸推导：stateless 注入内容全部有界——objective≤4096、AC 条数 capped、action contract 定长、manifest≤32 文件×512 字符、feedback≤16 条、turn results 受 read/search 字节预算与 max_results≤1000 约束；单轮 prompt 上限由构成部分闭式求和可得，不存在随任务历史增长的注入项（manifest 是增量态非累积日志）
 
 ### 深审第十五轮（2026-08-01）：canonical JSON 哈希基岩
@@ -307,7 +307,7 @@
 
 ### 深审第二十九轮（2026-08-01）：schema/task-protocol.mjs 全文件通读（纯分析，零代码变更）
 
-- [x] 四个线形 schema 逐字段定谳：TaskSpec 全字段有界（预算绝对上限 turns≤500/wall≤2h/cost≤$20/files≤32/patch≤1MiB）、model_policy 三元组（§2.1）、Action 六类型参数逐一有界（patch 绝对 1MiB 上限与预算双层）、Batch ≤32 + 批内 action_id 唯一 + task_id 一致、ResultBundle 全必填有界——与 §4.2/§5.3/§5.5/§11/§12 吻合
+- [x] 四个线形 schema 逐字段定谳：TaskSpec 全字段有界（预算绝对上限 turns≤1000/wall≤2h/cost≤$20/files≤32/patch≤1MiB）、model_policy 三元组（§2.1）、Action 六类型参数逐一有界（patch 绝对 1MiB 上限与预算双层）、Batch ≤32 + 批内 action_id 唯一 + task_id 一致、ResultBundle 全必填有界——与 §4.2/§5.3/§5.5/§11/§12 吻合
 - [x] 语义校验器定谳：depends_on 去重+自环拒绝（跨任务环属 Codex DAG 职责 §10）、command_ids 仅 patch_test、seed 仅补丁档、criterion id 唯一、read 行窗有序、finish 覆盖必须引 artifact_hash 或 evidence_hash（§5.5）；未知 action 类型无验证器即 fail-closed；TASK_PROTOCOL_SCHEMA_HASH 绑定协议身份（§16）
 - [x] 路径模式复核：RELATIVE/GLOB 拒绝绝对/`..`/控制字符（`\x7f` 无害）；反斜杠在 macOS 非分隔符不构成逃逸——第十四轮边界定谳维持
 

@@ -200,7 +200,7 @@ function resumeContext(ledger, taskId) {
  * @param {(inv: {cloneDir:string, homeDir:string, commandId:string, definition:Record<string, any>, commandDefinitionHash:string, inputCheckpointHash:string, signal?:AbortSignal}) => Promise<{evidence:Record<string, any>, stdout:string, stderr:string, scopeDiff:{changed:string[], created:string[], deleted:string[]}}>} [input.commandExecutor] - M3; patch_test only. Absent → run_registered_command is disabled (M4 qualifies the backend).
  * @returns {Promise<{outcome:string, state:string, detail:Record<string, unknown>}>}
  */
-export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal, maxTurnsThisRun = 50, commandExecutor }) {
+export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal, maxTurnsThisRun = 1000, commandExecutor }) {
   const taskId = /** @type {string} */ (task.task_id);
   const spec = JSON.parse(/** @type {string} */ (task.task_spec_json));
   spec.__task_id = taskId;

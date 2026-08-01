@@ -303,7 +303,7 @@ export const TASK_TOOL_SCHEMAS = Object.freeze((() => {
         properties: {
           task_id: { type: 'string' },
           expected_checkpoint: { type: 'string' },
-          max_turns: { type: 'integer', minimum: 1, maximum: 200 },
+          max_turns: { type: 'integer', minimum: 1, maximum: 1000 },
         },
         required: ['task_id'],
         additionalProperties: false,
@@ -1325,8 +1325,8 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
       }
 
       const maxTurns = Number.isSafeInteger(input?.max_turns)
-        ? Math.min(Math.max(/** @type {number} */ (input.max_turns), 1), 200)
-        : 50;
+        ? Math.min(Math.max(/** @type {number} */ (input.max_turns), 1), 1000)
+        : 1000;
       // M4 capability gate: the patch_test command executor exists only
       // while a fresh sandbox qualification matches this host's backend
       // identity. Unqualified → undefined → commands reject disabled.

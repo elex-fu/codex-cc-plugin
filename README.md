@@ -2,7 +2,7 @@
 
 Delegate bounded, read-only analysis from Codex CLI/Desktop to a locally installed Claude Code CLI — sealed source context, structured results, fail-closed security.
 
-**Status:** R1 runtime candidate. Qualification stages S0–S3 implemented and automatically verified; S4–S12 (resumable sessions, patch candidates, managed test execution, repair loops) are on the roadmap and not yet implemented.
+**Status:** R1 release-qualified. R2 managed development tasks (isolated clone, patch candidates, registered tests, resumable control points, repair and accept/abandon decisions) are implemented and internally verified through the M5 Codex trace; production rollout of the R2 task surface remains capability-gated.
 
 ## What it does
 
@@ -50,6 +50,24 @@ Codex Host ──stdio/JSONL──▶ MCP server (mcp/server.mjs)
 ```
 
 Returns `{status, request_id, session{policy:"ephemeral"}, result{summary, findings, uncertainties, recommended_actions}, usage, limits, source_policy}` — critical/high findings must carry evidence citing a supplied `source_id` and line range, or the whole call fails as `INVALID_STRUCTURED_OUTPUT`.
+
+### Managed development tasks (R2)
+
+When the corresponding capability is qualified, Codex can delegate bounded implementation
+work in a task-specific isolated clone. Claude emits structured `TurnOutputV1` batches;
+Bridge enforces paths, patch transactions, registered-command policy, budgets, checkpoints,
+and evidence. The Bridge never writes the main workspace. Codex explicitly reviews the
+candidate artifact and records `accept` or `abandon`.
+
+| Tool | Purpose |
+|---|---|
+| `claude_task_create` / `claude_task_status` | Create and inspect a managed task |
+| `claude_task_run` / `claude_task_continue` | Run turns and perform structured rework/approval |
+| `claude_task_result` | Retrieve candidate patch and bound evidence |
+| `claude_task_decide` / `claude_task_cancel` | Record final verdict or cancel/reap |
+
+The first R2 release surface is `plan_only + patch_only`; `patch_test` requires an
+independently qualified SandboxBackend and registered command policy.
 
 ## Security model (fail-closed, layered)
 
@@ -120,7 +138,7 @@ Until `claude_setup` qualification succeeds, `claude_consult` reports `CAPABILIT
 | S1 | `claude_setup` environment qualification (identity/auth/surface probe) | implemented |
 | S2 | Ephemeral sealed consult (the runtime path above) | implemented |
 | S3 | Plugin distribution (artifact, marketplace, real CLI install lifecycle) | verification automated (not a live capability gate; `claude_setup` publishes S0–S2 only) |
-| S4–S12 | Typed review loops, resumable sessions, patch candidates, managed test execution, implement-test-repair | not implemented |
+| R2 M0–M5 | Managed task ledger, isolated patch flow, registered tests, repair loop and real Codex trace | implemented internally; capability-gated rollout |
 
 Host compatibility is tracked per-host in `docs/host-compat-matrix.md` — a capability qualified on one host is never inferred on another.
 
@@ -129,7 +147,7 @@ Host compatibility is tracked per-host in `docs/host-compat-matrix.md` — a cap
 ```sh
 npm install              # install eslint, typescript, @types/node
 npm test                 # unit + integration suites (node --test)
-npm run test:unit        # unit only
+npm run test:unit        # unit only (Node 20+ compatible)
 npm run test:audit       # historical P0/P1 regression audits
 npm run typecheck        # tsc --noEmit (strict checkJs)
 npm run lint             # local banned-pattern rules (eslint when installed, else built-in rules)

@@ -195,7 +195,7 @@ resume 循环。每次 boot 中断都以 `boot_interrupted` journal 条目落账
   ],
   "command_ids": ["auth-unit"],
   "budgets": {
-    "max_turns": 60,
+    "max_turns": 1000,
     "max_actions": 300,
     "max_wall_time_ms": 900000,
     "max_cost_usd": 1.5,

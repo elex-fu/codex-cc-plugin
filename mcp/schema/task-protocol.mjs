@@ -46,7 +46,9 @@ export const TASK_PROFILES = /** @type {const} */ (['plan_only', 'patch_only', '
 
 /** Bounded budget envelope (plan §4.2). Absolute ceilings, not defaults. */
 export const BUDGET_LIMITS = Object.freeze({
-  max_turns: Object.freeze({ minimum: 1, maximum: 500 }),
+  // Deep-development ceiling. Wall time, cost, action count and cancellation
+  // remain independent safety controls; this is not an unbounded loop.
+  max_turns: Object.freeze({ minimum: 1, maximum: 1000 }),
   max_actions: Object.freeze({ minimum: 1, maximum: 2000 }),
   max_wall_time_ms: Object.freeze({ minimum: 60_000, maximum: 7_200_000 }),
   max_cost_usd: Object.freeze({ minimum: 0.01, maximum: 20 }),

@@ -83,6 +83,16 @@ test('validateTaskSpec enforces budget ceilings', () => {
   assert.equal(validateTaskSpec(spec).valid, false);
 });
 
+test('deep-development turn budget accepts 1000 and rejects 1001', () => {
+  const accepted = validTaskSpec();
+  accepted.budgets.max_turns = 1000;
+  assert.equal(validateTaskSpec(accepted).valid, true);
+
+  const rejected = validTaskSpec();
+  rejected.budgets.max_turns = 1001;
+  assert.equal(validateTaskSpec(rejected).valid, false);
+});
+
 test('validateTaskSpec rejects malformed hashes and revisions', () => {
   const spec = validTaskSpec();
   spec.base_revision = 'abc123';
