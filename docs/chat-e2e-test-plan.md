@@ -299,6 +299,12 @@
 - [x] 请求面定谳：consult 管线顺序正确（schema→workspace→sources→**secret 扫描先于 capsule 构建**→尺寸界→adapter→结果校验）；工具列表按资格门动态暴露（§9/§16），R2 任务工具仅门 node:sqlite——run 时 modelFactory 无资格即 null → MODEL_UNAVAILABLE，创建/运行分离语义正确；重复活跃请求 ID 多点拒绝；INTERNAL_ERROR 客户端屏蔽但 stderr+bridge-error.log 双通道落盘（trace 教训的固化）；setup 成功发布后发 tools/list_changed 通知
 - [x] 生命周期面定谳：notifications/cancelled → scheduler.cancel → run abort 通道；响应 commit 协议（writer 失败即 shutdown）；beginShutdown 单例 draining + deadline 强退 + ledger best-effort close
 
+### 深审第二十八轮（2026-08-01）：createTask / continueTask 主体逐行通读（纯分析，零代码变更）
+
+- [x] createTask 逐行定谳：server 字段先拒、protected/seed 路径校验、seed hash 先验后建（§6 step 6）、命令策略冻结+p 补丁档创建时资格门（§16）、写域相交检查跳过同身份重放（含 seed_set_hash 四元组）、clone 拒绝即 failed+证据（§4.1 documented 边）、身份冲突 TASK_CONFLICT——与 §4.2/§6/§8/§12.1 吻合
+- [x] continueTask 六决策逐行定谳：feedback 结构化校验（summary 强制/hash 形状）、revision 五闸（server 字段/全 schema/身份五字段不可变/保护路径/写域相交）、命令重绑定走 LIVE 策略（§16 恢复语义）、resume 零残留门（-1 fail-closed）、retry 可重试集、approve/reject/approve_scope 各自 blocked_reason 绑定、request_changes 反馈强制规则（awaiting_review 必须反馈、blocked 可裸修订走预算路径）——与 §4.3/§4.4 吻合
+- [x] 疑点排除：approve/reject/approve_scope/request_changes 的 transitionState 返回值未检（resume/retry 检了）——看似并发 CAS 漏检，实则 handler 全同步（node:sqlite 同步 + 无 await），单事件循环内状态检查与迁移之间不可能插入第二个请求；非缺陷，立档说明
+
 ## 执行日志
 
 | 时间 | 事件 |
@@ -346,3 +352,4 @@
 | 2026-08-01 | 深审第二十五轮（process-supervisor 通读）：supervisor 全文件定谳；**修复 command-runner 缺直子进程 TERM→grace→KILL 升级——抗 TERM 注册命令永久挂死 run**（第二十二轮定谳的误判面；stash 验证以 120s 挂死形式实证）；524 项测试全绿 |
 | 2026-08-01 | 深审第二十六轮（runtime-adapter/task-model/errors 通读）：三面全文件定谳零缺口——密封调用构造与 §2.2 吻合、截断即 fail-closed、turnCapsFor 余额绑定闭环、错误注册表 code↔action 双射 + retryable 闭集；524 项测试全绿（纯分析轮） |
 | 2026-08-01 | 深审第二十七轮（server.mjs 通读）：启动配置/请求管线/生命周期三面定谳零缺口——secret 扫描先于 capsule、资格门动态工具暴露、创建/运行分离语义、INTERNAL_ERROR 双通道落盘、取消与关闭路径闭环；524 项测试全绿（纯分析轮） |
+| 2026-08-01 | 深审第二十八轮（createTask/continueTask 逐行通读）：六决策路径与 §4.3/§4.4 逐点吻合；transitionState 未检返回值疑点证伪（handler 全同步、单事件循环不可交错，非缺陷）；524 项测试全绿（纯分析轮） |
