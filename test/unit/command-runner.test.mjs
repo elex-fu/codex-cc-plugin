@@ -111,6 +111,40 @@ test('timeout kills the process group and marks the evidence', async () => {
   assert.equal(evidence.residual_processes === 0 || evidence.residual_processes === 1, true);
 });
 
+test('task-level timeout cap cannot be widened by the command definition', async () => {
+  const clone = makeClone();
+  const definition = {
+    argv: ['node', '-e', 'setInterval(() => {}, 1000)'],
+    cwd: '.', timeout_ms: 30_000, writable_paths: [], max_stdout_bytes: 65_536, max_stderr_bytes: 65_536,
+  };
+  const started = Date.now();
+  const { evidence } = await runRegisteredCommand({
+    cloneDir: clone, homeDir: home(), commandId: 'task-cap-test', definition,
+    commandDefinitionHash: commandDefinitionHash(definition), inputCheckpointHash: 'sha256:' + '0'.repeat(64),
+    timeoutMs: 300,
+  });
+  assert.equal(evidence.timed_out, true);
+  assert.ok(Date.now() - started < 10_000, 'task-level timeout must bound a long command definition');
+});
+
+test('caller cancellation terminates the command group and returns TASK_CANCELLED', async () => {
+  const clone = makeClone();
+  const definition = {
+    argv: ['node', '-e', 'setInterval(() => {}, 1000)'],
+    cwd: '.', timeout_ms: 30_000, writable_paths: [], max_stdout_bytes: 65_536, max_stderr_bytes: 65_536,
+  };
+  const controller = new AbortController();
+  const started = Date.now();
+  const pending = runRegisteredCommand({
+    cloneDir: clone, homeDir: home(), commandId: 'abort-test', definition,
+    commandDefinitionHash: commandDefinitionHash(definition), inputCheckpointHash: 'sha256:' + '0'.repeat(64),
+    signal: controller.signal,
+  });
+  setTimeout(() => controller.abort(), 100);
+  await assert.rejects(pending, (error) => error instanceof CommandExecutionError && error.code === 'TASK_CANCELLED');
+  assert.ok(Date.now() - started < 10_000, 'cancellation must terminate the command group');
+});
+
 test('a SIGTERM-trapping command is SIGKILLed after the grace window (plan §8)', { timeout: 20_000 }, async () => {
   const clone = makeClone();
   const definition = {

@@ -1,7 +1,0 @@
-diff --git a/src/version.txt b/src/version.txt
-index 03770cf2807eb9deaf78ed31477704b89f811f57..badc32fe36c71b03841c3422f129b03c04166246 100644
---- a/src/version.txt
-+++ b/src/version.txt
-@@ -1 +1 @@
--version=1
-+version=2

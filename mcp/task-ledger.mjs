@@ -243,6 +243,7 @@ export function computeCheckpoint(journalTipHash, changedFileManifestHash, taskS
  * @property {(taskId: string) => {tip_hash:string, seq:number}} journalTip
  * @property {(taskId: string, revision: {spec_revision:number, task_spec_hash:string, task_spec:unknown}) => Record<string, any>} reviseTaskSpec
  * @property {(taskId: string, limit?: number) => Array<Record<string, any>>} recentJournal
+ * @property {(taskId: string, kind: string) => Record<string, any> | null} latestJournalOfKind
  * @property {(taskId: string, snapshotHash: string) => Record<string, any>} sealSnapshot
  * @property {(taskId: string, binding: {policy_hash:string, resolved:Array<{command_id:string, command_definition_hash:string}>}) => Record<string, any>} sealCommandPolicy
  * @property {(taskId: string) => boolean} verifyCheckpoint
@@ -386,6 +387,9 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
     ),
     listJournalRecent: db.prepare(
       'SELECT * FROM journal WHERE task_id = ? ORDER BY seq DESC LIMIT ?',
+    ),
+    listJournalByKind: db.prepare(
+      'SELECT * FROM journal WHERE task_id = ? AND kind = ? ORDER BY seq DESC LIMIT 1',
     ),
     insertAction: db.prepare(`
       INSERT INTO actions (task_id, action_id, batch_id, request_hash, expected_checkpoint, result_hash, result_json, resulting_checkpoint, state, started_at, finished_at)
@@ -798,6 +802,16 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
      */
     recentJournal(taskId, limit = 5) {
       return /** @type {Array<Record<string, any>>} */ (statements.listJournalRecent.all(taskId, limit));
+    },
+
+    /**
+     * Return the latest journal entry of a specific kind without relying on
+     * an arbitrary recency window. Resume decisions remain recoverable after
+     * noisy long-running tasks.
+     * @param {string} taskId @param {string} kind
+     */
+    latestJournalOfKind(taskId, kind) {
+      return /** @type {Record<string, any> | null} */ (statements.listJournalByKind.get(taskId, kind) ?? null);
     },
 
     /**

@@ -472,6 +472,33 @@ test('blocked transitions require a known blocked_reason; leaving clears it', sk
   ledger.close();
 });
 
+test('latestJournalOfKind finds a decision beyond the recent-entry window', skip, () => {
+  const ledger = openTaskLedger(ledgerPath('latest-journal-kind'));
+  const { task } = ledger.createTask(taskRecord());
+  ledger.transitionState(task.task_id, { to: 'running', from: ['created'] });
+  ledger.transitionState(task.task_id, {
+    to: 'blocked',
+    from: ['running'],
+    blockedReason: 'MODEL_STUCK',
+    payload: { marker: 'control-point' },
+  });
+  // Add more than the historical resume window of eight entries.
+  for (let index = 0; index < 10; index += 1) {
+    ledger.transitionState(task.task_id, { to: 'running', from: ['blocked'], kind: 'continue_decision', payload: { index } });
+    if (index < 9) {
+      ledger.transitionState(task.task_id, {
+        to: 'blocked',
+        from: ['running'],
+        blockedReason: 'MODEL_STUCK',
+        payload: { index },
+      });
+    }
+  }
+  const latest = ledger.latestJournalOfKind(task.task_id, 'continue_decision');
+  assert.equal(JSON.parse(latest.payload_json).payload.index, 9);
+  ledger.close();
+});
+
 test('unavailable runtime fails closed with a stable code', { skip: supported ? 'runtime supported' : {} }, () => {
   assert.throws(
     () => openTaskLedger(ledgerPath('unavailable')),

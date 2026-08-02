@@ -63,6 +63,7 @@ const LOOP_CONTROL_TYPES = new Set(['finish', 'request_scope']);
 
 /** Actions that must be the sole action of their batch (§5.3 atomicity). */
 const SOLE_ACTION_TYPES = new Set(['finish', 'request_scope', 'apply_patch', 'run_registered_command']);
+const PATCH_RECOVERY_CODES = new Set(['PATCH_PARSE_ERROR', 'PATCH_CONTEXT_MISMATCH']);
 
 /** A model that repeats the same protocol failure is no longer making progress. */
 export const REPEATED_PATCH_REJECTION_LIMIT = 3;
@@ -183,7 +184,7 @@ function normalizeBudget(budgetUsed) {
  * @returns {{feedback?: Array<string | {id?: string, type?: string, summary: string, artifact_hash?: string}>, promptPayload?: Record<string, unknown>}}
  */
 function resumeContext(ledger, taskId) {
-  const decisionEntry = ledger.recentJournal(taskId, 8).find((entry) => entry.kind === 'continue_decision');
+  const decisionEntry = ledger.latestJournalOfKind(taskId, 'continue_decision');
   if (!decisionEntry) return {};
   try {
     const outer = JSON.parse(/** @type {string} */ (decisionEntry.payload_json));
@@ -212,7 +213,7 @@ function resumeContext(ledger, taskId) {
  * @param {(turn: {prompt:string, turnIndex:number, signal?:AbortSignal}) => Promise<string | {text:string, usage?:Record<string, number | null>}>} input.invokeModel
  * @param {AbortSignal} [input.signal]
  * @param {number} [input.maxTurnsThisRun] - run-tool invocation cap, distinct from the spec budget
- * @param {(inv: {cloneDir:string, homeDir:string, commandId:string, definition:Record<string, any>, commandDefinitionHash:string, inputCheckpointHash:string, signal?:AbortSignal}) => Promise<{evidence:Record<string, any>, stdout:string, stderr:string, scopeDiff:{changed:string[], created:string[], deleted:string[]}}>} [input.commandExecutor] - M3; patch_test only. Absent → run_registered_command is disabled (M4 qualifies the backend).
+ * @param {(inv: {cloneDir:string, homeDir:string, commandId:string, definition:Record<string, any>, commandDefinitionHash:string, inputCheckpointHash:string, timeoutMs?:number, signal?:AbortSignal}) => Promise<{evidence:Record<string, any>, stdout:string, stderr:string, scopeDiff:{changed:string[], created:string[], deleted:string[]}}>} [input.commandExecutor] - M3; patch_test only. Absent → run_registered_command is disabled (M4 qualifies the backend).
  * @returns {Promise<{outcome:string, state:string, detail:Record<string, unknown>}>}
  */
 export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal, maxTurnsThisRun = 1000, commandExecutor }) {
@@ -289,8 +290,10 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
     const requestedEnd = args.line_end === undefined ? null : Number(args.line_end);
     return Array.from(workingContext.values()).some((entry) => (
       entry.path === args.path
-      && Number(entry.line_start ?? 1) === lineStart
-      && (requestedEnd === null || Number(entry.line_end ?? -1) === requestedEnd)
+      && Number(entry.line_start ?? 1) <= lineStart
+      && (requestedEnd === null
+        ? Number(entry.line_end ?? -1) === Number(entry.total_lines ?? entry.line_end ?? -1)
+        : Number(entry.line_end ?? entry.total_lines ?? -1) >= requestedEnd)
     ));
   }
   restoreWorkingContext();
@@ -371,6 +374,7 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
       definition: entry.definition,
       commandDefinitionHash: entry.command_definition_hash,
       inputCheckpointHash: /** @type {string} */ (/** @type {Record<string, any>} */ (ledger.getTask(taskId)).current_checkpoint),
+      timeoutMs: Math.max(1, Number(budgets.max_wall_time_ms) - budget.wall_time_ms),
       signal,
     });
     // Command wall time debits the task budget exactly like model time
@@ -745,7 +749,7 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
       const rejectionCode = batchRejected.rejection.code;
       const rejectionCount = (rejectionCounts.get(rejectionCode) ?? 0) + 1;
       rejectionCounts.set(rejectionCode, rejectionCount);
-      if (rejectionCode === 'PATCH_PARSE_ERROR') {
+      if (PATCH_RECOVERY_CODES.has(rejectionCode)) {
         patchRecovery = { code: rejectionCode, count: rejectionCount };
         if (rejectionCount >= REPEATED_PATCH_REJECTION_LIMIT) {
           return blockOnModelStuck({
@@ -755,17 +759,22 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
           });
         }
       }
-      const recovery = rejectionCode === 'PATCH_PARSE_ERROR'
+      const recovery = PATCH_RECOVERY_CODES.has(rejectionCode)
         ? {
           mode: 'patch_recovery',
           do_not_read_again: true,
           required_action: 'apply_patch',
-          required_prefix: [
-            'diff --git a/<path> b/<path>',
-            '--- a/<path>',
-            '+++ b/<path>',
-            '@@ -oldStart,oldCount +newStart,newCount @@',
-          ],
+          ...(rejectionCode === 'PATCH_PARSE_ERROR' ? {
+            required_prefix: [
+              'diff --git a/<path> b/<path>',
+              '--- a/<path>',
+              '+++ b/<path>',
+              '@@ -oldStart,oldCount +newStart,newCount @@',
+            ],
+          } : {
+            repair_hint: 'adjust the hunk line numbers/context to match the cached source; use the first-divergence detail in the rejection message',
+          }),
+          patch_rejection_code: rejectionCode,
           patch_rejection_count: rejectionCount,
         }
         : undefined;
@@ -970,6 +979,10 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
     persistBudget({ actions: budget.actions + batch.actions.length });
     if (batch.actions.some((/** @type {Record<string, any>} */ action) => action.type === 'apply_patch')) {
       patchRecovery = null;
+      redundantReadCount = 0;
+    } else if (batch.actions.some((/** @type {Record<string, any>} */ action) => action.type !== 'read')) {
+      // A search/finish/request_scope is meaningful progress or a new
+      // control path; do not carry a stale redundant-read streak across it.
       redundantReadCount = 0;
     }
     prompt = injectPrompt({ turn_results: actionResults, current_checkpoint: checkpoint });

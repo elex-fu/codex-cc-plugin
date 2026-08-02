@@ -106,11 +106,12 @@ function sleep(ms) {
  * @param {string} input.commandDefinitionHash
  * @param {string} input.inputCheckpointHash - checkpoint before execution
  * @param {AbortSignal} [input.signal]
+ * @param {number} [input.timeoutMs] - task-level remaining wall-time cap
  * @param {string} [input.sandboxProfile] - M4: SBPL profile; when present the command runs under sandbox-exec
  * @returns {Promise<{evidence: Record<string, unknown>, stdout: string, stderr: string, scopeDiff: {changed:string[], created:string[], deleted:string[]}}>}
  */
 export async function runRegisteredCommand({
-  cloneDir, homeDir, commandId, definition, commandDefinitionHash, inputCheckpointHash, signal, sandboxProfile,
+  cloneDir, homeDir, commandId, definition, commandDefinitionHash, inputCheckpointHash, signal, timeoutMs: taskTimeoutMs, sandboxProfile,
 }) {
   const argv = /** @type {string[]} */ (definition.argv);
   const executable = resolveExecutable(/** @type {string} */ (argv[0]));
@@ -125,7 +126,10 @@ export async function runRegisteredCommand({
   const { env, environment_hash } = buildCommandEnvironment({ homeDir });
   const maxStdout = Number(definition.max_stdout_bytes);
   const maxStderr = Number(definition.max_stderr_bytes);
-  const timeoutMs = Number(definition.timeout_ms);
+  const definitionTimeoutMs = Number(definition.timeout_ms);
+  const timeoutMs = taskTimeoutMs === undefined
+    ? definitionTimeoutMs
+    : Math.min(definitionTimeoutMs, Math.max(1, Number(taskTimeoutMs)));
 
   const before = hashCloneTree(cloneDir);
   const startedAt = Date.now();

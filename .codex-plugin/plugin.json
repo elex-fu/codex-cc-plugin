@@ -1,6 +1,6 @@
 {
   "name": "claude-delegator",
-  "version": "0.1.0+codex.20260802002654",
+  "version": "0.1.0+codex.20260802003152",
   "description": "Delegate bounded read-only analysis to the local Claude Code CLI.",
   "author": {
     "name": "Codex CC Plugin Contributors"

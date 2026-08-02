@@ -143,6 +143,15 @@ const BARE_SERVICE_PATCH = [
   '+export function login() { return false; }',
 ].join('\n');
 
+const MISMATCH_SERVICE_PATCH = [
+  'diff --git a/src/auth/service.ts b/src/auth/service.ts',
+  '--- a/src/auth/service.ts',
+  '+++ b/src/auth/service.ts',
+  '@@ -1,1 +1,1 @@',
+  '-export function login() { return false; }',
+  '+export function login() { return true; }',
+].join('\n');
+
 const GIT_SERVICE_PATCH = [
   'diff --git a/src/auth/service.ts b/src/auth/service.ts',
   '--- a/src/auth/service.ts',
@@ -229,6 +238,33 @@ test('repeated cached reads during patch recovery are rejected and eventually bl
   assert.equal(outcome.detail.trigger, 'REDUNDANT_READ');
   assert.equal(ledger.getTask(taskId).blocked_reason, 'MODEL_STUCK');
   assert.equal(ledger.listActions(taskId).length, 1, 'duplicate reads do not advance the checkpoint');
+  ledger.close();
+});
+
+test('context-mismatch patch rejection receives recovery guidance and can self-correct', skip, async () => {
+  const repo = makeRepo();
+  const { ledger, task, cloneDir, taskId } = makeRunningTask(repo, {
+    objective: 'Update the login implementation.',
+    profile: 'patch_only',
+    allowed_paths: ['src/auth/service.ts'],
+    read_paths: ['src/auth/service.ts'],
+  });
+  const model = fakeModel([
+    () => readBatch(ledger, taskId, nextIds()),
+    () => patchBatch(ledger, taskId, nextIds(), MISMATCH_SERVICE_PATCH),
+    (prompt) => {
+      const feedback = JSON.parse(prompt);
+      assert.equal(feedback.turn_error, 'BATCH_REJECTED');
+      assert.equal(feedback.recovery.patch_rejection_code, 'PATCH_CONTEXT_MISMATCH');
+      assert.match(feedback.recovery.repair_hint, /line numbers|context/);
+      assert.ok(feedback.working_context.some((entry) => entry.path === 'src/auth/service.ts'));
+      return patchBatch(ledger, taskId, nextIds(), GIT_SERVICE_PATCH);
+    },
+    (prompt) => finishBatch(ledger, taskId, nextIds(), JSON.parse(prompt).turn_results[0].result_hash),
+  ]);
+  const outcome = await runTurnLoop({ ledger, task, cloneDir, invokeModel: model });
+  assert.equal(outcome.outcome, 'awaiting_review');
+  assert.equal(readFileSync(join(cloneDir, 'src/auth/service.ts'), 'utf8'), 'export function login() { return false; }\n');
   ledger.close();
 });
 
