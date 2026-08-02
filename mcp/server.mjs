@@ -348,6 +348,15 @@ function main() {
     maxQueue: MAX_QUEUE,
     queueTimeoutMs: QUEUE_TIMEOUT_MS,
   });
+  // Control-plane calls must remain observable while a long managed turn
+  // occupies the execution lane.  Without a separate scheduler, status,
+  // result and cancel requests queue behind the Claude process and can hit
+  // QUEUE_TIMEOUT even though the task itself is healthy.
+  const controlScheduler = createRequestScheduler({
+    maxConcurrent: 1,
+    maxQueue: Math.max(8, MAX_QUEUE),
+    queueTimeoutMs: QUEUE_TIMEOUT_MS,
+  });
   const lifecycle = createMcpLifecycle({ serverInfo: SERVER_INFO, capabilities: SERVER_CAPABILITIES });
   const writer = createJsonlWriter(process.stdout);
   const controlActive = new Set();
@@ -501,10 +510,10 @@ function main() {
   }
 
   /** @param {Record<string,unknown>} message */
-  function scheduleData(message) {
+  function scheduleData(message, activeScheduler = scheduler) {
     const id = /** @type {string|number} */ (message.id);
     const key = typedId(id);
-    if (controlActive.has(key) || scheduler.hasActive(id)) {
+    if (controlActive.has(key) || scheduler.hasActive(id) || controlScheduler.hasActive(id)) {
       void sendResponse(protocolError(id, -32600, 'Duplicate active request ID'));
       return;
     }
@@ -512,7 +521,7 @@ function main() {
       && parseToolCall(/** @type {Record<string,unknown>} */ (message.params ?? {}))?.name === 'claude_setup';
     let ticket;
     try {
-      ticket = scheduler.schedule({ requestId: id, run: (signal) => runData(message, signal) });
+      ticket = activeScheduler.schedule({ requestId: id, run: (signal) => runData(message, signal) });
     } catch (error) {
       void sendResponse(scheduledErrorResponse(message, error));
       return;
@@ -558,7 +567,10 @@ function main() {
         const params = message.params;
         if (params && typeof params === 'object' && !Array.isArray(params)) {
           const requestId = /** @type {Record<string,unknown>} */ (params).requestId;
-          if (typeof requestId === 'string' || Number.isSafeInteger(requestId)) scheduler.cancel(/** @type {string|number} */ (requestId));
+          if (typeof requestId === 'string' || Number.isSafeInteger(requestId)) {
+            scheduler.cancel(/** @type {string|number} */ (requestId));
+            controlScheduler.cancel(/** @type {string|number} */ (requestId));
+          }
         }
       }
       return;
@@ -578,7 +590,7 @@ function main() {
       const params = /** @type {Record<string,unknown>} */ (message.params ?? {});
       const call = parseToolCall(params);
       if (call?.name === 'claude_bridge_status') {
-        if (controlActive.has(key) || scheduler.hasActive(id)) {
+        if (controlActive.has(key) || scheduler.hasActive(id) || controlScheduler.hasActive(id)) {
           void sendResponse(protocolError(id, -32600, 'Duplicate active request ID'));
           return;
         }
@@ -590,11 +602,12 @@ function main() {
         void sendResponse({ jsonrpc: '2.0', id, result }, key);
         return;
       }
+      const controlCall = new Set(['claude_task_status', 'claude_task_result', 'claude_task_cancel', 'claude_task_continue']);
       if (!call || ![...Object.keys(TASK_TOOL_HANDLERS), 'claude_setup', 'claude_consult'].includes(call.name)) {
         void sendResponse(protocolError(id, -32601, 'tool not found'));
         return;
       }
-      scheduleData(message);
+      scheduleData(message, controlCall.has(call.name) ? controlScheduler : scheduler);
       return;
     }
     if (method === 'tools/list') {
@@ -635,6 +648,7 @@ function main() {
     shutdownPromise = (async () => {
       try {
         await scheduler.beginShutdown();
+        await controlScheduler.beginShutdown();
         await writer.flush();
       } catch {
         exitCode = 1;
