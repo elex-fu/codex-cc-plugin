@@ -64,6 +64,14 @@ const LOOP_CONTROL_TYPES = new Set(['finish', 'request_scope']);
 /** Actions that must be the sole action of their batch (§5.3 atomicity). */
 const SOLE_ACTION_TYPES = new Set(['finish', 'request_scope', 'apply_patch', 'run_registered_command']);
 
+/** A model that repeats the same protocol failure is no longer making progress. */
+export const REPEATED_PATCH_REJECTION_LIMIT = 3;
+/** A cached read must not consume another turn while recovering a patch. */
+export const REDUNDANT_READ_LIMIT = 2;
+/** Working context is prompt state, not an unbounded source exfiltration channel. */
+export const WORKING_CONTEXT_MAX_ENTRIES = 8;
+export const WORKING_CONTEXT_MAX_BYTES = 131_072;
+
 /** Action types the gate may execute per profile (M2: patch profiles gain apply_patch). */
 const PROFILE_GATE_TYPES = Object.freeze({
   plan_only: Object.freeze(['read', 'search']),
@@ -93,7 +101,10 @@ function actionContract(profile, commandIds = []) {
   ];
   if (profile !== 'plan_only') {
     lines.push(
-      '{"type":"apply_patch","arguments":{"format":"unified_diff","patch":"<unified diff>"}} as the sole action of its batch;',
+      '{"type":"apply_patch","arguments":{"format":"unified_diff","patch":"<full git-style unified diff>"}} as the sole action of its batch;',
+      'apply_patch patch format is strict: the first line MUST be "diff --git a/<path> b/<path>", followed by "--- a/<path>", "+++ b/<path>", and one or more "@@" hunks; a bare ---/+++ fragment is invalid;',
+      'minimal patch shape example (replace paths, line numbers, context and content with the actual file):',
+      'diff --git a/example.txt b/example.txt\n--- a/example.txt\n+++ b/example.txt\n@@ -1,1 +1,1 @@\n-old\n+new',
       'patch targets must stay inside allowed_paths, match current file content exactly (zero-fuzz) and contain no binary/mode/submodule changes;',
       'modifying an existing test file pauses the task for coordinator approval (control point)',
     );
@@ -111,7 +122,7 @@ function actionContract(profile, commandIds = []) {
  * The protocol brief injected as the first turn's prompt. Deliberately
  * explicit: Claude sees no tool list, only this contract.
  * @param {Record<string, any>} spec @param {string} checkpoint
- * @param {{feedback?: Array<string | {id?: string, type?: string, summary: string, artifact_hash?: string}>}} [resume] - latest continue_decision payload
+ * @param {{feedback?: Array<string | {id?: string, type?: string, summary: string, artifact_hash?: string}>, workingContext?: Array<Record<string, unknown>>}} [resume] - latest continue_decision payload
  */
 export function buildInitialPrompt(spec, checkpoint, resume = {}) {
   const lines = [
@@ -141,6 +152,10 @@ export function buildInitialPrompt(spec, checkpoint, resume = {}) {
         lines.push(`- ${prefix !== '' ? `${prefix} ` : ''}${item.summary}${suffix}`);
       }
     }
+  }
+  if (Array.isArray(resume.workingContext) && resume.workingContext.length > 0) {
+    lines.push('', 'working_context (successful reads from this task; unchanged files do not need to be read again):');
+    lines.push(JSON.stringify(resume.workingContext));
   }
   return lines.join('\n');
 }
@@ -213,6 +228,72 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
   // is the incremental state the checkpoint binds (plan §5.2/§7).
   const artifactsDir = join(dirname(cloneDir), 'artifacts');
   mkdirSync(artifactsDir, { recursive: true });
+
+  // Claude turns are intentionally stateless. Keep a bounded, reconstructible
+  // read cache so a rejected patch can be corrected without making the model
+  // spend another turn rediscovering unchanged source. The cache is rebuilt
+  // from ledger action results after a bridge restart; it never widens the
+  // task's read scope because every entry came from a gated read action.
+  /** @type {Map<string, Record<string, unknown>>} */
+  const workingContext = new Map();
+  /** @param {Record<string, unknown>} result @param {string | null | undefined} resultHash */
+  function rememberReadResult(result, resultHash) {
+    if (typeof result.path !== 'string' || typeof result.content !== 'string') return;
+    const key = `${result.path}:${String(result.line_start ?? 1)}:${String(result.line_end ?? '')}`;
+    workingContext.delete(key);
+    workingContext.set(key, {
+      path: result.path,
+      line_start: result.line_start,
+      line_end: result.line_end,
+      total_lines: result.total_lines,
+      content: result.content,
+      truncated: result.truncated === true,
+      ...(typeof resultHash === 'string' ? { evidence_hash: resultHash } : {}),
+    });
+    while (workingContext.size > WORKING_CONTEXT_MAX_ENTRIES) {
+      const oldest = workingContext.keys().next().value;
+      if (typeof oldest === 'string') workingContext.delete(oldest);
+      else break;
+    }
+  }
+  function restoreWorkingContext() {
+    for (const action of ledger.listActions(taskId)) {
+      if (typeof action.result_json !== 'string') continue;
+      try {
+        const result = JSON.parse(action.result_json);
+        rememberReadResult(result, action.result_hash);
+      } catch {
+        // A malformed historical result cannot be used as model context; the
+        // hash-chain and action record remain authoritative.
+      }
+    }
+  }
+  /** @returns {Array<Record<string, unknown>>} */
+  function promptWorkingContext() {
+    const selected = [];
+    let bytes = 0;
+    for (const entry of Array.from(workingContext.values()).reverse()) {
+      const serialized = JSON.stringify(entry);
+      const entryBytes = Buffer.byteLength(serialized, 'utf8');
+      if (selected.length > 0 && bytes + entryBytes > WORKING_CONTEXT_MAX_BYTES) continue;
+      selected.push(entry);
+      bytes += entryBytes;
+      if (bytes >= WORKING_CONTEXT_MAX_BYTES) break;
+    }
+    return selected.reverse();
+  }
+  /** @param {Record<string, unknown>} args */
+  function hasCachedRead(args) {
+    if (typeof args.path !== 'string') return false;
+    const lineStart = Number(args.line_start ?? 1);
+    const requestedEnd = args.line_end === undefined ? null : Number(args.line_end);
+    return Array.from(workingContext.values()).some((entry) => (
+      entry.path === args.path
+      && Number(entry.line_start ?? 1) === lineStart
+      && (requestedEnd === null || Number(entry.line_end ?? -1) === requestedEnd)
+    ));
+  }
+  restoreWorkingContext();
 
   // Debug side-channel: every turn's outcome lands in turn-trace.jsonl.
   // This is deliberately NOT the hash-chained journal — plan §5.3 forbids
@@ -347,6 +428,23 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
     return stop('blocked', { blocked_reason: 'BUDGET_EXHAUSTED', ...detail });
   }
 
+  /**
+   * A repeated protocol rejection is different from ordinary budget
+   * exhaustion: raising max_turns cannot repair a model that is emitting the
+   * same invalid shape. Surface a resumable control point with the actual
+   * trigger so Codex can revise the task or model policy deliberately.
+   * @param {Record<string, unknown>} detail
+   */
+  function blockOnModelStuck(detail) {
+    ledger.transitionState(taskId, {
+      to: 'blocked',
+      from: ['running'],
+      blockedReason: 'MODEL_STUCK',
+      payload: { blocked_reason: 'MODEL_STUCK', ...detail },
+    });
+    return stop('blocked', { blocked_reason: 'MODEL_STUCK', ...detail });
+  }
+
   /** @param {Partial<typeof budget>} patch */
   function persistBudget(patch) {
     Object.assign(budget, patch);
@@ -354,6 +452,12 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
   }
 
   const resume = resumeContext(ledger, taskId);
+
+  /** @type {Map<string, number>} */
+  const rejectionCounts = new Map();
+  /** @type {{code:string, count:number} | null} */
+  let patchRecovery = null;
+  let redundantReadCount = 0;
 
   // §2.2: every model invocation is a FRESH, stateless one-shot — context
   // lives only in the prompt. A bare results/error injection leaves the
@@ -378,12 +482,17 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
       replayed: payload.replayed === true ? true : undefined,
       message: typeof payload.message === 'string' ? payload.message.slice(0, 300) : undefined,
     });
-    return JSON.stringify({ task: taskBrief, ...payload });
+    const context = promptWorkingContext();
+    return JSON.stringify({
+      task: taskBrief,
+      ...(context.length > 0 ? { working_context: context } : {}),
+      ...payload,
+    });
   }
 
   let prompt = resume.promptPayload
     ? injectPrompt({ ...resume.promptPayload, note: 'the control point was approved and your patch committed; continue the task per this brief' })
-    : buildInitialPrompt(spec, task.current_checkpoint, resume);
+    : buildInitialPrompt(spec, task.current_checkpoint, { ...resume, workingContext: promptWorkingContext() });
   let turnsThisRun = 0;
 
   for (;;) {
@@ -551,6 +660,38 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
       });
       continue;
     }
+
+    // After a patch-format rejection the clone is unchanged and the latest
+    // successful read is already in working_context. Reject an identical
+    // read before it consumes an action/checkpoint, and stop after a second
+    // such attempt rather than allowing an unproductive read → retry loop.
+    if (patchRecovery !== null && batch.actions.length === 1 && batch.actions[0].type === 'read'
+      && hasCachedRead(batch.actions[0].arguments)) {
+      redundantReadCount += 1;
+      const redundantMessage = 'the requested file window is already present in working_context and the failed patch did not change the clone; emit a new apply_patch with a full git-style diff instead of reading again';
+      noteTurn({ kind: 'redundant_read', path: batch.actions[0].arguments.path, count: redundantReadCount });
+      if (redundantReadCount >= REDUNDANT_READ_LIMIT) {
+        return blockOnModelStuck({
+          trigger: 'REDUNDANT_READ',
+          rejection_code: patchRecovery.code,
+          rejection_count: patchRecovery.count,
+          redundant_read_count: redundantReadCount,
+        });
+      }
+      prompt = injectPrompt({
+        turn_error: 'REDUNDANT_READ',
+        message: redundantMessage,
+        recovery: {
+          mode: 'patch_recovery',
+          do_not_read_again: true,
+          required_action: 'apply_patch',
+          patch_rejection_code: patchRecovery.code,
+          patch_rejection_count: patchRecovery.count,
+        },
+        current_checkpoint: current.current_checkpoint,
+      });
+      continue;
+    }
     // --- validate + execute through the gate (plan §5.3) --------------
     /** @type {Array<Record<string, unknown>>} */
     const actionResults = [];
@@ -601,12 +742,40 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
       actionResults.push({ action_id: action.action_id, ok: true, result: gated.result, result_hash: resultHash });
     }
     if (batchRejected !== null) {
+      const rejectionCode = batchRejected.rejection.code;
+      const rejectionCount = (rejectionCounts.get(rejectionCode) ?? 0) + 1;
+      rejectionCounts.set(rejectionCode, rejectionCount);
+      if (rejectionCode === 'PATCH_PARSE_ERROR') {
+        patchRecovery = { code: rejectionCode, count: rejectionCount };
+        if (rejectionCount >= REPEATED_PATCH_REJECTION_LIMIT) {
+          return blockOnModelStuck({
+            trigger: 'REPEATED_REJECTION',
+            rejection_code: rejectionCode,
+            rejection_count: rejectionCount,
+          });
+        }
+      }
+      const recovery = rejectionCode === 'PATCH_PARSE_ERROR'
+        ? {
+          mode: 'patch_recovery',
+          do_not_read_again: true,
+          required_action: 'apply_patch',
+          required_prefix: [
+            'diff --git a/<path> b/<path>',
+            '--- a/<path>',
+            '+++ b/<path>',
+            '@@ -oldStart,oldCount +newStart,newCount @@',
+          ],
+          patch_rejection_count: rejectionCount,
+        }
+        : undefined;
       prompt = injectPrompt({
         turn_error: 'BATCH_REJECTED',
         message: `action ${batchRejected.action_id} rejected: ${batchRejected.rejection.code} — ${batchRejected.rejection.message}`,
         partial_results: actionResults,
         checkpoint_unchanged: true,
         current_checkpoint: current.current_checkpoint,
+        ...(recovery !== undefined ? { recovery } : {}),
       });
       continue;
     }
@@ -794,8 +963,15 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
         );
       }
       checkpoint = /** @type {string} */ (recorded.checkpoint);
+      if (action.type === 'read' && result.ok === true) {
+        rememberReadResult(/** @type {Record<string, unknown>} */ (result.result), /** @type {string | undefined} */ (result.result_hash));
+      }
     }
     persistBudget({ actions: budget.actions + batch.actions.length });
+    if (batch.actions.some((/** @type {Record<string, any>} */ action) => action.type === 'apply_patch')) {
+      patchRecovery = null;
+      redundantReadCount = 0;
+    }
     prompt = injectPrompt({ turn_results: actionResults, current_checkpoint: checkpoint });
   }
 }

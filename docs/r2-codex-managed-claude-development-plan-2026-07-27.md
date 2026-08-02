@@ -848,6 +848,7 @@ started_at / finished_at
 | `TEST_FAILED` | 带证据 request_changes |
 | `TEST_RESULT_UNKNOWN` | 重新运行测试 |
 | `BUDGET_EXHAUSTED` | Codex 决定追加预算或终止 |
+| `MODEL_STUCK` | 模型重复相同协议拒绝/冗余读取；修订任务或模型策略后 request_changes，或终止 |
 | `TASK_CANCELLED` | 不自动重试 |
 | `TASK_SCOPE_CONFLICT` | 调整任务拆分，使并行任务写路径不相交 |
 | `SEED_ARTIFACT_INVALID` | 确认上游 artifact 状态后重建任务 |
@@ -868,6 +869,11 @@ exit_code: -1}` 表达，Claude 经 turn feedback 看到并可重新运行，
 `BUDGET_EXHAUSTED` 不作为 MCP 错误出现：预算耗尽迁移为
 `blocked(blocked_reason="BUDGET_EXHAUSTED")`（§4.4），Codex 经
 `request_changes` 携带修订预算的 `revised_task_spec` 放行或终止任务。
+`MODEL_STUCK` 同样是可恢复的 blocked 控制点，不伪装成预算耗尽：当同一补丁
+协议拒绝重复出现，或模型在补丁拒绝后重复读取已缓存且未变化的文件窗口时，Bridge
+停止循环并记录触发原因；Codex 可通过 `request_changes` 修订目标/模型策略后恢复，
+或显式终止任务。无状态 turn 的最近成功读取以有界 `working_context` 回注，内容
+仅来自已通过 read gate 的 action result，不扩大任务读取范围。
 
 错误消息不能包含源文件正文、完整 patch、原始 prompt 或凭据。
 

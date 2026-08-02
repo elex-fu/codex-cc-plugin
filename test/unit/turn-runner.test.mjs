@@ -118,6 +118,40 @@ function finishBatch(ledger, taskId, { batchId, actionId }, evidenceHash, covera
   });
 }
 
+function patchBatch(ledger, taskId, { batchId, actionId }, patch) {
+  return JSON.stringify({
+    schema_version: 1,
+    task_id: taskId,
+    batch_id: batchId,
+    expected_checkpoint: ledger.getTask(taskId).current_checkpoint,
+    actions: [{
+      schema_version: 1,
+      task_id: taskId,
+      action_id: actionId,
+      type: 'apply_patch',
+      arguments: { format: 'unified_diff', patch },
+      reason: 'apply the implementation patch',
+    }],
+  });
+}
+
+const BARE_SERVICE_PATCH = [
+  '--- a/src/auth/service.ts',
+  '+++ b/src/auth/service.ts',
+  '@@ -1,1 +1,1 @@',
+  '-export function login() { return true; }',
+  '+export function login() { return false; }',
+].join('\n');
+
+const GIT_SERVICE_PATCH = [
+  'diff --git a/src/auth/service.ts b/src/auth/service.ts',
+  '--- a/src/auth/service.ts',
+  '+++ b/src/auth/service.ts',
+  '@@ -1,1 +1,1 @@',
+  '-export function login() { return true; }',
+  '+export function login() { return false; }',
+].join('\n');
+
 test('happy path: read → feedback → evidence-bound finish → awaiting_review', skip, async () => {
   const repo = makeRepo();
   const { ledger, task, cloneDir, taskId } = makeRunningTask(repo);
@@ -137,6 +171,64 @@ test('happy path: read → feedback → evidence-bound finish → awaiting_revie
   const budget = JSON.parse(ledger.getTask(taskId).budget_used);
   assert.equal(budget.turns, 2);
   assert.equal(budget.actions, 1);
+  ledger.close();
+});
+
+test('patch rejection keeps cached source and teaches the full git diff shape', skip, async () => {
+  const repo = makeRepo();
+  const { ledger, task, cloneDir, taskId } = makeRunningTask(repo, {
+    objective: 'Update the login implementation.',
+    profile: 'patch_only',
+    allowed_paths: ['src/auth/service.ts'],
+    read_paths: ['src/auth/service.ts'],
+  });
+  const model = fakeModel([
+    () => readBatch(ledger, taskId, nextIds()),
+    () => patchBatch(ledger, taskId, nextIds(), BARE_SERVICE_PATCH),
+    (prompt) => {
+      const feedback = JSON.parse(prompt);
+      assert.equal(feedback.turn_error, 'BATCH_REJECTED');
+      assert.equal(feedback.recovery.mode, 'patch_recovery');
+      assert.equal(feedback.recovery.do_not_read_again, true);
+      assert.ok(feedback.working_context.some((entry) => entry.path === 'src/auth/service.ts'));
+      assert.ok(feedback.task.action_contract.some((line) => line.includes('diff --git a/<path> b/<path>')));
+      assert.ok(feedback.task.action_contract.some((line) => line.includes('bare ---/+++ fragment is invalid')));
+      return patchBatch(ledger, taskId, nextIds(), GIT_SERVICE_PATCH);
+    },
+    (prompt) => finishBatch(ledger, taskId, nextIds(), JSON.parse(prompt).turn_results[0].result_hash),
+  ]);
+  const outcome = await runTurnLoop({ ledger, task, cloneDir, invokeModel: model });
+  assert.equal(outcome.outcome, 'awaiting_review');
+  assert.equal(readFileSync(join(cloneDir, 'src/auth/service.ts'), 'utf8'), 'export function login() { return false; }\n');
+  assert.equal(ledger.listActions(taskId).length, 3, 'rejected patch is not recorded as an action');
+  ledger.close();
+});
+
+test('repeated cached reads during patch recovery are rejected and eventually block as MODEL_STUCK', skip, async () => {
+  const repo = makeRepo();
+  const { ledger, task, cloneDir, taskId } = makeRunningTask(repo, {
+    objective: 'Update the login implementation.',
+    profile: 'patch_only',
+    allowed_paths: ['src/auth/service.ts'],
+    read_paths: ['src/auth/service.ts'],
+  });
+  let sawRedundantRead = false;
+  const model = fakeModel([
+    () => readBatch(ledger, taskId, nextIds()),
+    () => patchBatch(ledger, taskId, nextIds(), BARE_SERVICE_PATCH),
+    (prompt) => {
+      sawRedundantRead = JSON.parse(prompt).recovery.do_not_read_again === true;
+      return readBatch(ledger, taskId, nextIds());
+    },
+    () => readBatch(ledger, taskId, nextIds()),
+  ]);
+  const outcome = await runTurnLoop({ ledger, task, cloneDir, invokeModel: model });
+  assert.equal(sawRedundantRead, true);
+  assert.equal(outcome.outcome, 'blocked');
+  assert.equal(outcome.detail.blocked_reason, 'MODEL_STUCK');
+  assert.equal(outcome.detail.trigger, 'REDUNDANT_READ');
+  assert.equal(ledger.getTask(taskId).blocked_reason, 'MODEL_STUCK');
+  assert.equal(ledger.listActions(taskId).length, 1, 'duplicate reads do not advance the checkpoint');
   ledger.close();
 });
 
