@@ -1,14 +1,15 @@
 {
   "name": "claude-delegator",
   "version": "0.1.0",
-  "description": "Delegate bounded read-only analysis to the local Claude Code CLI.",
+  "description": "Use a local Claude Code CLI for bounded analysis and Codex-coordinated managed development.",
   "type": "module",
   "engines": {
     "node": ">=20"
   },
   "scripts": {
-    "test": "node --test",
-    "test:unit": "node --test test/unit/*.test.mjs",
+    "test": "node --test --test-concurrency=4",
+    "test:unit": "node --test --test-concurrency=4 test/unit/*.test.mjs",
+    "test:core": "node --test --test-concurrency=4 test/unit/plugin.test.mjs test/unit/managed-development-readiness.test.mjs test/unit/project-command-probe.test.mjs test/unit/candidate-verifier.test.mjs test/unit/task-ledger.test.mjs test/unit/task-tools.test.mjs test/integration/artifact-runtime.test.mjs test/integration/managed-canary-contract.test.mjs",
     "verify:artifact": "node --test test/integration/artifact-runtime.test.mjs",
     "verify:release": "node scripts/verify-release.mjs",
     "verify:release:artifact": "node scripts/verify-release.mjs --artifact-only",

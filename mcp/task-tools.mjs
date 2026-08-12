@@ -1,11 +1,10 @@
 /**
  * R2 managed-task MCP tools (plan §4): create / status / cancel / result.
  *
- * M0 scope: validate TaskSpecs, persist them in the task ledger, expose
- * state and cancellation. No model is invoked, no clone is created — run /
- * continue arrive with the Turn Protocol milestone. Because M0 creates no
- * clone, `workspace_snapshot_hash` (plan §6 step 7) stays null until M1;
- * the field is present from the start so the wire shape never changes.
+ * Task creation validates and persists the bounded TaskSpec, provisions an
+ * isolated clone, and exposes state/cancellation. Model turns remain explicit:
+ * only `claude_task_run` invokes the Turn Protocol, while status/result/list
+ * remain read-only recovery surfaces.
  *
  * Error catalog: plan §13 lives here, NOT in the R1 `errors.mjs` registry —
  * the R1 registry hash is bound into published S0 qualifications and must
@@ -21,16 +20,31 @@ import { join, resolve } from 'node:path';
 import { hashDomain } from './schema/canonical.mjs';
 import {
   TASK_SPEC_SCHEMA,
+  TASK_STATE_SEED_PREFIX,
+  isTaskStateSeedPath,
   validateTaskSpec,
 } from './schema/task-protocol.mjs';
-import { openTaskLedger } from './task-ledger.mjs';
+import { TASK_STATES, openTaskLedger } from './task-ledger.mjs';
 import { TOOL_RESULT_OUTPUT_SCHEMA } from './tool-result-projection.mjs';
 import { CloneRejection, createIsolatedClone } from './task-workspace.mjs';
-import { loadCommandPolicy, resolveTaskCommands } from './command-policy.mjs';
+import {
+  executableIdentityMatches,
+  loadCommandPolicy,
+  resolveExecutableIdentity,
+  resolveTaskCommands,
+} from './command-policy.mjs';
 import { ModelTurnError } from './task-model.mjs';
-import { runTurnLoop, commitApprovedPatch, PatchCommitError } from './turn-runner.mjs';
-import { runRegisteredCommand } from './command-runner.mjs';
+import {
+  runTurnLoop,
+  commitApprovedPatch,
+  PatchCommitError,
+  DOMAIN_TASK_DELTA,
+  DOMAIN_FINAL_SNAPSHOT,
+} from './turn-runner.mjs';
+import { CommandExecutionError, runRegisteredCommand } from './command-runner.mjs';
 import { buildSeatbeltProfile, loadSandboxQualification } from './sandbox-backend.mjs';
+import { captureDependencySnapshot } from './dependency-snapshot.mjs';
+import { probeProjectCommandPolicy } from './project-command-probe.mjs';
 
 export const DOMAIN_TASK_SPEC = 'task-spec';
 export const DOMAIN_WORKSPACE_IDENTITY = 'workspace-identity';
@@ -53,6 +67,10 @@ export const R2_TASK_ERROR_CODES = Object.freeze([
   'MODEL_UNAVAILABLE',
   'RESIDUAL_PROCESSES',
   'SANDBOX_UNAVAILABLE',
+  'TASK_RUNTIME_UNAVAILABLE',
+  'TASK_PROFILE_UNAVAILABLE',
+  'COMMAND_POLICY_MISSING',
+  'COMMAND_EXECUTABLE_UNAVAILABLE',
   'INTERNAL_ERROR',
 ]);
 
@@ -60,6 +78,12 @@ export const R2_TASK_ERROR_CODES = Object.freeze([
 const PROTECTED_POLICY_FILE = '.codex/claude-tasks.json';
 const PROTECTED_POLICY_DIR = '.codex';
 const PROTECTED_GIT_DIR = '.git';
+const SHA256_DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
+
+/** @param {string} artifactHash */
+function canonicalTaskSeedPath(artifactHash) {
+  return `${TASK_STATE_SEED_PREFIX}${artifactHash.slice('sha256:'.length)}.patch`;
+}
 
 /**
  * Failed-task terminal reasons a `retry` decision may resume (plan §4.4:
@@ -211,6 +235,9 @@ function seedArtifactViolation(pathSpec, seedPatchPaths) {
  * @returns {{ok:true, content:string} | {ok:false, message:string}}
  */
 function loadSeedPatch(canonicalRoot, seed) {
+  if (isTaskStateSeedPath(seed.patch_path)) {
+    return { ok: false, message: `seed patch_path uses the reserved task-state namespace: ${seed.patch_path}` };
+  }
   const segments = seed.patch_path.split('/').filter((s) => s !== '' && s !== '.');
   if (segments.some((s) => s === '..') || seed.patch_path.startsWith('/')) {
     return { ok: false, message: `seed patch_path escapes the workspace: ${seed.patch_path}` };
@@ -228,6 +255,66 @@ function loadSeedPatch(canonicalRoot, seed) {
     return { ok: false, message: `seed artifact hash mismatch for ${seed.patch_path}: declared ${seed.artifact_hash}, actual ${actual}` };
   }
   return { ok: true, content };
+}
+
+/**
+ * Read a seed from either the canonical project (legacy/path-bound input) or
+ * the task-owned artifact area (an explicitly approved inline dirty seed).
+ * Inline seed artifacts never rely on the target checkout after creation, so
+ * clone reprovision remains possible even when the user later edits the
+ * workspace or removes the original dirty diff.
+ * @param {string} canonicalRoot
+ * @param {string} taskDir
+ * @param {{artifact_hash:string, patch_path:string}} seed
+ * @returns {{ok:true, content:string} | {ok:false, message:string}}
+ */
+function loadTaskSeedPatch(canonicalRoot, taskDir, seed) {
+  if (isTaskStateSeedPath(seed.patch_path)) {
+    if (!SHA256_DIGEST_PATTERN.test(seed.artifact_hash)) {
+      return { ok: false, message: `inline seed artifact hash is invalid: ${seed.artifact_hash}` };
+    }
+    if (seed.patch_path !== canonicalTaskSeedPath(seed.artifact_hash)) {
+      return { ok: false, message: `inline seed artifact path is not canonical: ${seed.patch_path}` };
+    }
+    const segments = seed.patch_path.split('/');
+    const taskRoot = resolve(taskDir);
+    const absolute = resolve(taskRoot, ...segments);
+    if (absolute === taskRoot || !absolute.startsWith(`${taskRoot}/`)) {
+      return { ok: false, message: `inline seed artifact path escapes task state: ${seed.patch_path}` };
+    }
+    try {
+      if (!statSync(absolute).isFile()) throw new Error('not a file');
+      const content = readFileSync(absolute, 'utf8');
+      const actual = `sha256:${createHash('sha256').update(content).digest('hex')}`;
+      if (actual !== seed.artifact_hash) throw new Error('hash mismatch');
+      return { ok: true, content };
+    } catch {
+      return { ok: false, message: `inline seed artifact is not readable or hash-bound: ${seed.patch_path}` };
+    }
+  }
+  return loadSeedPatch(canonicalRoot, seed);
+}
+
+/** @param {string} taskDir @param {Array<{patch_path:string,content:string}>} artifacts */
+function persistInlineSeedArtifacts(taskDir, artifacts) {
+  for (const artifact of artifacts) {
+    const taskRoot = resolve(taskDir);
+    const actualHash = `sha256:${createHash('sha256').update(artifact.content).digest('hex')}`;
+    const expectedPath = canonicalTaskSeedPath(actualHash);
+    if (artifact.patch_path !== expectedPath || !isTaskStateSeedPath(artifact.patch_path)) {
+      throw new CloneRejection('SEED_PATCH_INVALID', 'inline seed artifact path/hash binding is invalid');
+    }
+    const absolute = resolve(taskRoot, ...artifact.patch_path.split('/'));
+    if (absolute === taskRoot || !absolute.startsWith(`${taskRoot}/`)) {
+      throw new CloneRejection('SEED_PATCH_INVALID', 'inline seed artifact path escapes task state');
+    }
+    mkdirSync(resolve(taskDir, 'artifacts', 'seed-inputs'), { recursive: true, mode: 0o700 });
+    try {
+      writeFileSync(absolute, artifact.content, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+    } catch {
+      throw new CloneRejection('SEED_PATCH_INVALID', 'inline seed artifact could not be persisted');
+    }
+  }
 }
 
 /**
@@ -261,7 +348,7 @@ export const TASK_TOOL_SCHEMAS = Object.freeze((() => {
   return [
     Object.freeze({
       name: 'claude_task_create',
-      description: 'Validate a TaskSpecV1 and create an isolated managed development task (no model use, no clone in M0).',
+      description: 'Validate a bounded TaskSpecV1 and create its isolated managed development task; model turns start only when Codex calls claude_task_run.',
       outputSchema: TOOL_RESULT_OUTPUT_SCHEMA,
       inputSchema: Object.freeze(createInput),
     }),
@@ -277,6 +364,27 @@ export const TASK_TOOL_SCHEMAS = Object.freeze((() => {
         type: 'object',
         properties: { task_id: { type: 'string' } },
         required: ['task_id'],
+        additionalProperties: false,
+      }),
+    }),
+    Object.freeze({
+      name: 'claude_task_list',
+      description: 'List bounded managed-task metadata for one workspace so Codex can recover a task after context loss or restart. No source or patch content is returned.',
+      outputSchema: TOOL_RESULT_OUTPUT_SCHEMA,
+      annotations: Object.freeze({ readOnlyHint: true }),
+      inputSchema: Object.freeze({
+        type: 'object',
+        properties: {
+          workspace_root: { type: 'string', minLength: 1, maxLength: 1024 },
+          states: {
+            type: 'array',
+            items: { type: 'string', enum: ['created', 'running', 'awaiting_review', 'blocked', 'interrupted', 'failed', 'accepted', 'abandoned', 'cancelled'] },
+            minItems: 1,
+            maxItems: 9,
+          },
+          limit: { type: 'integer', minimum: 1, maximum: 100 },
+        },
+        required: ['workspace_root'],
         additionalProperties: false,
       }),
     }),
@@ -360,7 +468,7 @@ export const TASK_TOOL_SCHEMAS = Object.freeze((() => {
     }),
     Object.freeze({
       name: 'claude_task_decide',
-      description: 'Record the coordinator\'s terminal verdict on the current candidate: accept or abandon. Binds expected_checkpoint and candidate_artifact_hash (candidate.patch_hash for patch profiles, journal_hash for plan_only) so a verdict can never land on a drifted candidate. Never touches the main workspace.',
+      description: 'Record the coordinator\'s terminal verdict on the current candidate: accept or abandon. Binds expected_checkpoint and candidate_artifact_hash plus candidate_delta_hash when a seeded task produced a task_delta artifact. Never touches the main workspace.',
       outputSchema: TOOL_RESULT_OUTPUT_SCHEMA,
       inputSchema: Object.freeze({
         type: 'object',
@@ -368,6 +476,7 @@ export const TASK_TOOL_SCHEMAS = Object.freeze((() => {
           task_id: { type: 'string' },
           expected_checkpoint: { type: 'string' },
           candidate_artifact_hash: { type: 'string' },
+          candidate_delta_hash: { type: 'string', pattern: '^sha256:[0-9a-f]{64}$' },
           decision: { type: 'string', enum: ['accept', 'abandon'] },
           summary: { type: 'string', maxLength: 2000 },
         },
@@ -384,6 +493,124 @@ function taskFailure(code, message, requestId) {
     throw new Error(`unknown R2 task error code: ${code}`);
   }
   return { status: 'failed', request_id: requestId, error: { code, message } };
+}
+
+/**
+ * Freeze the executable identity alongside each resolved command definition.
+ * The identity is part of the command-resolution journal payload and is
+ * rechecked immediately before a task turn runs.
+ * @param {Array<{command_id:string, definition:Record<string, any>, command_definition_hash:string}>} resolved
+ * @returns {{ok:true, resolved:Array<{command_id:string, definition:Record<string, any>, command_definition_hash:string, executable_identity:{realpath:string, sha256:string, size:number, qualification_id:string}}>} | {ok:false, executable:string}}
+ */
+function bindCommandExecutableIdentities(resolved) {
+  const bound = [];
+  for (const entry of resolved) {
+    const executable = String(entry.definition.argv[0]);
+    const identity = resolveExecutableIdentity(executable);
+    if (identity === null) return { ok: false, executable };
+    bound.push({ ...entry, executable_identity: identity });
+  }
+  return { ok: true, resolved: bound };
+}
+
+/** @param {{policyHash:string, resolved:Array<Record<string, any>>} | null} binding */
+function commandBindingEvidence(binding) {
+  if (binding === null) return {};
+  return {
+    command_policy_hash: binding.policyHash,
+    command_executable_identities: binding.resolved.map((entry) => ({
+      command_id: entry.command_id,
+      executable_identity: entry.executable_identity,
+    })),
+  };
+}
+
+/**
+ * Persist a bounded, read-only dependency/setup observation alongside the
+ * task artifacts.  A missing or rejected snapshot is recorded as such; it is
+ * never upgraded to a qualification and never triggers dependency install or
+ * network access.  The task's execution gates remain independently enforced.
+ * @param {string} taskDir
+ * @param {string} cloneDir
+ */
+function persistDependencySnapshotArtifact(taskDir, cloneDir) {
+  let snapshot;
+  try {
+    snapshot = captureDependencySnapshot(cloneDir);
+  } catch {
+    snapshot = {
+      ok: false,
+      status: 'rejected',
+      code: 'DEPENDENCY_SNAPSHOT_FAILED',
+      message: 'dependency snapshot failed closed',
+    };
+  }
+  const artifactsDir = join(taskDir, 'artifacts');
+  mkdirSync(artifactsDir, { recursive: true });
+  writeFileSync(
+    join(artifactsDir, 'dependency-snapshot.json'),
+    JSON.stringify(snapshot, null, 2),
+    'utf8',
+  );
+  return snapshot;
+}
+
+/**
+ * Persist a bounded, read-only project command-policy/executable probe beside
+ * the dependency snapshot.  This is diagnostic setup evidence only: an
+ * unavailable or rejected policy never changes task creation or profile
+ * readiness, and no command argv is executed here.
+ * @param {string} taskDir
+ * @param {string} workspaceRoot
+ */
+function persistProjectCommandProbeArtifact(taskDir, workspaceRoot) {
+  let probe;
+  try {
+    probe = probeProjectCommandPolicy(workspaceRoot);
+  } catch {
+    probe = {
+      ok: false,
+      status: 'rejected',
+      code: 'PROJECT_COMMAND_PROBE_FAILED',
+      message: 'project command probe failed closed',
+    };
+  }
+  const artifactsDir = join(taskDir, 'artifacts');
+  mkdirSync(artifactsDir, { recursive: true });
+  writeFileSync(
+    join(artifactsDir, 'project-command-probe.json'),
+    JSON.stringify(probe, null, 2),
+    'utf8',
+  );
+  return probe;
+}
+
+/**
+ * Read only the frozen executable qualification IDs for command evidence.
+ * Missing/legacy artifacts produce an empty map; the command drift gate has
+ * already handled any identity that is required for this task.
+ * @param {string} tasksDir
+ * @param {string} taskId
+ * @returns {Map<string, string>}
+ */
+function loadCommandQualificationIds(tasksDir, taskId) {
+  const ids = new Map();
+  const frozenPath = join(tasksDir, taskId, 'artifacts', 'resolved-commands.json');
+  if (!existsSync(frozenPath)) return ids;
+  try {
+    const frozen = /** @type {{commands?: Array<{command_id?: string, executable_identity?: {qualification_id?: string}}>}} */ (
+      JSON.parse(readFileSync(frozenPath, 'utf8'))
+    );
+    for (const entry of frozen.commands ?? []) {
+      if (typeof entry.command_id === 'string' && typeof entry.executable_identity?.qualification_id === 'string') {
+        ids.set(entry.command_id, entry.executable_identity.qualification_id);
+      }
+    }
+  } catch {
+    // A malformed legacy artifact remains bounded; drift/recovery handles the
+    // authorization failure before a command can be trusted.
+  }
+  return ids;
 }
 
 /**
@@ -459,7 +686,7 @@ export function detectVersionDrift({ spec, taskId, tasksDir }) {
   if (Array.isArray(spec.command_ids) && spec.command_ids.length > 0) {
     const frozenPath = join(tasksDir, taskId, 'artifacts', 'resolved-commands.json');
     if (existsSync(frozenPath)) {
-      const frozen = /** @type {{policy_hash?: string}} */ (JSON.parse(readFileSync(frozenPath, 'utf8')));
+      const frozen = /** @type {{policy_hash?: string, commands?: Array<{definition?: {argv?: string[]}, executable_identity?: {realpath?: string, sha256?: string, size?: number, qualification_id?: string}}>}} */ (JSON.parse(readFileSync(frozenPath, 'utf8')));
       const repo = verifyWorkspaceRepo(spec.workspace_root, spec.base_revision);
       if (!repo.ok) {
         return { signal: 'workspace', message: repo.message };
@@ -470,6 +697,20 @@ export function detectVersionDrift({ spec, taskId, tasksDir }) {
           signal: 'command_policy',
           message: 'workspace command policy drifted from the frozen task binding',
         };
+      }
+      for (const entry of frozen.commands ?? []) {
+        const executable = entry.definition?.argv?.[0];
+        const expected = entry.executable_identity;
+        // Legacy task artifacts predate executable identity binding; they
+        // retain the policy-hash drift check above and are not widened here.
+        if (typeof executable !== 'string' || expected === undefined) continue;
+        const current = resolveExecutableIdentity(executable);
+        if (!executableIdentityMatches(expected, current)) {
+          return {
+            signal: 'command_executable',
+            message: 'registered command executable drifted from the frozen task binding',
+          };
+        }
       }
     }
   }
@@ -505,9 +746,36 @@ export function openManagedTaskLedger(stateRoot, options = {}) {
 }
 
 /**
+ * Resolve a workspace identity for task discovery without requiring a base
+ * revision. Listing is intentionally scoped to an existing repository so a
+ * caller cannot use the ledger as a cross-workspace task index.
+ * @param {unknown} workspaceRoot
+ * @returns {{ok:true, canonicalRoot:string, workspaceIdentityHash:string} | {ok:false, code:string, message:string}}
+ */
+function resolveWorkspaceForListing(workspaceRoot) {
+  if (typeof workspaceRoot !== 'string' || workspaceRoot.length === 0 || workspaceRoot.length > 1024) {
+    return { ok: false, code: 'TASK_SPEC_INVALID', message: 'workspace_root must be a non-empty path of at most 1024 characters' };
+  }
+  try {
+    const canonicalRoot = realpathSync(workspaceRoot);
+    if (!statSync(canonicalRoot).isDirectory()) throw new Error('not a directory');
+    statSync(resolve(canonicalRoot, '.git'));
+    return {
+      ok: true,
+      canonicalRoot,
+      workspaceIdentityHash: hashDomain(DOMAIN_WORKSPACE_IDENTITY, { canonical_root: canonicalRoot }),
+    };
+  } catch {
+    return { ok: false, code: 'TASK_SPEC_INVALID', message: 'workspace_root is not an existing git repository' };
+  }
+}
+
+/**
  * @param {Record<string, any>} task @param {Record<string, any>} [extra]
  */
 function taskView(task, extra = {}) {
+  const phase = taskPhase(task.state, task.blocked_reason);
+  const recommendedNextAction = taskNextAction(task.state, task.blocked_reason, task.terminal_reason);
   return {
     task_id: task.task_id,
     task_key: task.task_key,
@@ -518,6 +786,8 @@ function taskView(task, extra = {}) {
     workspace_snapshot_hash: task.workspace_snapshot_hash,
     state: task.state,
     profile: task.profile,
+    phase,
+    recommended_next_action: recommendedNextAction,
     blocked_reason: task.blocked_reason ?? null,
     current_checkpoint: task.current_checkpoint,
     budget_used: JSON.parse(/** @type {string} */ (task.budget_used)),
@@ -526,6 +796,53 @@ function taskView(task, extra = {}) {
     updated_at: task.updated_at,
     ...extra,
   };
+}
+
+/** @param {string} state @param {string | null | undefined} _blockedReason */
+function taskPhase(state, _blockedReason) {
+  if (state === 'created') return 'preparing';
+  if (state === 'running') return 'reading';
+  if (state === 'awaiting_review') return 'review';
+  if (state === 'interrupted' || state === 'blocked') return 'blocked';
+  return 'terminal';
+}
+
+/** @param {string} state @param {string | null | undefined} blockedReason @param {string | null | undefined} terminalReason */
+function taskNextAction(state, blockedReason, terminalReason) {
+  if (state === 'created' || state === 'running') return 'run';
+  if (state === 'awaiting_review') return 'review_candidate';
+  if (state === 'interrupted') return 'resume_or_cancel';
+  if (state === 'failed') return RETRYABLE_TERMINAL_REASONS.includes(terminalReason ?? '') ? 'retry_or_recreate' : 'recreate_or_abandon';
+  if (state === 'blocked') {
+    if (blockedReason === 'TEST_MODIFICATION_APPROVAL_REQUIRED') return 'approve_or_reject_test_change';
+    if (blockedReason === 'SCOPE_APPROVAL_REQUIRED') return 'approve_scope_or_request_changes';
+    if (blockedReason === 'BUDGET_EXHAUSTED') return 'revise_budget_or_cancel';
+    if (blockedReason === 'VERSION_DRIFT') return 'requalify_or_revise';
+    if (blockedReason === 'MODEL_STUCK') return 'request_changes_or_abandon';
+    return 'continue_or_cancel';
+  }
+  if (state === 'accepted') return 'integrated';
+  if (state === 'abandoned' || state === 'cancelled') return 'terminal';
+  return 'inspect';
+}
+
+/**
+ * Infer a bounded action type from a persisted action result. Action rows do
+ * not carry the model's envelope type as a separate column; read/search and
+ * patch result shapes are still unambiguous, while command/finish results
+ * already include an explicit `type`. Only the type label is retained here —
+ * result bodies never leave the task store through status/list.
+ * @param {unknown} payload
+ * @returns {string}
+ */
+function progressActionType(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return 'action';
+  const value = /** @type {Record<string, unknown>} */ (payload);
+  if (typeof value.type === 'string') return value.type;
+  if (typeof value.path === 'string' && typeof value.content === 'string') return 'read';
+  if (typeof value.query === 'string' && Array.isArray(value.results)) return 'search';
+  if (typeof value.patch_hash === 'string' && typeof value.changed_file_manifest_hash === 'string') return 'apply_patch';
+  return 'action';
 }
 
 /**
@@ -553,6 +870,183 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
     const candidatePatchPath = join(tasksDir, task.task_id, 'artifacts', 'candidate.patch');
     const patchText = existsSync(candidatePatchPath) ? readFileSync(candidatePatchPath, 'utf8') : '';
     return `sha256:${createHash('sha256').update(patchText).digest('hex')}`;
+  }
+
+  /**
+   * Read and verify the complete seeded→final candidate artifact. A metadata
+   * file is not trusted merely because its `task_delta_hash` is shaped like a
+   * digest: the referenced patch bytes must exist and hash to that digest.
+   * This keeps taskResult and taskDecide fail-closed if the task store is
+   * tampered with between review and the final verdict.
+   * @param {Record<string, any>} task
+   * @returns {{ok:true, present:false, metadata:null, text:''} | {ok:true, present:true, metadata:Record<string, any>, text:string} | {ok:false, message:string}}
+   */
+  function readCandidateDelta(task) {
+    const metadataPath = join(tasksDir, task.task_id, 'artifacts', 'task-delta.json');
+    if (!existsSync(metadataPath)) return { ok: true, present: false, metadata: null, text: '' };
+    const digest = /^sha256:[0-9a-f]{64}$/;
+    let metadata;
+    try {
+      metadata = JSON.parse(readFileSync(metadataPath, 'utf8'));
+    } catch {
+      return { ok: false, message: 'seeded task delta metadata is unreadable' };
+    }
+    if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) {
+      return { ok: false, message: 'seeded task delta metadata is invalid' };
+    }
+    const record = /** @type {Record<string, any>} */ (metadata);
+    // Bind the delta to the seed chain persisted in the authoritative task
+    // row.  Checking only the delta's self-consistent seed_set_hash would let
+    // a tampered task artifact replace that context and recompute all derived
+    // snapshot/binding hashes without matching the task that produced it.
+    let taskSeedHashes;
+    try {
+      taskSeedHashes = JSON.parse(task.seed_artifact_hashes ?? '[]');
+    } catch {
+      return { ok: false, message: 'task seed artifact list is unreadable' };
+    }
+    const seedDigest = /^sha256:[0-9a-f]{64}$/;
+    if (!Array.isArray(taskSeedHashes) || taskSeedHashes.some((hash) => typeof hash !== 'string' || !seedDigest.test(hash))) {
+      return { ok: false, message: 'task seed artifact list is invalid' };
+    }
+    const expectedTaskSeedSetHash = hashDomain(DOMAIN_TASK_SEED_SET, [...taskSeedHashes].sort());
+    if (typeof task.seed_set_hash !== 'string'
+      || !seedDigest.test(task.seed_set_hash)
+      || task.seed_set_hash !== expectedTaskSeedSetHash) {
+      return { ok: false, message: 'task seed chain binding is invalid' };
+    }
+    if (!digest.test(record.seed_set_hash)
+      || !digest.test(record.seeded_snapshot_hash)
+      || !digest.test(record.final_snapshot_hash)
+      || !digest.test(record.task_delta_hash)
+      || !digest.test(record.task_delta_binding_hash)
+      || !/^[0-9a-f]{40,64}$/.test(record.seeded_tree_hash ?? '')
+      || !/^[0-9a-f]{40,64}$/.test(record.final_tree_hash ?? '')) {
+      return { ok: false, message: 'seeded task delta metadata has invalid binding fields' };
+    }
+    if (record.seed_set_hash !== expectedTaskSeedSetHash
+      || !Array.isArray(record.seed_artifact_hashes)
+      || record.seed_artifact_hashes.length !== taskSeedHashes.length
+      || record.seed_artifact_hashes.some((hash, index) => hash !== taskSeedHashes[index])) {
+      return { ok: false, message: 'seeded task delta seed chain does not match the task binding' };
+    }
+    if (record.base_revision !== task.base_revision) {
+      return { ok: false, message: 'seeded task delta base revision does not match the task binding' };
+    }
+    const expectedFinalSnapshotHash = hashDomain(DOMAIN_FINAL_SNAPSHOT, {
+      base_revision: record.base_revision,
+      seed_set_hash: record.seed_set_hash,
+      seeded_tree_hash: record.seeded_tree_hash,
+      seeded_snapshot_hash: record.seeded_snapshot_hash,
+      final_tree_hash: record.final_tree_hash,
+    });
+    if (expectedFinalSnapshotHash !== record.final_snapshot_hash) {
+      return { ok: false, message: 'seeded task delta final snapshot binding is invalid' };
+    }
+    const expectedBindingHash = hashDomain(DOMAIN_TASK_DELTA, {
+      base_revision: record.base_revision,
+      seed_set_hash: record.seed_set_hash,
+      seeded_tree_hash: record.seeded_tree_hash,
+      seeded_snapshot_hash: record.seeded_snapshot_hash,
+      final_tree_hash: record.final_tree_hash,
+      final_snapshot_hash: record.final_snapshot_hash,
+      task_delta_hash: record.task_delta_hash,
+    });
+    if (expectedBindingHash !== record.task_delta_binding_hash) {
+      return { ok: false, message: 'seeded task delta binding hash is invalid' };
+    }
+    const relativePath = record.task_delta_path;
+    if (typeof relativePath !== 'string'
+      || relativePath.length === 0
+      || relativePath.startsWith('/')
+      || relativePath.includes('\\')
+      || relativePath.includes('\0')
+      || relativePath.split('/').some((part) => part.length === 0 || part === '.' || part === '..')) {
+      return { ok: false, message: 'seeded task delta path is invalid' };
+    }
+    const deltaPath = join(tasksDir, task.task_id, relativePath);
+    let text;
+    try {
+      if (!existsSync(deltaPath)) return { ok: false, message: 'seeded task delta patch is missing' };
+      text = readFileSync(deltaPath, 'utf8');
+    } catch {
+      return { ok: false, message: 'seeded task delta patch is unreadable' };
+    }
+    const actualHash = `sha256:${createHash('sha256').update(text).digest('hex')}`;
+    if (actualHash !== record.task_delta_hash) {
+      return { ok: false, message: 'seeded task delta patch hash does not match its metadata' };
+    }
+    return { ok: true, present: true, metadata: record, text };
+  }
+
+  /**
+   * Bounded progress metadata for status/list. This deliberately projects
+   * action types and counts only; prompts, source bodies and patch contents
+   * remain behind claude_task_result and are never included in discovery.
+   * @param {Record<string, any>} task
+   */
+  function taskProgress(task) {
+    const actions = typeof ledger.listActions === 'function' ? ledger.listActions(task.task_id) : [];
+    let lastActionType = null;
+    let lastActionAt = null;
+    let commandCount = 0;
+    let latestTestExitCode = null;
+    for (const action of actions) {
+      let payload = null;
+      try { payload = JSON.parse(/** @type {string} */ (action.result_json)); } catch { /* malformed evidence stays opaque */ }
+      const actionType = progressActionType(payload);
+      if (actionType === 'run_registered_command') {
+        commandCount += 1;
+        const exitCode = payload.evidence?.exit_code;
+        latestTestExitCode = Number.isSafeInteger(exitCode) ? exitCode : null;
+      }
+      lastActionType = actionType;
+      lastActionAt = action.finished_at ?? action.started_at ?? null;
+    }
+    const manifestPath = join(tasksDir, task.task_id, 'artifacts', 'manifest.json');
+    let changedFileCount = 0;
+    if (existsSync(manifestPath)) {
+      try {
+        const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+        if (manifest && typeof manifest === 'object' && !Array.isArray(manifest)) {
+          changedFileCount = Object.keys(manifest).length;
+        }
+      } catch { /* status remains bounded when an artifact is incomplete */ }
+    }
+    const candidateAvailable = task.profile === 'plan_only'
+      ? actions.some((action) => {
+          try { return progressActionType(JSON.parse(/** @type {string} */ (action.result_json))) === 'finish'; } catch { return false; }
+        })
+      : existsSync(join(tasksDir, task.task_id, 'artifacts', 'candidate.patch'));
+    let remainingBudget = null;
+    try {
+      const spec = JSON.parse(/** @type {string} */ (task.task_spec_json));
+      const used = JSON.parse(/** @type {string} */ (task.budget_used));
+      const budgets = spec.budgets ?? {};
+      remainingBudget = {
+        turns: Math.max(0, Number(budgets.max_turns ?? 0) - Number(used.turns ?? 0)),
+        actions: Math.max(0, Number(budgets.max_actions ?? 0) - Number(used.actions ?? 0)),
+        cost_usd: Math.max(0, Number(budgets.max_cost_usd ?? 0) - Number(used.cost_usd ?? 0)),
+        wall_time_ms: Math.max(0, Number(budgets.max_wall_time_ms ?? 0) - Number(used.wall_time_ms ?? 0)),
+      };
+    } catch { /* malformed legacy rows keep remaining_budget null */ }
+    const phase = task.state === 'running'
+      ? (['read', 'search', 'read_file'].includes(lastActionType ?? '') ? 'reading'
+        : lastActionType === 'apply_patch' ? 'patching'
+          : lastActionType === 'run_registered_command' ? 'testing' : 'reading')
+      : taskPhase(task.state, task.blocked_reason);
+    return {
+      candidate_available: candidateAvailable,
+      action_count: actions.length,
+      command_count: commandCount,
+      test_record_count: commandCount,
+      latest_test_exit_code: latestTestExitCode,
+      changed_file_count: changedFileCount,
+      last_action_type: lastActionType,
+      last_action_at: lastActionAt,
+      remaining_budget: remainingBudget,
+      phase,
+    };
   }
 
   /**
@@ -599,8 +1093,43 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
         return { body: taskFailure('TASK_SPEC_INVALID', `TaskSpec validation failed: ${reasons}`, requestId), isError: true };
       }
 
-      const typed = /** @type {Record<string, any>} */ (spec);
-      const seedPaths = typed.seed_patches.map(/** @param {{patch_path:string}} s */ (s) => s.patch_path);
+      const rawTyped = /** @type {Record<string, any>} */ (spec);
+      /**
+       * Normalize explicitly supplied inline seed content into a task-owned
+       * artifact path before hashing/persisting the TaskSpec. The raw bytes
+       * are retained only in memory until the task row exists; the ledger
+       * stores the deterministic path + hash, never the patch body.
+       */
+      /** @type {Array<{artifact_hash:string, patch_path:string}>} */
+      const normalizedSeedSpecs = [];
+      /** @type {Array<{patch_path:string, content:string}>} */
+      const inlineSeedArtifacts = [];
+      /** @type {Map<string, string>} */
+      const inlineSeedByPath = new Map();
+      for (const seed of /** @type {Array<{artifact_hash:string,patch_path?:string,content?:string}>} */ (rawTyped.seed_patches)) {
+        if (typeof seed.content === 'string') {
+          const actual = `sha256:${createHash('sha256').update(seed.content).digest('hex')}`;
+          if (actual !== seed.artifact_hash) {
+            return { body: taskFailure('SEED_ARTIFACT_INVALID', 'inline seed artifact hash mismatch', requestId), isError: true };
+          }
+          const patchPath = `artifacts/seed-inputs/${seed.artifact_hash.slice('sha256:'.length)}.patch`;
+          normalizedSeedSpecs.push({ artifact_hash: seed.artifact_hash, patch_path: patchPath });
+          if (!inlineSeedByPath.has(patchPath)) {
+            inlineSeedByPath.set(patchPath, seed.content);
+            inlineSeedArtifacts.push({ patch_path: patchPath, content: seed.content });
+          }
+        } else {
+          const patchPath = /** @type {string} */ (seed.patch_path);
+          normalizedSeedSpecs.push({ artifact_hash: seed.artifact_hash, patch_path: patchPath });
+        }
+      }
+      const typed = /** @type {Record<string, any>} */ ({ ...rawTyped, seed_patches: normalizedSeedSpecs });
+      // Task-owned inline seed artifacts live outside the repository clone;
+      // only legacy workspace-relative seed paths participate in repository
+      // write-scope overlap checks.
+      const seedPaths = typed.seed_patches
+        .filter(/** @param {{patch_path:string}} s */ (s) => !isTaskStateSeedPath(s.patch_path))
+        .map(/** @param {{patch_path:string}} s */ (s) => s.patch_path);
       for (const [field, pathSpecs] of [['allowed_paths', typed.allowed_paths], ['read_paths', typed.read_paths]]) {
         for (const pathSpec of /** @type {string[]} */ (pathSpecs)) {
           const violation = protectedPathViolation(pathSpec)
@@ -624,6 +1153,14 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
       /** @type {Array<{artifact_hash:string, content:string}>} */
       const seedPatches = [];
       for (const seed of /** @type {Array<{artifact_hash:string, patch_path:string}>} */ (typed.seed_patches)) {
+        const inlineContent = inlineSeedByPath.get(seed.patch_path);
+        if (inlineContent !== undefined) {
+          // Inline seeds were already hash-verified above. Keep the in-memory
+          // body for clone creation; persistence happens only after the
+          // ledger allocates the task directory.
+          seedPatches.push({ artifact_hash: seed.artifact_hash, content: inlineContent });
+          continue;
+        }
         const loaded = loadSeedPatch(repo.canonicalRoot, seed);
         if (!loaded.ok) {
           return { body: taskFailure('SEED_ARTIFACT_INVALID', loaded.message, requestId), isError: true };
@@ -639,7 +1176,7 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
       // Plan §8: command_ids resolve against the workspace command policy
       // at creation; the resolved definitions freeze as a task artifact
       // and the policy hash binds into the journal.
-      /** @type {{policyHash:string, resolved:Array<{command_id:string, definition:Record<string, any>, command_definition_hash:string}>} | null} */
+      /** @type {{policyHash:string, resolved:Array<{command_id:string, definition:Record<string, any>, command_definition_hash:string, executable_identity?:{realpath:string, sha256:string, size:number, qualification_id:string}}>} | null} */
       let commandBinding = null;
       if (typed.command_ids.length > 0) {
         const policy = loadCommandPolicy(repo.canonicalRoot);
@@ -650,7 +1187,18 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
         if ('error' in resolution) {
           return { body: taskFailure('TASK_SPEC_INVALID', resolution.error, requestId), isError: true };
         }
-        commandBinding = { policyHash: policy.policyHash, resolved: resolution.resolved };
+        const executableBinding = bindCommandExecutableIdentities(resolution.resolved);
+        if (!executableBinding.ok) {
+          return {
+            body: taskFailure(
+              'COMMAND_EXECUTABLE_UNAVAILABLE',
+              `command executable is unavailable on the fixed PATH: ${executableBinding.executable}`,
+              requestId,
+            ),
+            isError: true,
+          };
+        }
+        commandBinding = { policyHash: policy.policyHash, resolved: executableBinding.resolved };
       }
 
       // Plan §16 capability narrowing: a binding relevant to the requested
@@ -718,6 +1266,10 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
         // (submodule/LFS/symlink/special file) fails the whole creation and
         // the task record is marked failed with the rejection as evidence.
         try {
+          // Persist explicitly approved inline seeds in task state before
+          // provisioning the clone. The target checkout is never modified,
+          // and reprovision can later use this task-owned copy.
+          persistInlineSeedArtifacts(join(tasksDir, outcome.task.task_id), inlineSeedArtifacts);
           const clone = createIsolatedClone({
             tasksDir,
             taskId: outcome.task.task_id,
@@ -729,6 +1281,8 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
           if (seal.status === 'conflict') {
             return { body: taskFailure('TASK_CONFLICT', 'snapshot seal conflict', requestId), isError: true };
           }
+          persistDependencySnapshotArtifact(join(tasksDir, outcome.task.task_id), clone.cloneDir);
+          persistProjectCommandProbeArtifact(join(tasksDir, outcome.task.task_id), repo.canonicalRoot);
           if (commandBinding !== null) {
             const artifactsDir = join(tasksDir, outcome.task.task_id, 'artifacts');
             mkdirSync(artifactsDir, { recursive: true });
@@ -811,8 +1365,59 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
           ...taskView(task, {
             journal_seq: tip.seq,
             checkpoint_consistent: ledger.verifyCheckpoint(task.task_id),
+            ...taskProgress(task),
             ...(controlPoint !== undefined ? { control_point: controlPoint } : {}),
           }),
+        },
+        isError: false,
+      };
+    },
+
+    /**
+     * List recent task metadata for one workspace. This is a recovery and
+     * orchestration primitive, not a result transport: no task spec,
+     * prompts, source content or patch bytes leave the task store.
+     * @param {Record<string, unknown>} input
+     */
+    taskList(input) {
+      const requestId = randomUUID();
+      if (!input || typeof input !== 'object' || Array.isArray(input)) {
+        return { body: taskFailure('TASK_SPEC_INVALID', 'input must be an object', requestId), isError: true };
+      }
+      const typedInput = /** @type {Record<string, unknown>} */ (input);
+      const unknownKeys = Object.keys(typedInput).filter((key) => !['workspace_root', 'states', 'limit'].includes(key));
+      if (unknownKeys.length > 0) {
+        return { body: taskFailure('TASK_SPEC_INVALID', 'task list input contains unknown fields', requestId), isError: true };
+      }
+      const workspace = resolveWorkspaceForListing(typedInput.workspace_root);
+      if (!workspace.ok) {
+        return { body: taskFailure(workspace.code, workspace.message, requestId), isError: true };
+      }
+      const requestedStates = typedInput.states;
+      if (requestedStates !== undefined && (!Array.isArray(requestedStates)
+        || requestedStates.length === 0
+        || requestedStates.length > TASK_STATES.length
+        || requestedStates.some((state) => typeof state !== 'string' || !TASK_STATES.includes(/** @type {any} */ (state))))) {
+        return { body: taskFailure('TASK_SPEC_INVALID', 'states must contain only known task states', requestId), isError: true };
+      }
+      const limit = typedInput.limit === undefined ? 20 : typedInput.limit;
+      if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) {
+        return { body: taskFailure('TASK_SPEC_INVALID', 'limit must be an integer between 1 and 100', requestId), isError: true };
+      }
+      const rows = ledger.listTasksByWorkspace(workspace.workspaceIdentityHash, {
+        states: /** @type {string[] | undefined} */ (requestedStates),
+        limit,
+      });
+      const tasks = rows.map((task) => ({
+        ...taskView(task),
+        ...taskProgress(task),
+      }));
+      return {
+        body: {
+          status: 'completed',
+          request_id: requestId,
+          workspace_identity_hash: workspace.workspaceIdentityHash,
+          tasks,
         },
         isError: false,
       };
@@ -930,8 +1535,9 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
         if ('schema_version' in input.revised_spec || 'spec_revision' in input.revised_spec) {
           return { body: taskFailure('TASK_SPEC_INVALID', 'schema_version and spec_revision are server-managed', requestId), isError: true };
         }
-        const spec = { ...input.revised_spec, schema_version: 1, spec_revision: Number(task.spec_revision) + 1 };
-        const validation = validateTaskSpec(spec);
+        const spec = /** @type {Record<string, any>} */ ({ ...input.revised_spec, schema_version: 1, spec_revision: Number(task.spec_revision) + 1 });
+        const sameSeedBinding = JSON.stringify(spec.seed_patches) === JSON.stringify(currentSpec.seed_patches);
+        const validation = validateTaskSpec(spec, { allowTaskStateSeedPaths: sameSeedBinding });
         if (!validation.valid) {
           const reasons = validation.errors.map((e) => `${e.instance_path}: ${e.message}`).join('; ');
           return { body: taskFailure('TASK_SPEC_INVALID', `revised TaskSpec validation failed: ${reasons}`, requestId), isError: true };
@@ -973,7 +1579,7 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
       // This is the explicit re-authorization that clears a VERSION_DRIFT
       // command_policy block — without it the frozen artifact could never
       // catch up with a legitimately changed policy file.
-      /** @type {{policyHash:string, resolved:Array<{command_id:string, definition:Record<string, any>, command_definition_hash:string}>} | null} */
+      /** @type {{policyHash:string, resolved:Array<{command_id:string, definition:Record<string, any>, command_definition_hash:string, executable_identity?:{realpath:string, sha256:string, size:number, qualification_id:string}}>} | null} */
       let revisedCommandBinding = null;
       if (revised !== null && revised.spec.command_ids.length > 0) {
         const repo = verifyWorkspaceRepo(revised.spec.workspace_root, revised.spec.base_revision);
@@ -988,7 +1594,18 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
         if ('error' in resolution) {
           return { body: taskFailure('TASK_SPEC_INVALID', resolution.error, requestId), isError: true };
         }
-        revisedCommandBinding = { policyHash: policy.policyHash, resolved: resolution.resolved };
+        const executableBinding = bindCommandExecutableIdentities(resolution.resolved);
+        if (!executableBinding.ok) {
+          return {
+            body: taskFailure(
+              'COMMAND_EXECUTABLE_UNAVAILABLE',
+              `command executable is unavailable on the fixed PATH: ${executableBinding.executable}`,
+              requestId,
+            ),
+            isError: true,
+          };
+        }
+        revisedCommandBinding = { policyHash: policy.policyHash, resolved: executableBinding.resolved };
       }
 
       /** Apply the queued spec revision, mapping ledger conflicts. */
@@ -1174,7 +1791,7 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
           payload: {
             decision,
             feedback,
-            ...(revisedCommandBinding !== null ? { command_policy_hash: revisedCommandBinding.policyHash } : {}),
+            ...commandBindingEvidence(revisedCommandBinding),
           },
         });
         return {
@@ -1205,7 +1822,7 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
         payload: {
           decision,
           feedback,
-          ...(revisedCommandBinding !== null ? { command_policy_hash: revisedCommandBinding.policyHash } : {}),
+          ...commandBindingEvidence(revisedCommandBinding),
         },
       });
       return {
@@ -1303,8 +1920,9 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
         }
         /** @type {Array<{artifact_hash:string, content:string}>} */
         const seedPatches = [];
+        const taskDir = resolve(tasksDir, taskId);
         for (const seed of /** @type {Array<{artifact_hash:string, patch_path:string}>} */ (spec.seed_patches ?? [])) {
-          const loaded = loadSeedPatch(repo.canonicalRoot, seed);
+          const loaded = loadTaskSeedPatch(repo.canonicalRoot, taskDir, seed);
           if (!loaded.ok) {
             return { body: taskFailure('SEED_ARTIFACT_INVALID', `clone reprovision cannot re-verify seed: ${loaded.message}`, requestId), isError: true };
           }
@@ -1318,6 +1936,7 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
           seedPatches,
         });
         ledger.sealSnapshot(taskId, clone.snapshotHash);
+        persistDependencySnapshotArtifact(join(tasksDir, taskId), clone.cloneDir);
       }
 
       if (task.state !== 'running') {
@@ -1334,14 +1953,36 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
       if (spec.profile === 'patch_test') {
         const qualification = loadSandboxQualification(resolve(tasksDir, '..'));
         if (qualification.qualified) {
-          commandExecutor = async (/** @type {Record<string, any>} */ invocation) => runRegisteredCommand(/** @type {any} */ ({
-            ...invocation,
-            sandboxProfile: buildSeatbeltProfile({
-              cloneDir: invocation.cloneDir,
-              homeDir: invocation.homeDir,
-              writablePaths: /** @type {string[]} */ (invocation.definition.writable_paths ?? []),
-            }),
-          }));
+          const qualificationIds = loadCommandQualificationIds(tasksDir, taskId);
+          commandExecutor = async (/** @type {Record<string, any>} */ invocation) => {
+            // Re-check the capability at every command boundary. A long
+            // model turn must not carry an expired or replaced sandbox
+            // qualification into a new process spawn.
+            const currentQualification = loadSandboxQualification(resolve(tasksDir, '..'));
+            if (!currentQualification.qualified) {
+              throw new CommandExecutionError(
+                'SANDBOX_QUALIFICATION_DRIFT',
+                'sandbox qualification expired or changed before command spawn',
+              );
+            }
+            const result = await runRegisteredCommand(/** @type {any} */ ({
+              ...invocation,
+              sandboxProfile: buildSeatbeltProfile({
+                cloneDir: invocation.cloneDir,
+                homeDir: invocation.homeDir,
+                writablePaths: /** @type {string[]} */ (invocation.definition.writable_paths ?? []),
+              }),
+            }));
+            const qualificationId = qualificationIds.get(invocation.commandId);
+            if (qualificationId === undefined || !result.evidence || typeof result.evidence !== 'object') return result;
+            return {
+              ...result,
+              evidence: {
+                ...result.evidence,
+                executable_qualification_id: qualificationId,
+              },
+            };
+          };
         }
       }
       try {
@@ -1430,6 +2071,12 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
         const candidatePatchPath = join(tasksDir, task.task_id, 'artifacts', 'candidate.patch');
         const manifestPath = join(tasksDir, task.task_id, 'artifacts', 'manifest.json');
         const patchText = existsSync(candidatePatchPath) ? readFileSync(candidatePatchPath, 'utf8') : '';
+        const delta = readCandidateDelta(task);
+        if (!delta.ok) {
+          return { body: taskFailure('TASK_CONFLICT', delta.message, requestId), isError: true };
+        }
+        const deltaMetadata = delta.present ? delta.metadata : null;
+        const deltaText = delta.present ? delta.text : '';
         // §8 test evidence: each recorded command action contributes its
         // evidence with the resulting checkpoint filled from the ledger row.
         const testEvidence = ledger.listActions(task.task_id)
@@ -1454,6 +2101,17 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
           checkpoint_hash: task.current_checkpoint,
           patch: patchText,
           patch_hash: candidateArtifactHashFor(task),
+          ...(deltaMetadata !== null ? {
+            seed_set_hash: deltaMetadata.seed_set_hash,
+            seeded_tree_hash: deltaMetadata.seeded_tree_hash,
+            seeded_snapshot_hash: deltaMetadata.seeded_snapshot_hash,
+            final_tree_hash: deltaMetadata.final_tree_hash,
+            final_snapshot_hash: deltaMetadata.final_snapshot_hash,
+            task_delta: deltaText,
+            task_delta_hash: deltaMetadata.task_delta_hash,
+            task_delta_binding_hash: deltaMetadata.task_delta_binding_hash,
+            task_delta_path: deltaMetadata.task_delta_path,
+          } : {}),
           changed_file_manifest: existsSync(manifestPath) ? JSON.parse(readFileSync(manifestPath, 'utf8')) : {},
           changed_file_manifest_hash: task.changed_file_manifest_hash,
           test_evidence: testEvidence,
@@ -1523,13 +2181,32 @@ export function createTaskToolHandlers({ ledger, tasksDir, modelFactory, claudeE
           isError: true,
         };
       }
+      const delta = readCandidateDelta(task);
+      if (!delta.ok) {
+        return {
+          body: taskFailure('TASK_CONFLICT', delta.message, requestId),
+          isError: true,
+        };
+      }
+      const deltaHash = delta.present ? delta.metadata.task_delta_hash : null;
+      if (deltaHash !== null && input.candidate_delta_hash !== deltaHash) {
+        return {
+          body: taskFailure('TASK_CONFLICT', 'candidate_delta_hash does not match the current seeded task delta artifact', requestId),
+          isError: true,
+        };
+      }
       const to = decision === 'accept' ? 'accepted' : 'abandoned';
       const transition = ledger.transitionState(id, {
         to,
         from: ['awaiting_review'],
         terminalReason: decision === 'accept' ? 'TASK_ACCEPTED' : 'TASK_ABANDONED',
         kind: 'task_decision',
-        payload: { decision, summary, candidate_artifact_hash: artifactHash },
+        payload: {
+          decision,
+          summary,
+          candidate_artifact_hash: artifactHash,
+          ...(deltaHash !== null ? { candidate_delta_hash: deltaHash } : {}),
+        },
       });
       if (transition.status !== 'transitioned') {
         return {

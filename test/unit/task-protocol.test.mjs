@@ -128,6 +128,41 @@ test('validateTaskSpec enforces profile gating for commands and seeds', () => {
   assert.equal(validateTaskSpec(ok).valid, true);
 });
 
+test('validateTaskSpec enforces exactly one seed source', () => {
+  const neither = validTaskSpec();
+  neither.seed_patches = [{ artifact_hash: SHA }];
+  const neitherResult = validateTaskSpec(neither);
+  assert.equal(neitherResult.valid, false);
+  assert.equal(neitherResult.errors.some((error) => error.keyword === 'seed_source'), true);
+
+  const both = validTaskSpec();
+  both.seed_patches = [{ artifact_hash: SHA, patch_path: 'seed.patch', content: 'inline patch' }];
+  const bothResult = validateTaskSpec(both);
+  assert.equal(bothResult.valid, false);
+  assert.equal(bothResult.errors.some((error) => error.keyword === 'seed_source'), true);
+
+  const inline = validTaskSpec();
+  inline.seed_patches = [{ artifact_hash: SHA, content: 'inline patch' }];
+  assert.equal(validateTaskSpec(inline).valid, true);
+});
+
+test('validateTaskSpec applies seed content limits in UTF-8 bytes', () => {
+  const maxBytes = BUDGET_LIMITS.max_patch_bytes.maximum;
+  const within = '😀'.repeat(Math.floor(maxBytes / 4));
+  assert.equal(Buffer.byteLength(within, 'utf8'), maxBytes);
+  const accepted = validTaskSpec();
+  accepted.seed_patches = [{ artifact_hash: SHA, content: within }];
+  assert.equal(validateTaskSpec(accepted).valid, true);
+
+  const over = `${within}😀`;
+  assert.equal(Buffer.byteLength(over, 'utf8') > maxBytes, true);
+  const rejected = validTaskSpec();
+  rejected.seed_patches = [{ artifact_hash: SHA, content: over }];
+  const result = validateTaskSpec(rejected);
+  assert.equal(result.valid, false);
+  assert.equal(result.errors.some((error) => error.keyword === 'maxBytes'), true);
+});
+
 test('validateTaskSpec rejects duplicate dependencies, self-dependency and duplicate AC ids', () => {
   const dup = validTaskSpec();
   dup.depends_on = ['contract', 'contract'];

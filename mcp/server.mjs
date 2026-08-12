@@ -29,8 +29,10 @@ import { resolvePublishedReportsRoot } from './qualification-store.mjs';
 import { runQualification } from './qualification-runner.mjs';
 import { authorizeWorkspace, resolveWorkspacePolicy } from './workspace-policy.mjs';
 import { lookPath } from './bin-resolver.mjs';
-import { isTaskLedgerSupported } from './task-ledger.mjs';
+import { isTaskLedgerSupported, taskLedgerCapability } from './task-ledger.mjs';
 import { createTurnModel, turnCapsFor } from './task-model.mjs';
+import { loadSandboxQualification } from './sandbox-backend.mjs';
+import { probeProjectCommandPolicy } from './project-command-probe.mjs';
 import {
   TASK_TOOL_SCHEMAS,
   createTaskToolHandlers,
@@ -75,12 +77,18 @@ const SERVER_CAPABILITIES = Object.freeze({ tools: { listChanged: true } });
 
 const CLAUDE_SETUP_TOOL_SCHEMA = Object.freeze({
   name: 'claude_setup',
-  description: 'Plan qualification without model use (dry_run=true), or run and atomically publish bounded S0-S2 qualification using at most two model calls (dry_run=false).',
+  description: 'Plan qualification without model use (dry_run=true), or run and atomically publish bounded S0-S2 qualification using at most two model calls (dry_run=false). An optional workspace_root adds a read-only project command-policy readiness diagnostic.',
   inputSchema: {
     type: 'object',
     additionalProperties: false,
     properties: {
       dry_run: { type: 'boolean', description: 'Plan the setup canary without invoking the model.', default: true },
+      workspace_root: {
+        type: 'string',
+        minLength: 1,
+        maxLength: 4096,
+        description: 'Optional absolute project root for read-only command-policy/executable readiness diagnostics.',
+      },
     },
   },
   outputSchema: TOOL_RESULT_OUTPUT_SCHEMA,
@@ -141,6 +149,175 @@ async function consultCapability(signal) {
       report_hash: null,
     };
   }
+}
+
+/**
+ * Stable, setup-level projection of the project command-policy probe.  The
+ * probe result is intentionally reduced to hashes, command IDs and bounded
+ * availability states: argv, executable paths and policy bodies never cross
+ * the MCP boundary.  This object is diagnostic evidence only; it is never
+ * consulted by task creation or task-run gates.
+ */
+export const PROJECT_COMMAND_READINESS_SCHEMA_VERSION = 1;
+
+/** @param {unknown} probe @param {boolean} requested */
+export function projectCommandPolicyReadiness(probe, requested = true) {
+  const base = {
+    schema_version: PROJECT_COMMAND_READINESS_SCHEMA_VERSION,
+    diagnostic_only: true,
+    requested,
+    policy_hash: null,
+    commands: [],
+  };
+  if (!requested) {
+    return {
+      ...base,
+      status: 'not_requested',
+      code: 'WORKSPACE_ROOT_NOT_PROVIDED',
+    };
+  }
+  if (!probe || typeof probe !== 'object' || Array.isArray(probe)) {
+    return {
+      ...base,
+      status: 'rejected',
+      code: 'PROJECT_COMMAND_PROBE_INVALID',
+    };
+  }
+  const value = /** @type {Record<string, unknown>} */ (probe);
+  const status = value.status;
+  if (status !== 'qualified' && status !== 'unavailable' && status !== 'rejected') {
+    return {
+      ...base,
+      status: 'rejected',
+      code: 'PROJECT_COMMAND_PROBE_INVALID',
+    };
+  }
+  const policyHash = value.policy_hash;
+  const commandsValue = value.commands;
+  /** @type {Array<{command_id:string,status:'qualified'|'unavailable',qualification_id:string|null,reason_code:string|null}>} */
+  const commands = [];
+  if (commandsValue !== undefined) {
+    if (!Array.isArray(commandsValue) || commandsValue.length > 32) {
+      return {
+        ...base,
+        status: 'rejected',
+        code: 'PROJECT_COMMAND_PROBE_INVALID',
+      };
+    }
+    for (const entry of commandsValue) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        return {
+          ...base,
+          status: 'rejected',
+          code: 'PROJECT_COMMAND_PROBE_INVALID',
+        };
+      }
+      const command = /** @type {Record<string, unknown>} */ (entry);
+      if (typeof command.command_id !== 'string' || command.command_id.length === 0 || command.command_id.length > 128) {
+        return {
+          ...base,
+          status: 'rejected',
+          code: 'PROJECT_COMMAND_PROBE_INVALID',
+        };
+      }
+      if (command.status !== 'qualified' && command.status !== 'unavailable') {
+        return {
+          ...base,
+          status: 'rejected',
+          code: 'PROJECT_COMMAND_PROBE_INVALID',
+        };
+      }
+      const qualificationId = command.qualification_id;
+      const reasonCode = command.reason_code;
+      if (qualificationId !== undefined
+        && (typeof qualificationId !== 'string' || !/^sha256:[0-9a-f]{64}$/.test(qualificationId))) {
+        return {
+          ...base,
+          status: 'rejected',
+          code: 'PROJECT_COMMAND_PROBE_INVALID',
+        };
+      }
+      if (reasonCode !== undefined
+        && (typeof reasonCode !== 'string' || reasonCode.length === 0 || reasonCode.length > 128)) {
+        return {
+          ...base,
+          status: 'rejected',
+          code: 'PROJECT_COMMAND_PROBE_INVALID',
+        };
+      }
+      commands.push({
+        command_id: command.command_id,
+        status: command.status,
+        qualification_id: qualificationId ?? null,
+        reason_code: reasonCode ?? null,
+      });
+    }
+  }
+  return {
+    ...base,
+    status,
+    code: typeof value.code === 'string' && value.code.length > 0 && value.code.length <= 128
+      ? value.code
+      : null,
+    policy_hash: typeof policyHash === 'string' && /^sha256:[0-9a-f]{64}$/.test(policyHash) ? policyHash : null,
+    commands,
+  };
+}
+
+/**
+ * Project the current capability gates into the Codex-facing development
+ * readiness contract. The bridge never claims that a profile is available
+ * when one of its independent gates is missing; the missing reasons are
+ * intentionally actionable and contain no host paths or credentials.
+ * @param {{available:boolean, reason_code?:string, computed_status?:string}} modelGate
+ * @param {{qualified:boolean, reason?:string}} sandboxGate
+ * @param {boolean} [ledgerAvailable]
+ * @param {Record<string, unknown>} [projectCommandPolicy]
+ */
+export function buildManagedDevelopmentReadiness(
+  modelGate,
+  sandboxGate,
+  ledgerAvailable = isTaskLedgerSupported(),
+  projectCommandPolicy = projectCommandPolicyReadiness(undefined, false),
+) {
+  const ledgerCapability = taskLedgerCapability();
+  const ledgerReason = ledgerAvailable
+    ? ledgerCapability.reason
+    : 'node:sqlite unavailable; managed task ledger is disabled';
+  const modelReason = modelGate.available
+    ? 'current S0-S2 consult qualification is available'
+    : `consult qualification unavailable (${modelGate.reason_code ?? modelGate.computed_status ?? 'unknown'})`;
+  const sandboxReason = sandboxGate.qualified
+    ? 'current sandbox backend qualification is available'
+    : (sandboxGate.reason ?? 'sandbox backend is not qualified');
+  const baseAvailable = ledgerAvailable && modelGate.available;
+  const profiles = {
+    plan_only: { available: baseAvailable, reason: baseAvailable ? 'ready' : `${ledgerReason}; ${modelReason}` },
+    patch_only: { available: baseAvailable, reason: baseAvailable ? 'ready' : `${ledgerReason}; ${modelReason}` },
+    patch_test: {
+      available: baseAvailable && sandboxGate.qualified,
+      reason: baseAvailable && sandboxGate.qualified ? 'ready' : `${ledgerReason}; ${modelReason}; ${sandboxReason}`,
+    },
+  };
+  return {
+    ledger: { available: ledgerAvailable, reason: ledgerReason },
+    model: { available: modelGate.available, reason: modelReason },
+    sandbox: { available: sandboxGate.qualified, reason: sandboxReason },
+    plan_only: profiles.plan_only,
+    patch_only: profiles.patch_only,
+    patch_test: profiles.patch_test,
+    node_runtime: { version: process.versions.node, minimum_for_tasks: '22.5.0' },
+    // Keep the grouped view for clients that render profile cards; the
+    // top-level fields above are the stable wire contract used by Skill code.
+    profiles,
+    project_command_policy: projectCommandPolicy,
+    orchestration: {
+      task_tools: ledgerAvailable,
+      codex_applies_main_workspace_patch: true,
+      bridge_writes_main_workspace: false,
+      recovery_requires_explicit_decision: true,
+    },
+  };
 }
 
 /** @param {Record<string,unknown>} gate @param {string} requestId */
@@ -289,10 +466,61 @@ async function handleConsult(input, { signal }) {
   return { body: result, isError: result.status === 'failed' };
 }
 
+/**
+ * Collect the optional setup-level project command diagnostic without ever
+ * allowing it to influence qualification or task gates.  Workspace
+ * authorization is the same explicit policy used by claude_consult; a
+ * rejected root is represented in readiness rather than used for probing.
+ * @param {unknown} workspaceRoot
+ * @param {AbortSignal} signal
+ */
+async function setupProjectCommandReadiness(workspaceRoot, signal) {
+  if (workspaceRoot === undefined) return projectCommandPolicyReadiness(undefined, false);
+  signal.throwIfAborted();
+  let workspace;
+  try {
+    workspace = await authorizeWorkspace(workspaceRoot, WORKSPACE_POLICY);
+  } catch {
+    workspace = { ok: false, code: 'WORKSPACE_NOT_ALLOWED' };
+  }
+  if (!workspace.ok) {
+    return projectCommandPolicyReadiness({
+      ok: false,
+      status: 'rejected',
+      code: workspace.code || 'WORKSPACE_NOT_ALLOWED',
+    });
+  }
+  try {
+    const canonicalWorkspace = workspace.canonical;
+    if (typeof canonicalWorkspace !== 'string') {
+      return projectCommandPolicyReadiness({
+        ok: false,
+        status: 'rejected',
+        code: 'WORKSPACE_NOT_ALLOWED',
+      });
+    }
+    const probe = probeProjectCommandPolicy(canonicalWorkspace);
+    signal.throwIfAborted();
+    return projectCommandPolicyReadiness(probe);
+  } catch (error) {
+    if (signal.aborted) throw error;
+    return projectCommandPolicyReadiness({
+      ok: false,
+      status: 'rejected',
+      code: 'PROJECT_COMMAND_PROBE_FAILED',
+    });
+  }
+}
+
 /** @param {Record<string,unknown>} input @param {{signal:AbortSignal}} context */
 async function handleSetup(input, { signal }) {
   const requestId = randomUUID();
-  if (Object.keys(input).some((key) => key !== 'dry_run') || (input.dry_run !== undefined && typeof input.dry_run !== 'boolean')) {
+  if (Object.keys(input).some((key) => !['dry_run', 'workspace_root'].includes(key))
+    || (input.dry_run !== undefined && typeof input.dry_run !== 'boolean')
+    || (input.workspace_root !== undefined
+      && (typeof input.workspace_root !== 'string'
+        || input.workspace_root.length < 1
+        || input.workspace_root.length > 4096))) {
     return { body: failureEnvelope('INVALID_INPUT', 'claude_setup input is invalid', { request_id: requestId }), isError: true };
   }
   try {
@@ -306,6 +534,10 @@ async function handleSetup(input, { signal }) {
       dryRun: input.dry_run !== false,
       signal,
     });
+    const modelGate = await consultCapability(signal);
+    const sandboxGate = loadSandboxQualification(RUNTIME_STATE.state_root);
+    const projectCommandPolicy = await setupProjectCommandReadiness(input.workspace_root, signal);
+    const managedDevelopment = buildManagedDevelopmentReadiness(modelGate, sandboxGate, undefined, projectCommandPolicy);
     const body = qualification.qualification_published
       ? {
           qualification_published: true,
@@ -313,19 +545,42 @@ async function handleSetup(input, { signal }) {
           generation_id: qualification.generation_id,
           generation_hash: qualification.generation_hash,
           report_hashes: qualification.report_hashes,
+          managed_development: managedDevelopment,
           request_id: requestId,
         }
       : {
           qualification_published: false,
           model_invocations: 0,
           plan: qualification.plan,
+          managed_development: managedDevelopment,
           request_id: requestId,
         };
     return { body, isError: false };
   } catch (error) {
     const caught = /** @type {UnknownError} */ (error);
     const code = signal.aborted ? 'CANCELLED' : isValidErrorCode(caught.code) ? caught.code : 'CAPABILITY_PROBE_FAILED';
-    return { body: failureEnvelope(code, 'claude_setup failed', { request_id: requestId }), isError: true };
+    // Keep the public message generic, but project a bounded diagnostic code
+    // so a Host can distinguish a stale/invalid qualification, binding
+    // failure, or S1 canary failure without receiving raw paths, stderr, or
+    // provider details.  This never turns a failed setup into authorization.
+    const message = typeof caught.message === 'string' ? caught.message : '';
+    const reasonCode = code === 'CANCELLED'
+      ? 'CANCELLED'
+      : /binding/i.test(message)
+        ? 'BINDING_UNAVAILABLE'
+        : /minimal S1 qualification canary/i.test(message)
+          ? 'S1_CANARY_FAILED'
+          : /invalid current qualification|qualification report|REPORT_INVALID/i.test(message)
+            ? 'REPORT_INVALID'
+            : 'QUALIFICATION_FAILED';
+    return {
+      body: failureEnvelope(code, 'claude_setup failed', {
+        request_id: requestId,
+        reason_code: reasonCode,
+        computed_status: 'failed',
+      }),
+      isError: true,
+    };
   }
 }
 
@@ -411,6 +666,7 @@ function main() {
   const TASK_TOOL_HANDLERS = Object.freeze({
     claude_task_create: 'createTask',
     claude_task_status: 'taskStatus',
+    claude_task_list: 'taskList',
     claude_task_cancel: 'taskCancel',
     claude_task_run: 'runTask',
     claude_task_continue: 'continueTask',
@@ -602,7 +858,7 @@ function main() {
         void sendResponse({ jsonrpc: '2.0', id, result }, key);
         return;
       }
-      const controlCall = new Set(['claude_task_status', 'claude_task_result', 'claude_task_cancel', 'claude_task_continue']);
+      const controlCall = new Set(['claude_task_status', 'claude_task_list', 'claude_task_result', 'claude_task_cancel', 'claude_task_continue']);
       if (!call || ![...Object.keys(TASK_TOOL_HANDLERS), 'claude_setup', 'claude_consult'].includes(call.name)) {
         void sendResponse(protocolError(id, -32601, 'tool not found'));
         return;

@@ -95,15 +95,30 @@ export function parsePluginList(stdout, { json }) {
   if (json) {
     let parsed;
     try { parsed = JSON.parse(stdout); } catch { throw new Error('unsupported plugin JSON output'); }
-    const values = Array.isArray(parsed) ? parsed : parsed?.plugins;
-    if (!Array.isArray(values)) throw new Error('unsupported plugin JSON output');
-    return values.map((entry) => {
-      const name = entry?.name;
-      const marketplace = entry?.marketplace ?? entry?.marketplace_name;
-      if (typeof name !== 'string' || typeof marketplace !== 'string' || typeof entry?.installed !== 'boolean') {
+    const grouped = !Array.isArray(parsed)
+      && (Array.isArray(parsed?.installed) || Array.isArray(parsed?.available));
+    const values = Array.isArray(parsed)
+      ? parsed.map(/** @param {Record<string, any>} entry */ (entry) => ({ entry, defaultInstalled: undefined }))
+        : Array.isArray(parsed?.plugins)
+        ? parsed.plugins.map(/** @param {Record<string, any>} entry */ (entry) => ({ entry, defaultInstalled: undefined }))
+        : [
+            ...(Array.isArray(parsed?.installed) ? parsed.installed.map(/** @param {Record<string, any>} entry */ (entry) => ({ entry, defaultInstalled: true })) : []),
+            ...(Array.isArray(parsed?.available) ? parsed.available.map(/** @param {Record<string, any>} entry */ (entry) => ({ entry, defaultInstalled: false })) : []),
+          ];
+    if (values.length === 0 && !grouped) throw new Error('unsupported plugin JSON output');
+    return values.map(/** @param {{entry:Record<string, any>, defaultInstalled:boolean|undefined}} item */ ({ entry, defaultInstalled }) => {
+      const pluginId = entry?.pluginId;
+      const name = entry?.name
+        ?? (typeof pluginId === 'string' ? pluginId.split('@')[0] : undefined);
+      const marketplace = entry?.marketplace
+        ?? entry?.marketplace_name
+        ?? entry?.marketplaceName
+        ?? (typeof pluginId === 'string' && pluginId.includes('@') ? pluginId.slice(pluginId.indexOf('@') + 1) : undefined);
+      const installed = typeof entry?.installed === 'boolean' ? entry.installed : defaultInstalled;
+      if (typeof name !== 'string' || typeof marketplace !== 'string' || typeof installed !== 'boolean') {
         throw new Error('unsupported plugin JSON output');
       }
-      return { name, marketplace, installed: entry.installed, enabled: entry.enabled === true };
+      return { name, marketplace, installed, enabled: entry.enabled === true };
     });
   }
   if (/^No marketplace plugins found\.\s*$/m.test(stdout.trim())) return [];

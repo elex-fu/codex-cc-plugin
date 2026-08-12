@@ -8,6 +8,8 @@ import {
   loadCommandPolicy,
   resolveTaskCommands,
   resolveExecutable,
+  resolveExecutableIdentity,
+  executableQualificationId,
   buildCommandEnvironment,
   resolveCommandCwd,
   COMMAND_POLICY_RELATIVE_PATH,
@@ -51,6 +53,7 @@ test('unknown command_id, missing policy and network allow all fail closed', () 
 
   const missing = loadCommandPolicy(mkdtempSync(join(tmpdir(), 'cmd-policy-missing-')));
   assert.equal(missing.ok, false);
+  if (!missing.ok) assert.equal(missing.code, 'COMMAND_POLICY_MISSING');
 
   const networkAllow = makePolicyRoot({ bad: { argv: ['node', '--version'], network: 'allow' } });
   const loadedBad = loadCommandPolicy(networkAllow);
@@ -75,6 +78,22 @@ test('executable resolution uses the fixed PATH only', () => {
   assert.notEqual(node, null);
   assert.equal(COMMAND_FIXED_PATH.split(':').some((dir) => node.startsWith(`${dir}/`)), true);
   assert.equal(resolveExecutable('definitely-not-a-real-binary-m3'), null);
+});
+
+test('executable identity binds realpath, content hash and size', () => {
+  const identity = resolveExecutableIdentity('node');
+  assert.ok(identity);
+  assert.match(identity.realpath, /^\//);
+  assert.match(identity.sha256, /^sha256:[0-9a-f]{64}$/);
+  assert.equal(Number.isSafeInteger(identity.size), true);
+  assert.match(identity.qualification_id, /^sha256:[0-9a-f]{64}$/);
+  assert.equal(
+    identity.qualification_id,
+    executableQualificationId('node', identity),
+    'qualification ID must be reproducible from the observed identity',
+  );
+  assert.equal(resolveExecutableIdentity('node').qualification_id, identity.qualification_id);
+  assert.equal(resolveExecutableIdentity('definitely-not-a-real-binary-m3'), null);
 });
 
 test('command environment is an allowlist: no credentials, no proxies, private HOME', () => {

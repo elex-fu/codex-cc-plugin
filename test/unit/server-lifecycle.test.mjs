@@ -29,6 +29,11 @@ const reportsRoot = resolve(tmpRoot, 'reports');
 before(async () => {
   rmSync(tmpRoot, { recursive: true, force: true });
   mkdirSync(workspace, { recursive: true });
+  mkdirSync(resolve(workspace, '.codex'), { recursive: true });
+  writeFileSync(resolve(workspace, '.codex', 'claude-tasks.json'), JSON.stringify({
+    schema_version: 1,
+    commands: { node: { argv: ['node', '--version'], network: 'deny' } },
+  }));
   writeFileSync(fixture, `#!/usr/bin/env node
 import { existsSync, writeFileSync } from 'node:fs';
 import { computeResultHash } from '${projectRoot.replace(/\\/g, '\\\\')}/mcp/result-parser.mjs';
@@ -359,6 +364,53 @@ test('claude_setup returns a canonical structured result instead of an internal 
   assert.equal(response.result.structuredContent.qualification_published, false);
   assert.equal(response.result.structuredContent.model_invocations, 0);
   assert.equal(response.result.structuredContent.plan.max_model_invocations, 2);
+  assert.equal(typeof response.result.structuredContent.managed_development.plan_only.available, 'boolean');
+  assert.equal(response.result.structuredContent.managed_development.patch_test.available, false);
+  assert.equal(response.result.structuredContent.managed_development.node_runtime.minimum_for_tasks, '22.5.0');
+  assert.equal(response.result.structuredContent.managed_development.project_command_policy.status, 'not_requested');
+  assert.equal(verifyProjectedToolResult(response.result).valid, true);
+});
+
+test('claude_setup failures expose only a bounded diagnostic reason', async (t) => {
+  const proc = startServer({ CLAUDE_EXECUTABLE: resolve(tmpRoot, 'missing-claude') });
+  const client = createClient(proc);
+  t.after(() => { client.close(); forceCleanup(proc); });
+  await initialize(client);
+  client.send({
+    jsonrpc: '2.0', id: 600, method: 'tools/call', params: {
+      name: 'claude_setup', arguments: { dry_run: false },
+    },
+  });
+  const response = await client.waitFor((message) => message.id === 600, 5000);
+  assert.equal(response.result.isError, true);
+  const failure = response.result.structuredContent;
+  assert.equal(failure.error.code, 'CAPABILITY_PROBE_FAILED');
+  assert.equal(failure.error.reason_code, 'QUALIFICATION_FAILED');
+  assert.equal(failure.error.computed_status, 'failed');
+  assert.equal(verifyProjectedToolResult(response.result).valid, true);
+  assert.doesNotMatch(JSON.stringify(response), /missing-claude|qualification-nonce/);
+});
+
+test('claude_setup projects a read-only project command-policy probe without gating task readiness', async (t) => {
+  const proc = startServer();
+  const client = createClient(proc);
+  t.after(() => { client.close(); forceCleanup(proc); });
+  await initialize(client);
+  client.send({
+    jsonrpc: '2.0', id: 601, method: 'tools/call', params: {
+      name: 'claude_setup', arguments: { dry_run: true, workspace_root: workspace },
+    },
+  });
+  const response = await client.waitFor((message) => message.id === 601, 5000);
+  assert.equal(response.result.isError, false, JSON.stringify(response));
+  const readiness = response.result.structuredContent.managed_development;
+  assert.equal(readiness.project_command_policy.status, 'qualified');
+  assert.equal(readiness.project_command_policy.diagnostic_only, true);
+  assert.match(readiness.project_command_policy.policy_hash, /^sha256:[a-f0-9]{64}$/);
+  assert.deepEqual(readiness.project_command_policy.commands.map((command) => command.command_id), ['node']);
+  assert.equal(readiness.plan_only.available, true);
+  assert.doesNotMatch(JSON.stringify(response), /claude-tasks\.json|--version|argv|realpath/);
+  assert.doesNotMatch(JSON.stringify(response), new RegExp(workspace.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.equal(verifyProjectedToolResult(response.result).valid, true);
 });
 
@@ -384,6 +436,9 @@ test('full setup transaction publishes to the gate state root and unlocks consul
   assert.equal(setup.result.structuredContent.qualification_published, true);
   assert.equal(setup.result.structuredContent.model_invocations, 2);
   assert.match(setup.result.structuredContent.generation_hash, /^sha256:[a-f0-9]{64}$/);
+  assert.equal(setup.result.structuredContent.managed_development.plan_only.available, true);
+  assert.equal(setup.result.structuredContent.managed_development.patch_only.available, true);
+  assert.equal(setup.result.structuredContent.managed_development.patch_test.available, false);
   assert.doesNotMatch(JSON.stringify(setup), /qualification-nonce|setup-state-home/);
 
   client.send({ jsonrpc: '2.0', id: 63, method: 'tools/list', params: {} });

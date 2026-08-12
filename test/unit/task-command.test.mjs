@@ -9,9 +9,14 @@ import { isTaskLedgerSupported } from '../../mcp/task-ledger.mjs';
 import { createTaskToolHandlers, openManagedTaskLedger } from '../../mcp/task-tools.mjs';
 import { runTurnLoop } from '../../mcp/turn-runner.mjs';
 import { runRegisteredCommand } from '../../mcp/command-runner.mjs';
+import { qualifySandboxBackend, persistSandboxQualification } from '../../mcp/sandbox-backend.mjs';
 
 const supported = isTaskLedgerSupported();
 const skip = supported ? {} : { skip: 'node:sqlite unavailable on this runtime' };
+const sandboxQualification = supported ? qualifySandboxBackend() : { qualified: false };
+const runSkip = supported && sandboxQualification.qualified
+  ? {}
+  : { skip: 'node:sqlite or a qualified sandbox backend unavailable' };
 
 const WRITE_SCRIPT = 'require("fs").mkdirSync(".tmp",{recursive:true});require("fs").writeFileSync(".tmp/report.txt","tests: 3 pass");console.log("report written")';
 
@@ -138,11 +143,51 @@ test('createTask resolves the command policy and freezes definitions', skip, () 
   assert.match(frozen.policy_hash, /^sha256:[0-9a-f]{64}$/);
   assert.equal(frozen.commands[0].command_id, 'write-report');
   assert.match(frozen.commands[0].command_definition_hash, /^sha256:[0-9a-f]{64}$/);
+  assert.match(frozen.commands[0].executable_identity.realpath, /^\//);
+  assert.match(frozen.commands[0].executable_identity.sha256, /^sha256:[0-9a-f]{64}$/);
+  assert.equal(Number.isSafeInteger(frozen.commands[0].executable_identity.size), true);
+  assert.match(frozen.commands[0].executable_identity.qualification_id, /^sha256:[0-9a-f]{64}$/);
 
   const journal = ctx.ledger.recentJournal(taskId, 10);
-  assert.equal(journal.some((entry) => entry.kind === 'commands_resolved'), true);
+  const resolved = journal.find((entry) => entry.kind === 'commands_resolved');
+  assert.ok(resolved);
+  assert.equal(
+    JSON.parse(resolved.payload_json).commands[0].executable_identity.qualification_id,
+    frozen.commands[0].executable_identity.qualification_id,
+  );
   assert.equal(ctx.ledger.verifyCheckpoint(taskId), true);
   ctx.ledger.close();
+});
+
+test('managed command evidence carries the frozen executable qualification ID', runSkip, async () => {
+  const repo = makeRepo({ 'write-report': REPORT_COMMAND });
+  const stateRoot = mkdtempSync(join(tmpdir(), 'task-cmd-evidence-state-'));
+  persistSandboxQualification(stateRoot, sandboxQualification);
+  const ledger = openManagedTaskLedger(stateRoot);
+  let taskId = '';
+  const model = scriptedModel([
+    () => batchOf(taskId, ledger.getTask(taskId).current_checkpoint, 'q', [commandAction('write-report')]),
+    () => batchOf(taskId, ledger.getTask(taskId).current_checkpoint, 'qf', [finishAction(evidenceHash(ledger, taskId))]),
+  ]);
+  const handlers = createTaskToolHandlers({
+    ledger,
+    tasksDir: join(stateRoot, 'tasks'),
+    modelFactory: async () => model,
+    sandboxQualified: () => true,
+  });
+  const created = handlers.createTask(specFor(repo, { task_key: 'command-evidence' }));
+  assert.equal(created.isError, false, JSON.stringify(created.body));
+  taskId = /** @type {string} */ (created.body.task_id);
+  const run = await handlers.runTask({ task_id: taskId });
+  assert.equal(run.isError, false, JSON.stringify(run.body));
+  assert.equal(run.body.run_outcome, 'awaiting_review');
+  const commandActionRecord = ledger.listActions(taskId).find((action) => {
+    try { return JSON.parse(action.result_json)?.type === 'run_registered_command'; } catch { return false; }
+  });
+  assert.ok(commandActionRecord);
+  const commandPayload = JSON.parse(commandActionRecord.result_json);
+  assert.match(commandPayload.evidence.executable_qualification_id, /^sha256:[0-9a-f]{64}$/);
+  ledger.close();
 });
 
 test('unknown command_id and missing policy fail task creation', skip, () => {
@@ -156,6 +201,23 @@ test('unknown command_id and missing policy fail task creation', skip, () => {
   const missing = ctx.handlers.createTask(specFor(bare, { task_key: 'no-policy', command_ids: ['write-report'] }));
   assert.equal(missing.isError, true);
   assert.match(/** @type {any} */ (missing.body).error.message, /command policy/);
+  ctx.ledger.close();
+});
+
+test('unresolvable command executable fails closed before task creation', skip, () => {
+  const repo = makeRepo({
+    'missing-executable': {
+      ...REPORT_COMMAND,
+      argv: ['codex-command-that-is-not-on-the-fixed-path'],
+    },
+  });
+  const ctx = makeContext();
+  const result = ctx.handlers.createTask(specFor(repo, {
+    task_key: 'missing-executable',
+    command_ids: ['missing-executable'],
+  }));
+  assert.equal(result.isError, true);
+  assert.equal(/** @type {any} */ (result.body).error.code, 'COMMAND_EXECUTABLE_UNAVAILABLE');
   ctx.ledger.close();
 });
 

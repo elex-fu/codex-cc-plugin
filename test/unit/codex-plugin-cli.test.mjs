@@ -49,6 +49,27 @@ test('legacy list parsers return structured identities and installation state', 
   ]);
 });
 
+test('current Codex JSON plugin list groups installed and available entries', () => {
+  const output = JSON.stringify({
+    installed: [{
+      pluginId: 'claude-delegator@codex-cc-local',
+      name: 'claude-delegator',
+      marketplaceName: 'codex-cc-local',
+      installed: true,
+      enabled: true,
+    }],
+    available: [{
+      pluginId: 'other@codex-cc-local',
+      name: 'other',
+      marketplaceName: 'codex-cc-local',
+    }],
+  });
+  assert.deepEqual(parsePluginList(output, { json: true }), [
+    { name: 'claude-delegator', marketplace: 'codex-cc-local', installed: true, enabled: true },
+    { name: 'other', marketplace: 'codex-cc-local', installed: false, enabled: false },
+  ]);
+});
+
 test('surface detection and parsers fail closed on command or schema mismatch', async () => {
   await assert.rejects(() => detectCodexPluginSurface('/fixture/codex', {
     run: async () => ({ exitCode: 2, stdout: '', stderr: 'sensitive details' }),

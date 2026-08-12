@@ -31,7 +31,11 @@ export const DEFAULT_EXPLICIT_ENTRIES = Object.freeze([
   'qualification/stages/S1/qualification-manifest.json',
   'qualification/stages/S2/qualification-manifest.json',
   'qualification/stages/S3/qualification-manifest.json',
+  'mcp/candidate-verifier.mjs',
+  'mcp/dependency-snapshot.mjs',
+  'mcp/seeded-baseline.mjs',
   'skills/delegate-to-claude/SKILL.md',
+  'skills/develop-with-claude/SKILL.md',
 ]);
 
 export const DEFAULT_MODULE_ENTRIES = Object.freeze([

@@ -22,7 +22,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { readFileSync, statSync, accessSync, constants } from 'node:fs';
+import { readFileSync, realpathSync, statSync, accessSync, constants } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 
 import { compileSchema } from './schema/json-schema.mjs';
@@ -32,6 +32,7 @@ import { COMMAND_ID_PATTERN } from './schema/task-protocol.mjs';
 export const COMMAND_POLICY_RELATIVE_PATH = '.codex/claude-tasks.json';
 export const DOMAIN_COMMAND_DEFINITION = 'command-definition';
 export const DOMAIN_COMMAND_ENVIRONMENT = 'command-environment';
+export const DOMAIN_COMMAND_EXECUTABLE_QUALIFICATION = 'command-executable-qualification';
 
 /** Fixed PATH for command resolution — the inherited PATH is never used. */
 export const COMMAND_FIXED_PATH = ['/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin', dirname(process.execPath)].join(':');
@@ -105,7 +106,7 @@ export function loadCommandPolicy(canonicalRoot) {
   try {
     raw = readFileSync(policyPath, 'utf8');
   } catch {
-    return { ok: false, code: 'TASK_SPEC_INVALID', message: `command policy file is not readable: ${COMMAND_POLICY_RELATIVE_PATH}` };
+    return { ok: false, code: 'COMMAND_POLICY_MISSING', message: `command policy file is not readable: ${COMMAND_POLICY_RELATIVE_PATH}` };
   }
   const policyHash = `sha256:${createHash('sha256').update(raw).digest('hex')}`;
   /** @type {unknown} */
@@ -208,6 +209,68 @@ export function resolveExecutable(name) {
     } catch { /* not here or not executable */ }
   }
   return null;
+}
+
+/**
+ * Derive a stable, content-addressed qualification ID for a command
+ * executable resolved through the fixed PATH. This is a read-only identity
+ * observation, not proof that the command was executed successfully: the
+ * command policy, sandbox and runner still gate execution independently.
+ * @param {string} name
+ * @param {{realpath:string, sha256:string, size:number}} identity
+ * @returns {string}
+ */
+export function executableQualificationId(name, identity) {
+  return hashDomain(DOMAIN_COMMAND_EXECUTABLE_QUALIFICATION, {
+    command_name: name,
+    realpath: identity.realpath,
+    sha256: identity.sha256,
+    size: identity.size,
+  });
+}
+
+/**
+ * Resolve and hash a registered executable for a task binding. The realpath
+ * and content hash are persisted with the frozen command definition, along
+ * with a stable qualification ID, so a later run cannot silently use a
+ * different binary at the same argv[0].
+ * @param {string} name
+ * @returns {{realpath:string, sha256:string, size:number, qualification_id:string} | null}
+ */
+export function resolveExecutableIdentity(name) {
+  const resolved = resolveExecutable(name);
+  if (resolved === null) return null;
+  try {
+    const realpath = realpathSync(resolved);
+    const stat = statSync(realpath);
+    if (!stat.isFile()) return null;
+    const identity = {
+      realpath,
+      sha256: `sha256:${createHash('sha256').update(readFileSync(realpath)).digest('hex')}`,
+      size: stat.size,
+    };
+    return { ...identity, qualification_id: executableQualificationId(name, identity) };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Compare a live executable observation with the identity frozen into a
+ * managed task.  The qualification id is part of the binding when present;
+ * legacy task artifacts may omit it, but can never omit the path, bytes or
+ * size checks.  This helper is shared by the preflight drift sweep and the
+ * last-moment command runner check so those gates cannot silently diverge.
+ * @param {{realpath?:unknown, sha256?:unknown, size?:unknown, qualification_id?:unknown}} expected
+ * @param {{realpath?:unknown, sha256?:unknown, size?:unknown, qualification_id?:unknown} | null} current
+ * @returns {boolean}
+ */
+export function executableIdentityMatches(expected, current) {
+  if (current === null || typeof current !== 'object' || expected === null || typeof expected !== 'object') return false;
+  return expected.realpath === current.realpath
+    && expected.sha256 === current.sha256
+    && expected.size === current.size
+    && (expected.qualification_id === undefined || expected.qualification_id === current.qualification_id);
 }
 
 /**

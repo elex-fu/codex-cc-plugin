@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 
 import { isTaskLedgerSupported } from '../../mcp/task-ledger.mjs';
-import { createTaskToolHandlers, openManagedTaskLedger } from '../../mcp/task-tools.mjs';
+import { createTaskToolHandlers, detectVersionDrift, openManagedTaskLedger } from '../../mcp/task-tools.mjs';
 import { qualifySandboxBackend, persistSandboxQualification } from '../../mcp/sandbox-backend.mjs';
 
 const supported = isTaskLedgerSupported();
@@ -226,6 +226,66 @@ test('command policy drift blocks; a spec revision re-binds the live policy', sk
   assert.equal(run.isError, false, JSON.stringify(run.body));
   assert.equal(run.body.run_outcome, 'awaiting_review');
   ctx.ledger.close();
+});
+
+test('frozen executable identity drift blocks before a command turn', skip, () => {
+  const repo = makeRepo(true);
+  const ctx = makeContext({ sandboxQualified: () => true });
+  persistSandboxQualification(ctx.stateRoot, qualification);
+  const spec = specFor(repo, { profile: 'patch_test', command_ids: ['unit'] });
+  const created = ctx.handlers.createTask(spec);
+  assert.equal(created.isError, false, JSON.stringify(created.body));
+  const taskId = /** @type {any} */ (created.body).task_id;
+  const frozenPath = join(ctx.stateRoot, 'tasks', taskId, 'artifacts', 'resolved-commands.json');
+  const frozen = JSON.parse(readFileSync(frozenPath, 'utf8'));
+  frozen.commands[0].executable_identity.qualification_id = `sha256:${'f'.repeat(64)}`;
+  writeFileSync(frozenPath, JSON.stringify(frozen));
+  const drift = detectVersionDrift({
+    spec,
+    taskId,
+    tasksDir: join(ctx.stateRoot, 'tasks'),
+  });
+  assert.deepEqual(drift?.signal, 'command_executable');
+  ctx.ledger.close();
+});
+
+test('sandbox qualification drift is rechecked at each command spawn', skip, async () => {
+  const repo = makeRepo(true);
+  const stateRoot = mkdtempSync(join(tmpdir(), 'task-vd-command-state-'));
+  const ledger = openManagedTaskLedger(stateRoot);
+  let taskId = '';
+  let invalidated = false;
+  const handlers = createTaskToolHandlers({
+    ledger,
+    tasksDir: join(stateRoot, 'tasks'),
+    sandboxQualified: () => true,
+    modelFactory: async () => async () => {
+      if (!invalidated) {
+        rmSync(join(stateRoot, 'qualification'), { recursive: true, force: true });
+        invalidated = true;
+      }
+      return batchOf(ledger, taskId, 'cmd', [{
+        type: 'run_registered_command',
+        arguments: { command_id: 'unit' },
+      }]);
+    },
+  });
+  persistSandboxQualification(stateRoot, qualification);
+  const created = handlers.createTask(specFor(repo, {
+    task_key: 'sandbox-command-drift',
+    profile: 'patch_test',
+    command_ids: ['unit'],
+  }));
+  assert.equal(created.isError, false, JSON.stringify(created.body));
+  taskId = /** @type {any} */ (created.body).task_id;
+
+  const blocked = await handlers.runTask({ task_id: taskId });
+  assert.equal(blocked.isError, false, JSON.stringify(blocked.body));
+  assert.equal(blocked.body.run_outcome, 'blocked');
+  assert.equal(blocked.body.blocked_reason, 'VERSION_DRIFT');
+  assert.equal(blocked.body.run_detail.signal, 'sandbox_qualification');
+  assert.equal(ledger.getTask(taskId).state, 'blocked');
+  ledger.close();
 });
 
 test('model_policy executable drift blocks; revising the declared identity recovers', liteSkip, async () => {

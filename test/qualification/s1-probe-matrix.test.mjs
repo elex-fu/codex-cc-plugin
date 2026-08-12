@@ -2,7 +2,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeFileSync, mkdirSync, chmodSync, rmSync } from 'node:fs';
+import { writeFileSync, mkdirSync, chmodSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { dirname } from 'node:path';
@@ -71,7 +71,21 @@ function makeClaudeBinary(dir, name, { authenticated = true, canarySuccess = tru
 test('S1 binary identity probe resolves executable realpath, version and file hash', async () => {
   const dir = tmpDir('identity');
   const bin = makeClaudeBinary(dir, 'claude', { helpFlags: ['--version', '--help'] });
-  const identity = await resolveExecutableIdentity(bin);
+  // Keep this matrix test deterministic under the repository's parallel test
+  // load.  Actual child-process execution is covered by setup-probe unit and
+  // integration tests; identity itself only needs the bounded --version
+  // result while it hashes and stats the real executable.
+  const identity = await resolveExecutableIdentity(bin, {
+    spawn: async () => ({
+      exitCode: 0,
+      stdout: 'Claude Code 2.1.206\n',
+      stderr: '',
+      stdoutBytes: 21,
+      stderrBytes: 0,
+      timedOut: false,
+      error: null,
+    }),
+  });
   assert.equal(identity.status, 'ok');
   assert.match(identity.version, /^\d+\.\d+\.\d+/);
   assert.match(identity.fileHash, /^sha256:[a-f0-9]{64}$/);
@@ -179,6 +193,3 @@ test('S1 setup report aggregates probes without raw tokens', async () => {
   assert.doesNotMatch(raw, /super-secret/);
   assert.doesNotMatch(raw, /nonce-abc/);
 });
-
-// Cleanup is handled by test runner; explicit rmSync kept for idempotency in manual re-runs.
-try { rmSync(tmpRoot, { recursive: true, force: true }); } catch {}

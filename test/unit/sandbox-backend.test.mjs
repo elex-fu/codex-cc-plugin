@@ -60,7 +60,7 @@ test('qualification gate: missing, stale, mismatched and fresh reports', () => {
     qualified_at: new Date(now).toISOString(),
   };
   persistSandboxQualification(stateRoot, fresh);
-  assert.equal(loadSandboxQualification(stateRoot, () => now).qualified, true);
+  assert.equal(loadSandboxQualification(stateRoot, () => now).qualified, detection.available);
   // Stale: beyond the max age.
   assert.equal(loadSandboxQualification(stateRoot, () => now + 8 * 24 * 3600 * 1000).qualified, false);
   // Identity mismatch: report from a different host shape.
@@ -69,6 +69,28 @@ test('qualification gate: missing, stale, mismatched and fresh reports', () => {
   // Not qualified.
   persistSandboxQualification(stateRoot, { ...fresh, qualified: false });
   assert.equal(loadSandboxQualification(stateRoot, () => now).qualified, false);
+});
+
+test('non-darwin hosts fail closed even when a fresh qualified report is forged', () => {
+  const stateRoot = mkdtempSync(join(tmpdir(), 'sandbox-nondarwin-gate-'));
+  const now = Date.now();
+  persistSandboxQualification(stateRoot, {
+    schema_version: SANDBOX_QUALIFICATION_VERSION,
+    qualified: true,
+    backend_identity_hash: backendIdentityHash({ backend_id: 'sandbox-exec-seatbelt', platform: 'linux', arch: process.arch }),
+    backend_platform: 'linux',
+    backend_arch: process.arch,
+    probe: 'forged',
+    fixtures: [],
+    qualified_at: new Date(now).toISOString(),
+  });
+  const originalPlatform = process.platform;
+  try {
+    Object.defineProperty(process, 'platform', { configurable: true, value: 'linux' });
+    assert.equal(loadSandboxQualification(stateRoot, () => now).qualified, false);
+  } finally {
+    Object.defineProperty(process, 'platform', { configurable: true, value: originalPlatform });
+  }
 });
 
 test('hostile fixtures: file, network, socket, DNS and HOME escape all denied', sandboxed, () => {

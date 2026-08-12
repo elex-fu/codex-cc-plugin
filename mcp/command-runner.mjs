@@ -19,7 +19,13 @@ import { lstatSync, mkdirSync, readdirSync, readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
 
-import { buildCommandEnvironment, resolveCommandCwd, resolveExecutable } from './command-policy.mjs';
+import {
+  buildCommandEnvironment,
+  executableIdentityMatches,
+  resolveCommandCwd,
+  resolveExecutable,
+  resolveExecutableIdentity,
+} from './command-policy.mjs';
 import { isPathAuthorized } from './action-gate.mjs';
 
 export const DOMAIN_COMMAND_STDIO = 'command-stdio';
@@ -105,18 +111,33 @@ function sleep(ms) {
  * @param {Record<string, any>} input.definition - resolved, frozen definition
  * @param {string} input.commandDefinitionHash
  * @param {string} input.inputCheckpointHash - checkpoint before execution
+ * @param {{realpath:string, sha256:string, size:number, qualification_id?:string}} [input.expectedExecutableIdentity] - identity frozen at task creation
  * @param {AbortSignal} [input.signal]
  * @param {number} [input.timeoutMs] - task-level remaining wall-time cap
  * @param {string} [input.sandboxProfile] - M4: SBPL profile; when present the command runs under sandbox-exec
  * @returns {Promise<{evidence: Record<string, unknown>, stdout: string, stderr: string, scopeDiff: {changed:string[], created:string[], deleted:string[]}}>}
  */
 export async function runRegisteredCommand({
-  cloneDir, homeDir, commandId, definition, commandDefinitionHash, inputCheckpointHash, signal, timeoutMs: taskTimeoutMs, sandboxProfile,
+  cloneDir, homeDir, commandId, definition, commandDefinitionHash, inputCheckpointHash, expectedExecutableIdentity, signal, timeoutMs: taskTimeoutMs, sandboxProfile,
 }) {
   const argv = /** @type {string[]} */ (definition.argv);
   const executable = resolveExecutable(/** @type {string} */ (argv[0]));
   if (executable === null) {
     throw new CommandExecutionError('COMMAND_NOT_EXECUTABLE', `argv[0] does not resolve via the fixed PATH: ${argv[0]}`);
+  }
+  // The task-level drift sweep runs before a model turn, but a command can
+  // execute much later in that turn. Re-read the executable identity at the
+  // final spawn boundary so a replaced binary is rejected instead of being
+  // run under stale evidence. This is fail-closed; it does not claim to
+  // eliminate the OS-level rename race after the check.
+  if (expectedExecutableIdentity !== undefined) {
+    const currentIdentity = resolveExecutableIdentity(/** @type {string} */ (argv[0]));
+    if (!executableIdentityMatches(expectedExecutableIdentity, currentIdentity)) {
+      throw new CommandExecutionError(
+        'COMMAND_EXECUTABLE_DRIFT',
+        `argv[0] executable identity changed since task binding: ${argv[0]}`,
+      );
+    }
   }
   const cwd = resolveCommandCwd(cloneDir, /** @type {string} */ (definition.cwd ?? '.'));
   if (cwd === null || !existsSyncDir(cwd)) {

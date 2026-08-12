@@ -10,6 +10,7 @@ import {
   computeCheckpoint,
   isTaskLedgerSupported,
   openTaskLedger,
+  taskLedgerCapability,
 } from '../../mcp/task-ledger.mjs';
 import { hashDomain } from '../../mcp/schema/canonical.mjs';
 
@@ -18,6 +19,13 @@ const skip = supported ? {} : { skip: 'node:sqlite unavailable on this runtime' 
 
 const SHA = `sha256:${'a'.repeat(64)}`;
 const SHA_B = `sha256:${'b'.repeat(64)}`;
+
+test('taskLedgerCapability exposes a stable runtime reason', () => {
+  const capability = taskLedgerCapability();
+  assert.equal(capability.available, supported);
+  assert.equal(typeof capability.reason, 'string');
+  assert.ok(capability.reason.length > 0);
+});
 
 function ledgerPath(name) {
   return join(mkdtempSync(join(tmpdir(), `task-ledger-${name}-`)), 'ledger.db');
@@ -496,6 +504,43 @@ test('latestJournalOfKind finds a decision beyond the recent-entry window', skip
   }
   const latest = ledger.latestJournalOfKind(task.task_id, 'continue_decision');
   assert.equal(JSON.parse(latest.payload_json).payload.index, 9);
+  ledger.close();
+});
+
+test('listTasksByWorkspace returns bounded metadata and supports state filters', skip, () => {
+  const ledger = openTaskLedger(ledgerPath('list-by-workspace'));
+  const first = ledger.createTask(taskRecord({ task_id: `task_${'l'.repeat(16)}`, task_key: 'first-task' }));
+  ledger.createTask(taskRecord({ task_id: `task_${'m'.repeat(16)}`, task_key: 'second-task', task_spec_hash: SHA_B }));
+  ledger.transitionState(first.task.task_id, { to: 'running', from: ['created'] });
+
+  const all = ledger.listTasksByWorkspace(SHA_B, { limit: 10 });
+  assert.equal(all.length, 2);
+  assert.ok(all.every((task) => task.workspace_identity_hash === SHA_B));
+  assert.deepEqual(
+    ledger.listTasksByWorkspace(SHA_B, { states: ['running'], limit: 10 }).map((task) => task.task_id),
+    [first.task.task_id],
+  );
+  assert.equal(ledger.listTasksByWorkspace(SHA_B, { limit: 1 }).length, 1);
+  ledger.close();
+});
+
+test('listTasksByWorkspace applies state filters before the result bound', skip, () => {
+  const ledger = openTaskLedger(ledgerPath('list-state-bound'));
+  let runningTaskId = null;
+  for (let index = 0; index < 101; index += 1) {
+    const task = ledger.createTask(taskRecord({
+      task_id: `task_${String(index).padStart(16, '0')}`,
+      task_key: `task-${index}`,
+      task_spec_hash: `sha256:${String(index).padStart(64, '0')}`,
+    }));
+    if (index === 100) {
+      runningTaskId = task.task.task_id;
+      ledger.transitionState(runningTaskId, { to: 'running', from: ['created'] });
+    }
+  }
+
+  const running = ledger.listTasksByWorkspace(SHA_B, { states: ['running'], limit: 1 });
+  assert.deepEqual(running.map((task) => task.task_id), [runningTaskId]);
   ledger.close();
 });
 

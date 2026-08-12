@@ -362,6 +362,32 @@ test('probeCodexSandbox selects v2 adapter when -P flag present', async () => {
   assert.equal(probe.adapter, 'sandbox-profile-v2');
 });
 
+test('Codex sandbox surface evidence never grants executor capability before qualification', async () => {
+  const dir = tmpDir('sandbox-surface-only');
+  const bin = makeNodeBinary(dir, 'codex', `
+    const args = process.argv.slice(2);
+    if (args[0] === '--version') { process.stdout.write('codex-cli 0.146.0\\n'); process.exit(0); }
+    if (args[0] === 'sandbox' && args[1] === '--help') {
+      process.stdout.write('Usage: codex sandbox -P,--permission-profile <name>');
+      process.exit(0);
+    }
+    process.exit(1);
+  `);
+
+  const sandboxProbe = await probeCodexSandbox(bin);
+  const report = buildSetupReport({
+    claudeIdentity: { status: 'ok', version: '2.1.216', fileHash: 'sha256:abc' },
+    authProbe: { status: 'authenticated', loggedIn: true, authMethod: 'oauth_token' },
+    surfaceProbe: { status: 'ok', presentFlags: ['--tools', '--json-schema'], hasBareFlag: true },
+    canaryResult: { status: 'success', schemaOk: true },
+    sandboxProbe,
+  });
+  assert.equal(sandboxProbe.status, 'ok');
+  assert.equal(sandboxProbe.qualification, 'not_run');
+  assert.equal(report.sandbox.qualification, 'not_run');
+  assert.equal(report.capabilities.sandboxExecutor, false);
+});
+
 test('buildSetupReport marks blocked when canary fails', () => {
   const report = buildSetupReport({
     claudeIdentity: { status: 'ok', version: '2.1.206', fileHash: 'sha256:abc' },

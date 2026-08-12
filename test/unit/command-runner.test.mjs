@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { runRegisteredCommand, CommandExecutionError, hashCloneTree, diffTreeHashes } from '../../mcp/command-runner.mjs';
-import { commandDefinitionHash } from '../../mcp/command-policy.mjs';
+import { commandDefinitionHash, resolveExecutableIdentity } from '../../mcp/command-policy.mjs';
 
 function makeClone() {
   const dir = mkdtempSync(join(tmpdir(), 'cmd-run-clone-'));
@@ -187,6 +187,28 @@ test('unresolvable executable and escaping cwd fail before spawn', async () => {
       commandDefinitionHash: commandDefinitionHash(bad), inputCheckpointHash: 'sha256:' + '0'.repeat(64),
     }),
     (error) => error instanceof CommandExecutionError && error.code === 'COMMAND_NOT_EXECUTABLE',
+  );
+});
+
+test('spawn boundary rejects a command executable whose frozen identity changed', async () => {
+  const clone = makeClone();
+  const definition = {
+    argv: ['node', '-e', 'process.stdout.write("must-not-run")'],
+    cwd: '.', timeout_ms: 30_000, writable_paths: [], max_stdout_bytes: 65_536, max_stderr_bytes: 65_536,
+  };
+  const identity = resolveExecutableIdentity('node');
+  assert.ok(identity);
+  await assert.rejects(
+    runRegisteredCommand({
+      cloneDir: clone,
+      homeDir: home(),
+      commandId: 'identity-drift-test',
+      definition,
+      commandDefinitionHash: commandDefinitionHash(definition),
+      inputCheckpointHash: 'sha256:' + '0'.repeat(64),
+      expectedExecutableIdentity: { ...identity, sha256: 'sha256:' + 'f'.repeat(64) },
+    }),
+    (error) => error instanceof CommandExecutionError && error.code === 'COMMAND_EXECUTABLE_DRIFT',
   );
 });
 

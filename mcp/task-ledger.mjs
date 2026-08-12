@@ -106,9 +106,21 @@ export class TaskLedgerError extends Error {
   }
 }
 
+/**
+ * Describe the ledger runtime gate without exposing implementation details or
+ * host paths. The readiness surface can use this reason while callers that
+ * only need a boolean continue to use `isTaskLedgerSupported()`.
+ * @returns {{available: boolean, reason: string}}
+ */
+export function taskLedgerCapability() {
+  return DatabaseSync !== null
+    ? { available: true, reason: 'node:sqlite available' }
+    : { available: false, reason: 'node:sqlite unavailable; requires Node >= 22.5' };
+}
+
 /** @returns {boolean} whether `node:sqlite` is available on this runtime */
 export function isTaskLedgerSupported() {
-  return DatabaseSync !== null;
+  return taskLedgerCapability().available;
 }
 
 // The canonical tasks schema — shared by fresh databases and the identity
@@ -234,6 +246,7 @@ export function computeCheckpoint(journalTipHash, changedFileManifestHash, taskS
  * @property {(taskId: string) => Record<string, any> | null} getTask
  * @property {(taskKey: string, workspaceIdentityHash: string, baseRevision: string, seedSetHash?: string) => Record<string, any> | null} findTaskByIdentity
  * @property {(workspaceIdentityHash: string) => Array<Record<string, any>>} listActiveTasksByWorkspace
+ * @property {(workspaceIdentityHash: string, options?: {states?: string[], limit?: number}) => Array<Record<string, any>>} listTasksByWorkspace
  * @property {(nowIso: string) => Array<Record<string, any>>} listExpiredTerminalTasks
  * @property {(input: Record<string, any>) => Record<string, any>} recordAction
  * @property {(input: Record<string, any>) => Record<string, any>} recordPatchAction
@@ -245,7 +258,7 @@ export function computeCheckpoint(journalTipHash, changedFileManifestHash, taskS
  * @property {(taskId: string, limit?: number) => Array<Record<string, any>>} recentJournal
  * @property {(taskId: string, kind: string) => Record<string, any> | null} latestJournalOfKind
  * @property {(taskId: string, snapshotHash: string) => Record<string, any>} sealSnapshot
- * @property {(taskId: string, binding: {policy_hash:string, resolved:Array<{command_id:string, command_definition_hash:string}>}) => Record<string, any>} sealCommandPolicy
+ * @property {(taskId: string, binding: {policy_hash:string, resolved:Array<{command_id:string, command_definition_hash:string, executable_identity?:{realpath:string, sha256:string, size:number, qualification_id?:string}}>}) => Record<string, any>} sealCommandPolicy
  * @property {(taskId: string) => boolean} verifyCheckpoint
  * @property {(taskId: string) => {valid: boolean, entries: number, reason?: string}} verifyJournalChain
  * @property {(taskId: string, budgetUsed: Record<string, unknown>) => void} updateBudgetUsed
@@ -369,6 +382,12 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
     ),
     selectActiveTasksByWorkspace: db.prepare(
       "SELECT * FROM tasks WHERE workspace_identity_hash = ? AND state NOT IN ('accepted', 'abandoned', 'cancelled')",
+    ),
+    selectRecentTasksByWorkspace: db.prepare(
+      'SELECT * FROM tasks WHERE workspace_identity_hash = ? ORDER BY updated_at DESC, task_id DESC LIMIT ?',
+    ),
+    selectRecentTasksByWorkspaceAndState: db.prepare(
+      'SELECT * FROM tasks WHERE workspace_identity_hash = ? AND state = ? ORDER BY updated_at DESC, task_id DESC LIMIT ?',
     ),
     selectExpiredTerminalTasks: db.prepare(
       "SELECT * FROM tasks WHERE state IN ('accepted', 'abandoned', 'cancelled') AND expires_at IS NOT NULL AND expires_at < ?",
@@ -592,6 +611,48 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
      */
     listActiveTasksByWorkspace(workspaceIdentityHash) {
       return /** @type {Array<Record<string, any>>} */ (statements.selectActiveTasksByWorkspace.all(workspaceIdentityHash));
+    },
+
+    /**
+     * Return bounded task metadata for Codex task discovery. State filtering
+     * uses bound parameters in a prepared query, so callers cannot inject SQL
+     * through an enum list; each query is capped before any projection.
+     * @param {string} workspaceIdentityHash
+     * @param {{states?: string[], limit?: number}} [options]
+     */
+    listTasksByWorkspace(workspaceIdentityHash, options = {}) {
+      const limit = Math.min(Math.max(Number(options.limit ?? 20), 1), 100);
+      const states = Array.isArray(options.states) && options.states.length > 0
+        ? [...new Set(options.states)]
+        : null;
+      if (states === null) {
+        return /** @type {Array<Record<string, any>>} */ (
+          statements.selectRecentTasksByWorkspace.all(workspaceIdentityHash, limit)
+        );
+      }
+
+      // Fetch a bounded top slice for each requested state, then merge the
+      // slices by the same deterministic ordering as the unfiltered query.
+      // Taking the per-state slice avoids the old `LIMIT 100`-then-filter
+      // bug, where a large set of newer tasks in another state could hide
+      // matching rows beyond the cap.
+      const rows = /** @type {Array<Record<string, any>>} */ ([]);
+      for (const state of states) {
+        rows.push(.../** @type {Array<Record<string, any>>} */ (
+          statements.selectRecentTasksByWorkspaceAndState.all(workspaceIdentityHash, state, limit)
+        ));
+      }
+      rows.sort((left, right) => {
+        const rightUpdated = String(right.updated_at);
+        const leftUpdated = String(left.updated_at);
+        const updated = rightUpdated === leftUpdated ? 0 : (rightUpdated < leftUpdated ? -1 : 1);
+        return updated !== 0
+          ? updated
+          : (String(right.task_id) === String(left.task_id)
+            ? 0
+            : (String(right.task_id) < String(left.task_id) ? -1 : 1));
+      });
+      return rows.slice(0, limit);
     },
 
     /**
@@ -841,7 +902,7 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
      * the policy file hash and every command_definition_hash are
      * journaled and the checkpoint advances.
      * @param {string} taskId
-     * @param {{policy_hash:string, resolved:Array<{command_id:string, command_definition_hash:string}>}} binding
+     * @param {{policy_hash:string, resolved:Array<{command_id:string, command_definition_hash:string, executable_identity?:{realpath:string, sha256:string, size:number, qualification_id?:string}} >}} binding
      */
     sealCommandPolicy(taskId, binding) {
       return inTransaction(() => {
@@ -852,6 +913,7 @@ export function openTaskLedger(dbPath, { bridgeInstanceId = 'bridge-local', now 
           commands: binding.resolved.map((entry) => ({
             command_id: entry.command_id,
             command_definition_hash: entry.command_definition_hash,
+            ...(entry.executable_identity !== undefined ? { executable_identity: entry.executable_identity } : {}),
           })),
         });
         const checkpoint = advanceCheckpoint(task, journal.entry_hash);

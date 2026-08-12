@@ -151,9 +151,15 @@ async function startInstalledRuntime(cacheRoot, codexHome, claudeFixture, userWo
   const iterator = lines[Symbol.asyncIterator]();
   const request = async (message) => {
     proc.stdin.write(`${JSON.stringify(message)}\n`);
-    const next = await bounded(iterator.next(), 15_000, `MCP request ${String(message.id)}`);
-    if (next.done) throw new Error('installed plugin runtime exited before responding');
-    return JSON.parse(next.value);
+    for (;;) {
+      const next = await bounded(iterator.next(), 15_000, `MCP request ${String(message.id)}`);
+      if (next.done) throw new Error('installed plugin runtime exited before responding');
+      const response = JSON.parse(next.value);
+      // claude_setup may emit tools/list_changed after publishing a fresh
+      // qualification. Notifications have no id and must not be mistaken for
+      // the response to the next request in this lifecycle probe.
+      if (response.id === message.id) return response;
+    }
   };
   let initialized;
   let listedBefore;
@@ -187,18 +193,28 @@ async function startInstalledRuntime(cacheRoot, codexHome, claudeFixture, userWo
     }
   }
   if (shutdownError) throw shutdownError;
+  const beforeTools = listedBefore?.result?.tools?.map((tool) => tool.name) ?? [];
+  const afterTools = listedAfter?.result?.tools?.map((tool) => tool.name) ?? [];
+  const managedBefore = beforeTools.filter((name) => name.startsWith('claude_task_'));
+  const hasRequiredBefore = beforeTools.includes('claude_setup')
+    && beforeTools.includes('claude_bridge_status')
+    && !beforeTools.includes('claude_consult');
+  const hasRequiredAfter = afterTools.includes('claude_setup')
+    && afterTools.includes('claude_bridge_status')
+    && afterTools.includes('claude_consult')
+    && managedBefore.every((name) => afterTools.includes(name));
   if (initialized?.result?.serverInfo?.name !== PLUGIN
-    || (expectFresh && listedBefore?.result?.tools?.map((tool) => tool.name).join(',') !== 'claude_setup,claude_bridge_status')
+    || (expectFresh && !hasRequiredBefore)
     || setup?.result?.isError !== false
     || setup?.result?.structuredContent?.qualification_published !== true
-    || listedAfter?.result?.tools?.map((tool) => tool.name).join(',') !== 'claude_setup,claude_bridge_status,claude_consult'
+    || !hasRequiredAfter
     || consulted?.result?.isError !== false
     || consulted?.result?.structuredContent?.status !== 'completed') {
     throw new Error(`installed plugin runtime returned an unexpected MCP surface: ${JSON.stringify({
-      before: listedBefore?.result?.tools?.map((tool) => tool.name),
+      before: beforeTools,
       setup_error: setup?.result?.structuredContent?.error?.code,
       setup_published: setup?.result?.structuredContent?.qualification_published,
-      after: listedAfter?.result?.tools?.map((tool) => tool.name),
+      after: afterTools,
       consult_error: consulted?.result?.structuredContent?.error?.code,
       consult_status: consulted?.result?.structuredContent?.status,
       stderr: Boolean(stderr),
@@ -209,9 +225,9 @@ async function startInstalledRuntime(cacheRoot, codexHome, claudeFixture, userWo
     consult_status: 'completed',
     trace_hash: hashDomain('codex-cli-installed-runtime-trace', {
       initialized: true,
-      before_tools: listedBefore.result.tools.map((tool) => tool.name),
+      before_tools: beforeTools,
       qualification_published: true,
-      after_tools: listedAfter.result.tools.map((tool) => tool.name),
+      after_tools: afterTools,
       consult_status: consulted.result.structuredContent.status,
       exit_status: 0,
     }),

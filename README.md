@@ -1,12 +1,16 @@
 # claude-delegator (codex-cc-plugin)
 
-Delegate bounded, read-only analysis from Codex CLI/Desktop to a locally installed Claude Code CLI — sealed source context, structured results, fail-closed security.
+Use a locally installed Claude Code CLI from Codex for bounded analysis and managed development — sealed source context, isolated candidate patches, structured evidence, and fail-closed security.
 
-**Status:** R1 release-qualified. R2 managed development tasks (isolated clone, patch candidates, registered tests, resumable control points, repair and accept/abandon decisions) are implemented and internally verified through the M5 Codex trace; production rollout of the R2 task surface remains capability-gated.
+**Status:** R1 release-qualified. R2 managed development tasks (isolated clone, patch candidates, registered tests, resumable control points, repair and accept/abandon decisions) and R3 control hardening (seeded task deltas, read-only dependency/command probes, recovery and natural-host diagnostics) are implemented and capability-gated. The Codex-side development Skill is the supported orchestration entry point; final natural Host Skill-selection and `result → decide` evidence still require a live, healthy Codex session.
 
 ## What it does
 
 A stdio MCP server (JSON-RPC 2.0 / MCP 2025-06-18) that lets Codex ask Claude for a bounded second opinion over an explicit, user-approved set of sources. Claude runs as a **zero-tool subordinate reviewer**: no editing, no command execution, no web access, no session persistence.
+
+For implementation requests, Codex can use the `develop-with-claude` Skill and the managed task tools.
+Claude works in a task-specific isolated clone and returns a candidate patch; Codex remains responsible
+for review, integration into the current workspace, final verification, and any commit or push.
 
 ```
 Codex Host ──stdio/JSONL──▶ MCP server (mcp/server.mjs)
@@ -62,6 +66,7 @@ candidate artifact and records `accept` or `abandon`.
 | Tool | Purpose |
 |---|---|
 | `claude_task_create` / `claude_task_status` | Create and inspect a managed task |
+| `claude_task_list` | Find resumable task metadata for one canonical workspace |
 | `claude_task_run` / `claude_task_continue` | Run turns and perform structured rework/approval |
 | `claude_task_result` | Retrieve candidate patch and bound evidence |
 | `claude_task_decide` / `claude_task_cancel` | Record final verdict or cancel/reap |
@@ -69,9 +74,190 @@ candidate artifact and records `accept` or `abandon`.
 The first R2 release surface is `plan_only + patch_only`; `patch_test` requires an
 independently qualified SandboxBackend and registered command policy.
 
+Use the Codex Skill when the user explicitly asks to use Claude for coding, fixing, refactoring,
+testing, or continuing a managed task. The Skill constructs a bounded TaskSpec, runs Claude through
+the task state machine, handles control points and feedback, reviews the actual candidate patch,
+and requires Codex-side verification before accepting the candidate. It does not modify the main
+workspace through the Bridge.
+
+### Managed development example
+
+An explicit request such as:
+
+> Use Claude to fix the login-cache race, add a regression test, and let Codex verify the result.
+
+causes the `develop-with-claude` Skill to:
+
+1. Inspect the canonical workspace, 40-character `HEAD`, branch, dirty files, readiness gates, and
+   `.codex/claude-tasks.json` command policy.
+2. Check `claude_task_list` for an existing task, then construct a bounded TaskSpec with minimal
+   `read_paths`, `allowed_paths`, acceptance criteria, command IDs, and a task-sized budget.
+3. Create and run the task until it is ready for review or reaches a control point. Claude reads and
+   writes only its isolated clone; the Bridge never writes the main checkout.
+4. Fetch `claude_task_result`, verify the actual patch, changed-file manifest, checkpoint, hashes,
+   and evidence, and use structured `request_changes` feedback when a criterion is incomplete.
+5. Apply the candidate in a fresh verification clone with `git apply --check`, run the required
+   checks, re-check the user's `HEAD` and touched files, then apply and re-test in the current
+   workspace. Only after that does Codex call `claude_task_decide(accept)`.
+
+The packaged Codex-side `mcp/candidate-verifier.mjs` helper can perform the independent clone/apply
+probe and read-only `TARGET_DIVERGED` preflight; it never writes the main workspace.
+
+The packaged artifact runtime is also exercised end-to-end: a hermetic fixture drives
+`claude_task_create → claude_task_run → claude_task_result`, Codex independently applies and retests the
+candidate in a fresh clone, then records `claude_task_decide(accept)` while the source workspace remains
+unchanged.
+
+`mcp/seeded-baseline.mjs` adds the conservative dirty-baseline boundary: hash-bound seed patches
+are applied only in an external `--no-local` clone, with seeded tree/snapshot hashes and a final
+HEAD/dirty-state recheck. `mcp/turn-runner.mjs` now emits a hash-bound seeded-to-final task-delta
+artifact, and `claude_task_result`/`claude_task_decide` verify and bind it; arbitrary current dirty
+diffs still remain conservative and are not implicitly converted into seeds.
+
+The core path starts from a clean committed base and normally uses `patch_only`; a seed is allowed
+only when the user has explicitly approved the exact patch bytes and matching `sha256:` artifact
+hash. An inline seed is a task-scoped, hash-bound artifact—not permission to absorb whatever is
+currently in `git diff`. If the exact approved patch/hash is unavailable, the task stops for
+clarification.
+
+`task_delta` is not a shortcut for an arbitrary dirty workspace. Codex may use it only after every
+approved seed artifact hash, ordered seed set, seeded tree, and seeded snapshot match the target
+workspace. Matching filenames or overlapping paths are insufficient; on any mismatch, use the
+cumulative candidate patch against a clean base or stop with `TARGET_DIVERGED`.
+
+### Baseline and test provenance
+
+| Situation | Safe behavior |
+|---|---|
+| Clean base | Prefer `patch_only`; Codex owns final checks. Use `patch_test` only when all independent gates are current. |
+| Dirty overlap with `read_paths` or `allowed_paths` | Stop and ask for a stable baseline. Never stash, reset, overwrite, or auto-convert the dirty diff into a seed. |
+| Explicit inline seed | Require user approval of the exact patch bytes and `sha256:` hash before creating the task. |
+| Seeded candidate | Use `task_delta` only after the complete seed chain matches; otherwise use the cumulative patch on a clean base or stop. |
+
+Report test provenance separately:
+
+- **Claude-tested** means the latest candidate checkpoint contains bound `patch_test` command evidence,
+  including the registered command, exit code, and executable/sandbox identity. A command policy entry
+  or Claude's prose is not test evidence.
+- **Codex-tested** means Codex ran the required checks in an independent verification clone and again
+  in the actual workspace after integration. Candidate acceptance is not integration or final testing.
+- A `patch_only` candidate is never Claude-tested; tell the user that Codex still owes independent
+  verification.
+
+For Host acceptance, `scripts/trace-codex-natural-trigger.mjs` sends only a natural-language request
+and never injects MCP tool steps or a TaskSpec. Without direct Skill-selection events from a separate
+Codex Host it emits `manual_required`; it never treats source/cache presence as proof of natural triggering.
+The optional `--codex` argument overrides `CODEX_EXECUTABLE`; when neither is set, the harness resolves
+`codex` from the effective PATH and still records the resolved host binary in the evidence.
+On Codex CLI `0.146.0-alpha.9.2`, `--probe-only` additionally queries the app-server
+`skills/list` surface and records the enabled `claude-delegator:develop-with-claude` path as
+host-visible evidence. For a stronger live trace, `--app-server-live` sends the same plain text through
+`thread/start` + `turn/start` and records `item/started`/`item/completed` events, including any nested
+Host-selected Skill item and managed MCP calls. Host visibility is still not Skill selection, so both
+live modes remain `manual_required` until direct Skill-selection evidence and the complete managed flow
+are observed.
+
+For an isolated app-server run, add `--prepare-qualification`; optionally pass `--model <id>` to pin the
+Codex model and `--service-tier default|priority` to distinguish normal versus priority service while diagnosing
+model-discovery failures. The harness then performs an explicit, disposable
+S0–S2 plus sandbox preflight against the installed plugin cache before starting the natural turn; it records
+the generation/report hashes and still requires the Host to emit direct Skill evidence.
+This avoids conflating an empty or stale temporary qualification root with a Host-trigger failure. The
+Codex Desktop app may use its user plugin-data root instead of the caller's environment overrides, so
+the installed cache and user-data qualification bindings must be refreshed together after a plugin update.
+
+When app-server stderr shows a remote model/plugin refresh failure, the harness records
+`HOST_REMOTE_DEPENDENCY_UNAVAILABLE` instead of treating the missing Skill event as a negative trigger result.
+The app-server trace harness also answers only the plugin's own empty-form MCP approval elicitation;
+it records each scoped response and leaves any other elicitation unanswered. This is test-harness plumbing,
+not a production approval bypass, and it does not count as direct Skill-selection evidence.
+
+Acceptance records a reviewed artifact; it is not a commit, push, or proof that the main workspace
+was changed. Codex does not commit or push unless the user separately requests it.
+
+### Profiles, command policy, and recovery
+
+`claude_setup` reports a `managed_development` readiness object before model work. The profiles
+are deliberately independent:
+
+| Profile | Use | Minimum gates |
+|---|---|---|
+| `plan_only` | Produce a bounded plan without a source patch | task ledger + current S0–S2 model qualification |
+| `patch_only` | Produce a candidate patch; Codex runs final checks | same as `plan_only` |
+| `patch_test` | Produce a candidate and run registered checks in the clone | `patch_only` + qualified SandboxBackend + command policy/executable |
+
+If `patch_test` is unavailable, the Skill may narrow the task to `patch_only` and must say that
+Claude did not run the final test command. It must never bypass a missing qualification, sandbox,
+command-policy, or executable-identity gate. Managed tasks require Node `22.5.0+` for
+`node:sqlite`; the R1 consult path retains the package's Node `>=20` floor.
+
+The core release path prefers a clean committed base with `patch_only`; `patch_test` is an optional
+qualified enhancement, not a reason to proceed on a dirty overlap or to treat diagnostics as
+authorization.
+
+The command policy is a committed `.codex/claude-tasks.json` file. TaskSpecs may reference only
+its registered command IDs; argv, working directory, environment, network (`deny`), timeouts, and
+writable paths come from the frozen definition, not from Claude. A minimal shape is:
+
+At task creation the fixed-PATH executable is also bound by realpath, content hash, and size,
+plus a deterministic `qualification_id` (`sha256:`) derived from the command name and those
+fixed-PATH observations. The ID is a read-only identity record, not a claim that the command was executed;
+missing or drifted binaries fail closed before a command turn. The runner rechecks that identity
+at the final spawn boundary, and rechecks SandboxBackend qualification for every registered command;
+non-macOS or live Seatbelt-unavailable hosts always narrow to `patch_only`. Managed tasks never install
+dependencies or use network access to make a command available.
+
+Task creation also writes read-only setup diagnostics: `artifacts/dependency-snapshot.json` from
+the isolated clone and `artifacts/project-command-probe.json` from the canonical project policy.
+The dependency snapshot considers only explicitly allowlisted
+manifest/lockfile basenames (and caller-selected relative paths), bounds file
+count, bytes, and path depth, and rejects symlinks, hardlinks, and special
+files. It records relative paths, sizes, a stable content `snapshot_hash`, and
+`qualification_id`; no dependency tree is installed, copied, or executed. A
+missing or rejected input is recorded as unavailable/rejected rather than
+reported as dependency readiness.
+
+The project command probe is equally read-only: it validates the bounded
+`.codex/claude-tasks.json` path, resolves registered executables through the
+fixed PATH, and records only policy/qualification hashes, command IDs, and
+sanitized availability. It never runs policy argv, installs packages, opens
+the network, or changes task/profile gates. `claude_setup` accepts an optional
+`workspace_root` and returns the same bounded result under
+`managed_development.project_command_policy` with `diagnostic_only: true`.
+The root is checked by the existing workspace authorization policy first; an
+unauthorized, missing, or malformed policy is reported as a sanitized
+`rejected`/`unavailable` diagnostic and does not fail setup or make a create/run
+profile appear ready. No argv is executed and no permission is expanded. Full
+dependency projection and cross-platform sandbox backends remain follow-up
+work.
+
+```json
+{
+  "schema_version": 1,
+  "commands": {
+    "unit": {
+      "argv": ["npm", "test"],
+      "cwd": ".",
+      "network": "deny",
+      "writable_paths": []
+    }
+  }
+}
+```
+
+If a task ID is lost after a restart or context compaction, call `claude_task_list` with the
+canonical `workspace_root`, select a resumable state, then call `claude_task_status` before
+resuming. Listing returns metadata only; candidate content is fetched from `claude_task_result`
+at an `awaiting_review` checkpoint.
+
+Do not start a task when a file Claude may touch has uncommitted changes. Unrelated dirty files
+are allowed only when there is no path overlap. Never auto-stash, reset, commit, or turn the
+current dirty diff into an implicit seed patch. A changed `HEAD` or touched file before integration
+is `TARGET_DIVERGED` and requires a new decision rather than an automatic merge.
+
 ## Security model (fail-closed, layered)
 
-1. **Skill trigger discipline** — delegates only when the user explicitly asks for a Claude second opinion and approves the source set.
+1. **Skill trigger discipline** — delegates only when the user explicitly asks for Claude analysis or development and approves the bounded source/task context.
 2. **Workspace policy** — request-scoped mode (default) or admin-configured roots (`ALLOWED_WORKSPACE_ROOTS`); every call is narrowed to its own canonical root.
 3. **Source sealing** (`source-policy-v2`) — relative paths only; no absolute paths, `..`, symlinks, hard links, or cross-device reads; deny list (`.env*`, `*.pem`, `id_rsa`, `id_ed25519`, `*.key`, `*.p12`, `*.pfx`, `credentials.json`, `credentials.*`, `.git/objects`, `.git/config`, `.claude`, `.codex`, `.aws`, …); TOCTOU-verified bounded reads; UTF-8 text only; budgets ≤20 sources / ≤1 MB each / ≤3.5 MB total.
 4. **Secret canary** — content-level scan; one secret-like source denies the entire request.
@@ -88,9 +274,10 @@ This plugin implements **best-effort trusted workspace isolation** (`source-poli
 ## Requirements
 
 - Node.js ≥ 20
+- Node.js ≥ 22.5.0 is required for managed development tasks (`node:sqlite`); Node 20 remains sufficient for R1 consult.
 - POSIX platform with process-group support (macOS / darwin — the only qualified OS per S0/S3 manifests)
 - [Claude Code CLI](https://claude.ai/code) installed and authenticated for non-interactive use
-- Codex CLI (verified against 0.146.0-alpha.3.1; legacy surface tests cover 0.132.0) or Codex Desktop
+- Codex CLI (verified against 0.146.0-alpha.9.2; legacy surface tests cover 0.132.0) or Codex Desktop
 
 ## Installation
 
@@ -111,6 +298,9 @@ codex plugin add claude-delegator@codex-cc-local
 ```
 
 Until `claude_setup` qualification succeeds, `claude_consult` reports `CAPABILITY_UNAVAILABLE` and is omitted from `tools/list`.
+If setup itself fails, the single-level error envelope includes a bounded `reason_code` such as
+`QUALIFICATION_FAILED`, `BINDING_UNAVAILABLE`, `S1_CANARY_FAILED`, or `REPORT_INVALID`; raw paths,
+stderr, and provider details are never returned, and no failed setup is treated as authorization.
 
 ## Configuration
 
@@ -146,8 +336,9 @@ Host compatibility is tracked per-host in `docs/host-compat-matrix.md` — a cap
 
 ```sh
 npm install              # install eslint, typescript, @types/node
-npm test                 # unit + integration suites (node --test)
-npm run test:unit        # unit only (Node 20+ compatible)
+npm test                 # unit + integration suites (node --test, bounded concurrency=4)
+npm run test:unit        # unit only (Node 20+ compatible, bounded concurrency=4)
+npm run test:core        # fast core lane: Skill/readiness, task ledger/tools, artifact flow, candidate boundary
 npm run test:audit       # historical P0/P1 regression audits
 npm run typecheck        # tsc --noEmit (strict checkJs)
 npm run lint             # local banned-pattern rules (eslint when installed, else built-in rules)
@@ -157,6 +348,9 @@ npm run verify:report -- reports/stages/S2/S2-report.json  # single report verif
 npm run verify:through -- S2                             # S0→S2 chain verification
 npm run test:audit:round1  # P0 regression audit (foundation)
 npm run test:audit:round2  # P1 regression audit (boundaries)
+
+# Optional real-Claude managed-development canary (bounded, writes only /tmp evidence)
+node scripts/canary-managed-task.mjs --scenario medium-project --segment-turns 4 --max-segments 12
 ```
 
 ## Project layout
@@ -164,16 +358,22 @@ npm run test:audit:round2  # P1 regression audit (boundaries)
 ```
 .codex-plugin/plugin.json   plugin descriptor
 .mcp.json                   MCP server registration (node mcp/server.mjs)
-mcp/                        MCP server implementation (35 modules + schema/)
+mcp/                        MCP server implementation and Codex-side helpers (schema/)
   server.mjs                entry: lifecycle, dispatch, consult pipeline
+  candidate-verifier.mjs    Codex-side independent candidate/apply and drift checks
+  seeded-baseline.mjs       hash-bound seeded snapshot boundary for dirty-base follow-up
+  dependency-snapshot.mjs   bounded read-only manifest/lockfile snapshot boundary
+  project-command-probe.mjs bounded read-only command-policy/executable probe
   capability-gate.mjs       runtime authorization (fail-closed)
   sources.mjs               sealed source resolution boundary
   runtime-adapter.mjs       one-shot Claude argv/env/cwd construction
   process-supervisor.mjs    POSIX process-group lifecycle
   request-scheduler.mjs     bounded FIFO queue + cancellation
 skills/delegate-to-claude/  skill definition (trigger discipline)
+skills/develop-with-claude/  Codex skill for bounded managed development orchestration
 qualification/stages/       S0–S3 qualification manifests
 scripts/                    packaging, marketplace, verification CLIs
+  trace-codex-natural-trigger.mjs  fail-closed natural Host Skill acceptance harness
 test/ audit/                unit + integration suites, regression audits
 docs/                       deep design, audits, implementation reports
 ```

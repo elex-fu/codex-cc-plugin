@@ -193,6 +193,8 @@ export function qualifySandboxBackend(now = () => Date.now()) {
       schema_version: SANDBOX_QUALIFICATION_VERSION,
       qualified: false,
       backend_identity_hash: identity,
+      backend_platform: detection.platform,
+      backend_arch: detection.arch,
       probe: detection.probe,
       fixtures: [],
       qualified_at: new Date(now()).toISOString(),
@@ -206,6 +208,8 @@ export function qualifySandboxBackend(now = () => Date.now()) {
     schema_version: SANDBOX_QUALIFICATION_VERSION,
     qualified: fixtures.every((f) => f.pass),
     backend_identity_hash: identity,
+    backend_platform: detection.platform,
+    backend_arch: detection.arch,
     probe: detection.probe,
     fixtures,
     qualified_at: new Date(now()).toISOString(),
@@ -219,6 +223,13 @@ export function qualifySandboxBackend(now = () => Date.now()) {
  * @returns {{qualified:boolean, reason:string, report?:Record<string, unknown>}}
  */
 export function loadSandboxQualification(stateRoot, now = () => Date.now()) {
+  // Seatbelt is the only released preventive backend. Never trust a
+  // persisted report to advertise patch_test on another platform or after
+  // the backend executable disappeared; a report is evidence, not a
+  // capability grant by itself.
+  if (process.platform !== 'darwin') {
+    return { qualified: false, reason: 'sandbox backend is unavailable on this platform' };
+  }
   const reportPath = join(stateRoot, 'qualification', 'sandbox-backend.json');
   if (!existsSync(reportPath)) {
     return { qualified: false, reason: 'no sandbox qualification report' };
@@ -236,9 +247,17 @@ export function loadSandboxQualification(stateRoot, now = () => Date.now()) {
   if (report.qualified !== true) {
     return { qualified: false, reason: 'qualification report is not qualified' };
   }
-  const identity = backendIdentityHash({ backend_id: SEATBELT_BACKEND_ID, platform: process.platform, arch: process.arch });
+  const liveBackend = detectSeatbeltBackend();
+  if (!liveBackend.available) {
+    return { qualified: false, reason: 'sandbox backend is unavailable on this host' };
+  }
+  const identity = backendIdentityHash(liveBackend);
   if (report.backend_identity_hash !== identity) {
     return { qualified: false, reason: 'qualification backend identity does not match this host' };
+  }
+  if ((report.backend_platform !== undefined && report.backend_platform !== liveBackend.platform)
+    || (report.backend_arch !== undefined && report.backend_arch !== liveBackend.arch)) {
+    return { qualified: false, reason: 'qualification backend platform does not match this host' };
   }
   const age = now() - Date.parse(report.qualified_at);
   if (!Number.isFinite(age) || age < 0 || age > SANDBOX_QUALIFICATION_MAX_AGE_MS) {

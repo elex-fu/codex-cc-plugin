@@ -33,7 +33,7 @@ import { dirname, join } from 'node:path';
 
 import { executeGatedAction, isTestFilePath, isPathAuthorized } from './action-gate.mjs';
 import { applyPatchTransaction } from './patch-transaction.mjs';
-import { renderCumulativePatch } from './task-workspace.mjs';
+import { currentIndexTreeHash, renderCumulativePatch, renderSeededTaskDeltaPatch } from './task-workspace.mjs';
 import { validateBatch, validateAction } from './schema/task-protocol.mjs';
 import { hashDomain } from './schema/canonical.mjs';
 import { TaskLedgerError, DOMAIN_TASK_CHANGED_MANIFEST } from './task-ledger.mjs';
@@ -41,6 +41,8 @@ import { TaskLedgerError, DOMAIN_TASK_CHANGED_MANIFEST } from './task-ledger.mjs
 export const DOMAIN_TURN_ACTION_RESULT = 'turn-action-result';
 export const DOMAIN_TURN_BATCH_RESULT = 'turn-batch-result';
 export const DOMAIN_TURN_BATCH_REQUEST = 'turn-batch-request';
+export const DOMAIN_TASK_DELTA = 'task-delta-patch';
+export const DOMAIN_FINAL_SNAPSHOT = 'seeded-final-snapshot';
 
 /** Plan §5.4 malformed-output thresholds. */
 export const MALFORMED_CONSECUTIVE_LIMIT = 3;
@@ -72,6 +74,76 @@ export const REDUNDANT_READ_LIMIT = 2;
 /** Working context is prompt state, not an unbounded source exfiltration channel. */
 export const WORKING_CONTEXT_MAX_ENTRIES = 8;
 export const WORKING_CONTEXT_MAX_BYTES = 131_072;
+
+/**
+ * Persist a seeded→final delta for a patch candidate. The baseline metadata
+ * is created by `createIsolatedClone` inside the disposable task directory;
+ * this function never reads or writes the user's workspace.
+ * @param {{cloneDir:string, artifactsDir:string, baseRevision:string}} input
+ * @returns {{seeded_tree_hash:string, seeded_snapshot_hash:string, seed_set_hash:string, final_tree_hash:string, final_snapshot_hash:string, task_delta_hash:string, task_delta_binding_hash:string, task_delta_path:string} | null}
+ */
+function persistSeededDeltaArtifact({ cloneDir, artifactsDir, baseRevision }) {
+  const baselinePath = join(artifactsDir, 'seeded-baseline.json');
+  if (!existsSync(baselinePath)) return null;
+  let baseline;
+  try {
+    baseline = JSON.parse(readFileSync(baselinePath, 'utf8'));
+  } catch {
+    throw new PatchCommitError('ACTION_INVALID', 'seeded baseline metadata is unreadable');
+  }
+  if (
+    baseline.base_revision !== baseRevision
+    || typeof baseline.seed_set_hash !== 'string'
+    || typeof baseline.seeded_tree_hash !== 'string'
+    || typeof baseline.seeded_snapshot_hash !== 'string'
+  ) {
+    throw new PatchCommitError('ACTION_INVALID', 'seeded baseline metadata does not match the task base');
+  }
+  const taskDeltaPatch = renderSeededTaskDeltaPatch(cloneDir, baseline.seeded_tree_hash);
+  const finalTreeHash = currentIndexTreeHash(cloneDir);
+  const taskDeltaHash = `sha256:${createHash('sha256').update(taskDeltaPatch).digest('hex')}`;
+  const finalSnapshotHash = hashDomain(DOMAIN_FINAL_SNAPSHOT, {
+    base_revision: baseRevision,
+    seed_set_hash: baseline.seed_set_hash,
+    seeded_tree_hash: baseline.seeded_tree_hash,
+    seeded_snapshot_hash: baseline.seeded_snapshot_hash,
+    final_tree_hash: finalTreeHash,
+  });
+  const taskDeltaBindingHash = hashDomain(DOMAIN_TASK_DELTA, {
+    base_revision: baseRevision,
+    seed_set_hash: baseline.seed_set_hash,
+    seeded_tree_hash: baseline.seeded_tree_hash,
+    seeded_snapshot_hash: baseline.seeded_snapshot_hash,
+    final_tree_hash: finalTreeHash,
+    final_snapshot_hash: finalSnapshotHash,
+    task_delta_hash: taskDeltaHash,
+  });
+  const taskDeltaPath = 'artifacts/task-delta.patch';
+  writeFileSync(join(dirname(artifactsDir), taskDeltaPath), taskDeltaPatch, 'utf8');
+  writeFileSync(join(artifactsDir, 'task-delta.json'), JSON.stringify({
+    schema_version: 1,
+    base_revision: baseRevision,
+    seed_artifact_hashes: baseline.seed_artifact_hashes ?? [],
+    seed_set_hash: baseline.seed_set_hash,
+    seeded_tree_hash: baseline.seeded_tree_hash,
+    seeded_snapshot_hash: baseline.seeded_snapshot_hash,
+    final_tree_hash: finalTreeHash,
+    final_snapshot_hash: finalSnapshotHash,
+    task_delta_path: taskDeltaPath,
+    task_delta_hash: taskDeltaHash,
+    task_delta_binding_hash: taskDeltaBindingHash,
+  }, null, 2), 'utf8');
+  return {
+    seeded_tree_hash: baseline.seeded_tree_hash,
+    seeded_snapshot_hash: baseline.seeded_snapshot_hash,
+    seed_set_hash: baseline.seed_set_hash,
+    final_tree_hash: finalTreeHash,
+    final_snapshot_hash: finalSnapshotHash,
+    task_delta_hash: taskDeltaHash,
+    task_delta_binding_hash: taskDeltaBindingHash,
+    task_delta_path: taskDeltaPath,
+  };
+}
 
 /** Action types the gate may execute per profile (M2: patch profiles gain apply_patch). */
 const PROFILE_GATE_TYPES = Object.freeze({
@@ -213,7 +285,7 @@ function resumeContext(ledger, taskId) {
  * @param {(turn: {prompt:string, turnIndex:number, signal?:AbortSignal}) => Promise<string | {text:string, usage?:Record<string, number | null>}>} input.invokeModel
  * @param {AbortSignal} [input.signal]
  * @param {number} [input.maxTurnsThisRun] - run-tool invocation cap, distinct from the spec budget
- * @param {(inv: {cloneDir:string, homeDir:string, commandId:string, definition:Record<string, any>, commandDefinitionHash:string, inputCheckpointHash:string, timeoutMs?:number, signal?:AbortSignal}) => Promise<{evidence:Record<string, any>, stdout:string, stderr:string, scopeDiff:{changed:string[], created:string[], deleted:string[]}}>} [input.commandExecutor] - M3; patch_test only. Absent → run_registered_command is disabled (M4 qualifies the backend).
+ * @param {(inv: {cloneDir:string, homeDir:string, commandId:string, definition:Record<string, any>, commandDefinitionHash:string, inputCheckpointHash:string, expectedExecutableIdentity?:{realpath:string,sha256:string,size:number,qualification_id?:string}, timeoutMs?:number, signal?:AbortSignal}) => Promise<{evidence:Record<string, any>, stdout:string, stderr:string, scopeDiff:{changed:string[], created:string[], deleted:string[]}}>} [input.commandExecutor] - M3; patch_test only. Absent → run_registered_command is disabled (M4 qualifies the backend).
  * @returns {Promise<{outcome:string, state:string, detail:Record<string, unknown>}>}
  */
 export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal, maxTurnsThisRun = 1000, commandExecutor }) {
@@ -361,7 +433,7 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
     }
     const resolvedPath = join(artifactsDir, 'resolved-commands.json');
     const resolved = existsSync(resolvedPath)
-      ? /** @type {Array<{command_id:string, definition:Record<string, any>, command_definition_hash:string}>} */ (JSON.parse(readFileSync(resolvedPath, 'utf8')).commands)
+      ? /** @type {Array<{command_id:string, definition:Record<string, any>, command_definition_hash:string, executable_identity?:{realpath:string,sha256:string,size:number,qualification_id?:string}}>} */ (JSON.parse(readFileSync(resolvedPath, 'utf8')).commands)
       : [];
     const entry = resolved.find((candidate) => candidate.command_id === commandId);
     if (!entry) {
@@ -373,6 +445,7 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
       commandId,
       definition: entry.definition,
       commandDefinitionHash: entry.command_definition_hash,
+      expectedExecutableIdentity: entry.executable_identity,
       inputCheckpointHash: /** @type {string} */ (/** @type {Record<string, any>} */ (ledger.getTask(taskId)).current_checkpoint),
       timeoutMs: Math.max(1, Number(budgets.max_wall_time_ms) - budget.wall_time_ms),
       signal,
@@ -727,6 +800,40 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
               });
               return stop('failed', { terminal_reason: 'COMMAND_SCOPE_VIOLATION', message: named.message });
             }
+            if (named.code === 'COMMAND_EXECUTABLE_DRIFT') {
+              ledger.transitionState(taskId, {
+                to: 'blocked',
+                from: ['running'],
+                blockedReason: 'VERSION_DRIFT',
+                payload: {
+                  blocked_reason: 'VERSION_DRIFT',
+                  signal: 'command_executable',
+                  message: named.message,
+                },
+              });
+              return stop('blocked', {
+                blocked_reason: 'VERSION_DRIFT',
+                signal: 'command_executable',
+                message: named.message,
+              });
+            }
+            if (named.code === 'SANDBOX_QUALIFICATION_DRIFT') {
+              ledger.transitionState(taskId, {
+                to: 'blocked',
+                from: ['running'],
+                blockedReason: 'VERSION_DRIFT',
+                payload: {
+                  blocked_reason: 'VERSION_DRIFT',
+                  signal: 'sandbox_qualification',
+                  message: named.message,
+                },
+              });
+              return stop('blocked', {
+                blocked_reason: 'VERSION_DRIFT',
+                signal: 'sandbox_qualification',
+                message: named.message,
+              });
+            }
             batchRejected = { action_id: action.action_id, rejection: { code: /** @type {string} */ (named.code), message: /** @type {string} */ (named.message) } };
             actionResults.push({ action_id: action.action_id, ok: false, rejection: { code: named.code, message: named.message } });
             break;
@@ -866,6 +973,22 @@ export async function runTurnLoop({ ledger, task, cloneDir, invokeModel, signal,
           current_checkpoint: current.current_checkpoint,
         });
         continue;
+      }
+      // Patch candidates created from a seeded clone carry a second artifact:
+      // the delta from the sealed seeded tree to the final tree. It is
+      // generated before finish is journaled so a malformed baseline cannot
+      // be presented as a reviewable candidate.
+      if (task.profile !== 'plan_only') {
+        try {
+          persistSeededDeltaArtifact({ cloneDir, artifactsDir, baseRevision: spec.base_revision });
+        } catch (error) {
+          prompt = injectPrompt({
+            turn_error: 'FINISH_REJECTED',
+            message: error instanceof Error ? error.message : 'seeded delta artifact generation failed',
+            current_checkpoint: current.current_checkpoint,
+          });
+          continue;
+        }
       }
       const finishHash = hashDomain(DOMAIN_TURN_ACTION_RESULT, { action_id: finishAction.action_id, result: finishAction.arguments });
       const recorded = ledger.recordAction({

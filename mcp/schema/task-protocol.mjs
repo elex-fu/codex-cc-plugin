@@ -38,6 +38,23 @@ export const BATCH_ID_PATTERN = '^bat_[A-Za-z0-9]{8,64}$';
 /** Relative paths only: no leading `/`, no `..` segment, no control chars. */
 export const RELATIVE_PATH_PATTERN = '^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))[^\\x00-\\x1f]{1,512}$';
 export const GLOB_PATTERN = '^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))[^\\x00-\\x1f]{1,512}$';
+/** Task-owned seed artifacts never belong to the caller's repository scope. */
+export const TASK_STATE_SEED_PREFIX = 'artifacts/seed-inputs/';
+
+/**
+ * Recognize the task-state seed namespace after harmless `.`/empty path
+ * segments are normalized. This is intentionally broader than the canonical
+ * path check used when reading persisted artifacts: callers must not smuggle
+ * a task-owned path through a spelling variant such as `./artifacts/...`.
+ * @param {unknown} path
+ * @returns {boolean}
+ */
+export function isTaskStateSeedPath(path) {
+  if (typeof path !== 'string') return false;
+  const normalized = path.split('/').filter((segment) => segment !== '' && segment !== '.').join('/');
+  const namespace = TASK_STATE_SEED_PREFIX.slice(0, -1);
+  return normalized === namespace || normalized.startsWith(TASK_STATE_SEED_PREFIX);
+}
 export const COMMAND_ID_PATTERN = '^[a-z0-9][a-z0-9-]{0,63}$';
 export const CRITERION_ID_PATTERN = '^[A-Za-z0-9][A-Za-z0-9-]{0,31}$';
 
@@ -147,8 +164,13 @@ export const TASK_SPEC_SCHEMA = Object.freeze({
         properties: {
           artifact_hash: sha256String,
           patch_path: { type: 'string', pattern: RELATIVE_PATH_PATTERN, maxLength: 1024 },
+          // Codex may provide an explicitly approved seed patch inline when
+          // the target worktree is dirty. The Bridge hashes and persists it
+          // under task state; it never writes this content into the target
+          // checkout. `validateTaskSpec` enforces exactly one source.
+          content: { type: 'string', minLength: 1, maxLength: BUDGET_LIMITS.max_patch_bytes.maximum },
         },
-        required: ['artifact_hash', 'patch_path'],
+        required: ['artifact_hash'],
         additionalProperties: false,
       },
     },
@@ -348,6 +370,18 @@ export const RESULT_BUNDLE_SCHEMA = Object.freeze({
     base_revision: { type: 'string', pattern: COMMIT_SHA_PATTERN },
     checkpoint_hash: sha256String,
     patch_hash: sha256String,
+    // Seeded-task compatibility fields. `patch`/`patch_hash` remain the
+    // cumulative base→final artifact; these optional fields bind the second
+    // seeded→final delta without changing legacy ResultBundle consumers.
+    seed_set_hash: sha256String,
+    seeded_tree_hash: { type: 'string', pattern: '^[0-9a-f]{40,64}$' },
+    seeded_snapshot_hash: sha256String,
+    final_tree_hash: { type: 'string', pattern: '^[0-9a-f]{40,64}$' },
+    final_snapshot_hash: sha256String,
+    task_delta_hash: sha256String,
+    task_delta_binding_hash: sha256String,
+    task_delta_path: { type: 'string', pattern: RELATIVE_PATH_PATTERN, maxLength: 1024 },
+    task_delta: { type: 'string', maxLength: 32 * 1024 * 1024 },
     changed_files: {
       type: 'array',
       items: { type: 'string', pattern: RELATIVE_PATH_PATTERN },
@@ -435,8 +469,14 @@ const argumentValidators = new Map(
   Object.entries(ACTION_ARGUMENT_SCHEMAS).map(([type, schema]) => [type, compileSchema(schema)]),
 );
 
-/** @param {unknown} value */
-export function validateTaskSpec(value) {
+/**
+ * Validate a TaskSpec. Persisted task rows may use the task-owned seed
+ * namespace after inline content has been normalized; external callers may
+ * not submit that namespace as a repository-relative patch_path.
+ * @param {unknown} value
+ * @param {{allowTaskStateSeedPaths?: boolean}} [options]
+ */
+export function validateTaskSpec(value, options = {}) {
   const result = validateTaskSpecCompiled(value);
   if (!result.valid) return result;
   const spec = /** @type {Record<string, any>} */ (value);
@@ -453,6 +493,31 @@ export function validateTaskSpec(value) {
   }
   if (spec.seed_patches.length > 0 && spec.profile === 'plan_only') {
     errors.push({ instance_path: '$.seed_patches', keyword: 'profile', message: 'seed_patches require patch capability (plan §10.1)' });
+  }
+  for (const [index, seed] of spec.seed_patches.entries()) {
+    const hasPath = typeof seed.patch_path === 'string';
+    const hasContent = typeof seed.content === 'string';
+    if (hasPath === hasContent) {
+      errors.push({
+        instance_path: `$.seed_patches[${index}]`,
+        keyword: 'seed_source',
+        message: 'seed patch must provide exactly one of patch_path or content',
+      });
+    }
+    if (hasPath && !options.allowTaskStateSeedPaths && isTaskStateSeedPath(seed.patch_path)) {
+      errors.push({
+        instance_path: `$.seed_patches[${index}].patch_path`,
+        keyword: 'reserved_path',
+        message: 'seed patch_path uses the reserved task-state seed namespace',
+      });
+    }
+    if (hasContent && Buffer.byteLength(seed.content, 'utf8') > BUDGET_LIMITS.max_patch_bytes.maximum) {
+      errors.push({
+        instance_path: `$.seed_patches[${index}].content`,
+        keyword: 'maxBytes',
+        message: `seed patch content exceeds ${BUDGET_LIMITS.max_patch_bytes.maximum} UTF-8 bytes`,
+      });
+    }
   }
   const criterionIds = spec.acceptance_criteria.map(/** @param {{id:string}} c */ (c) => c.id);
   if (new Set(criterionIds).size !== criterionIds.length) {

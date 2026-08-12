@@ -10,8 +10,15 @@ reports/
 # Local Claude delegation state and validation process artifacts
 .claude-delegator/
 
-# Accidental empty heredoc leftover — safe to delete locally
-EOF2
+# Codex/host process state generated during local verification (SQLite WAL
+# sidecars and installation marker; keep repository fixtures unaffected).
+/*.sqlite
+/*.sqlite-shm
+/*.sqlite-wal
+/installation_id
+
+# System skills copied into a workspace by the local Codex runtime.
+skills/.system/
 
 # macOS
 .DS_Store

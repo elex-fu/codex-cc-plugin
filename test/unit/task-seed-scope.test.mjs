@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, writeFileSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -71,6 +71,47 @@ function makeContext() {
   return { ledger, handlers, stateRoot };
 }
 
+function readThenFinishFactory(ctx, currentTaskId) {
+  let turn = 0;
+  return async () => async () => {
+    turn += 1;
+    const task = ctx.ledger.getTask(currentTaskId);
+    const batchId = `bat_inline${String(turn).padStart(7, '0')}`;
+    const actionId = `act_inline${String(turn).padStart(7, '0')}`;
+    const action = turn === 1
+      ? {
+          schema_version: 1,
+          task_id: currentTaskId,
+          action_id: actionId,
+          reason: 'verify task-owned inline seed after reprovision',
+          type: 'read',
+          arguments: { path: 'src/auth/service.ts' },
+        }
+      : {
+          schema_version: 1,
+          task_id: currentTaskId,
+          action_id: actionId,
+          reason: 'finish inline seed reprovision contract',
+          type: 'finish',
+          arguments: {
+            summary: 'inline seed reprovisioned',
+            acceptance_coverage: [{
+              criterion_id: 'AC-1',
+              evidence_hash: [...ctx.ledger.listActionResultHashes(currentTaskId)].pop(),
+            }],
+            known_risks: [],
+          },
+        };
+    return JSON.stringify({
+      schema_version: 1,
+      task_id: currentTaskId,
+      batch_id: batchId,
+      expected_checkpoint: task.current_checkpoint,
+      actions: [action],
+    });
+  };
+}
+
 test('writeScopesOverlap is conservative and symmetric', () => {
   assert.equal(writeScopesOverlap(['src/**'], ['src/auth/**']), true);
   assert.equal(writeScopesOverlap(['src/auth/**'], ['src/**']), true);
@@ -99,6 +140,32 @@ test('seed patch is hash-verified, applied before the snapshot and sealed', skip
   assert.deepEqual(JSON.parse(task.seed_artifact_hashes), [sha256(SEED_PATCH)]);
   assert.equal(ctx.ledger.verifyCheckpoint(taskId), true);
   // The source repo stays untouched even though the seed file lives there.
+  assert.match(readFileSync(join(repo.dir, 'src/auth/service.ts'), 'utf8'), /version = 1;\n$/);
+  ctx.ledger.close();
+});
+
+test('inline seed is task-owned, applied to the clone, and absent from the persisted TaskSpec', skip, () => {
+  const repo = makeRepo();
+  const ctx = makeContext();
+  const targetStatusBefore = execFileSync('git', ['status', '--porcelain'], { cwd: repo.dir, encoding: 'utf8' });
+  const seedHash = sha256(SEED_PATCH);
+  const created = ctx.handlers.createTask(specFor(repo, {
+    task_key: 'inline-seeded-task',
+    seed_patches: [{ artifact_hash: seedHash, content: SEED_PATCH }],
+  }));
+  assert.equal(created.isError, false, JSON.stringify(created.body));
+  const taskId = /** @type {string} */ (created.body.task_id);
+  const taskDir = join(ctx.stateRoot, 'tasks', taskId);
+  const taskOwnedSeed = join(taskDir, 'artifacts', 'seed-inputs', `${seedHash.slice('sha256:'.length)}.patch`);
+  assert.equal(readFileSync(taskOwnedSeed, 'utf8'), SEED_PATCH);
+  assert.match(readFileSync(join(taskDir, 'clone', 'src/auth/service.ts'), 'utf8'), /seeded = true/);
+
+  const task = /** @type {Record<string, any>} */ (ctx.ledger.getTask(taskId));
+  const persistedSpec = JSON.parse(task.task_spec_json);
+  assert.deepEqual(persistedSpec.seed_patches, [{ artifact_hash: seedHash, patch_path: `artifacts/seed-inputs/${seedHash.slice('sha256:'.length)}.patch` }]);
+  assert.doesNotMatch(task.task_spec_json, /export const seeded = true/);
+  assert.doesNotMatch(JSON.stringify(created.body), /export const seeded = true/);
+  assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: repo.dir, encoding: 'utf8' }), targetStatusBefore);
   assert.match(readFileSync(join(repo.dir, 'src/auth/service.ts'), 'utf8'), /version = 1;\n$/);
   ctx.ledger.close();
 });
@@ -223,6 +290,64 @@ test('clone reprovision after data loss re-applies the seed chain; unverifiable 
   rmSync(join(repo.dir, 'seed.patch'));
   const lost = await handlers.runTask({ task_id: currentTaskId });
   assert.equal(/** @type {any} */ (lost.body).error.code, 'SEED_ARTIFACT_INVALID');
+  ctx.ledger.close();
+});
+
+test('clone reprovision uses the task-owned inline seed after the target checkout remains unchanged', skip, async () => {
+  const repo = makeRepo();
+  const ctx = makeContext();
+  const seedHash = sha256(SEED_PATCH);
+  const created = ctx.handlers.createTask(specFor(repo, {
+    task_key: 'inline-reprovision',
+    seed_patches: [{ artifact_hash: seedHash, content: SEED_PATCH }],
+  }));
+  assert.equal(created.isError, false, JSON.stringify(created.body));
+  const taskId = /** @type {string} */ (created.body.task_id);
+  const taskDir = join(ctx.stateRoot, 'tasks', taskId);
+  const snapshotSealed = /** @type {Record<string, any>} */ (ctx.ledger.getTask(taskId)).workspace_snapshot_hash;
+  const targetStatusBefore = execFileSync('git', ['status', '--porcelain'], { cwd: repo.dir, encoding: 'utf8' });
+  rmSync(join(taskDir, 'clone'), { recursive: true, force: true });
+
+  const handlers = createTaskToolHandlers({
+    ledger: ctx.ledger,
+    tasksDir: join(ctx.stateRoot, 'tasks'),
+    modelFactory: readThenFinishFactory(ctx, taskId),
+  });
+  const run = await handlers.runTask({ task_id: taskId });
+  assert.equal(run.isError, false, JSON.stringify(run.body));
+  assert.equal(run.body.run_outcome, 'awaiting_review');
+  assert.match(readFileSync(join(taskDir, 'clone', 'src/auth/service.ts'), 'utf8'), /seeded = true/);
+  assert.equal(/** @type {Record<string, any>} */ (ctx.ledger.getTask(taskId)).workspace_snapshot_hash, snapshotSealed);
+  assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: repo.dir, encoding: 'utf8' }), targetStatusBefore);
+  ctx.ledger.close();
+});
+
+test('clone reprovision rejects a tampered task-owned inline seed before creating a clone', skip, async () => {
+  const repo = makeRepo();
+  const ctx = makeContext();
+  const seedHash = sha256(SEED_PATCH);
+  const created = ctx.handlers.createTask(specFor(repo, {
+    task_key: 'inline-reprovision-mismatch',
+    seed_patches: [{ artifact_hash: seedHash, content: SEED_PATCH }],
+  }));
+  assert.equal(created.isError, false, JSON.stringify(created.body));
+  const taskId = /** @type {string} */ (created.body.task_id);
+  const taskDir = join(ctx.stateRoot, 'tasks', taskId);
+  rmSync(join(taskDir, 'clone'), { recursive: true, force: true });
+  writeFileSync(join(taskDir, 'artifacts', 'seed-inputs', `${seedHash.slice('sha256:'.length)}.patch`), `${SEED_PATCH}\n# tampered`);
+
+  const handlers = createTaskToolHandlers({
+    ledger: ctx.ledger,
+    tasksDir: join(ctx.stateRoot, 'tasks'),
+    modelFactory: async () => async () => {
+      throw new Error('the model must not run after seed hash mismatch');
+    },
+  });
+  const lost = await handlers.runTask({ task_id: taskId });
+  assert.equal(lost.isError, true);
+  assert.equal(/** @type {any} */ (lost.body).error.code, 'SEED_ARTIFACT_INVALID');
+  assert.equal(existsSync(join(taskDir, 'clone')), false);
+  assert.equal(/** @type {Record<string, any>} */ (ctx.ledger.getTask(taskId)).state, 'created');
   ctx.ledger.close();
 });
 

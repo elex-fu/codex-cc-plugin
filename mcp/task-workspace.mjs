@@ -17,7 +17,7 @@
  */
 
 import { createHash } from 'node:crypto';
-import { lstatSync, readdirSync, readFileSync, existsSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
 
@@ -25,6 +25,7 @@ import { hashDomain } from './schema/canonical.mjs';
 import { parseUnifiedDiff, applyPatchTransaction, PatchRejection } from './patch-transaction.mjs';
 
 export const DOMAIN_WORKSPACE_SNAPSHOT = 'workspace-snapshot';
+export const DOMAIN_TASK_SEED_SET = 'task-seed-set';
 
 /** Clone-creation rejection reasons, stable for journal evidence. */
 export const CLONE_REJECTION_REASONS = Object.freeze([
@@ -82,6 +83,33 @@ export function renderCumulativePatch(cloneDir, baseRevision) {
 }
 
 /**
+ * Render the final clone tree as a patch relative to a previously sealed
+ * seeded index tree. The clone is the only checkout mutated (index staging is
+ * disposable); callers must persist the returned hash alongside the patch.
+ * @param {string} cloneDir @param {string} seededTreeHash @returns {string}
+ */
+export function renderSeededTaskDeltaPatch(cloneDir, seededTreeHash) {
+  git(['add', '-A', '--', '.'], cloneDir, 'CLONE_FAILED');
+  // Keep argv construction explicit rather than accepting a shell command.
+  const diff = spawnSync(
+    'git',
+    ['-c', 'core.quotepath=false', 'diff', '--cached', '--binary', '--full-index', '--no-ext-diff', '--no-color', seededTreeHash, '--', '.'],
+    { cwd: cloneDir, encoding: 'utf8', timeout: GIT_TIMEOUT_MS, maxBuffer: 32 * 1024 * 1024 },
+  );
+  if (diff.status !== 0) throw new CloneRejection('CLONE_FAILED', `git seeded delta diff failed: exit ${diff.status}`);
+  return diff.stdout;
+}
+
+/**
+ * Stage a disposable clone and return its current Git index tree identity.
+ * @param {string} cloneDir @returns {string}
+ */
+export function currentIndexTreeHash(cloneDir) {
+  git(['add', '-A', '--', '.'], cloneDir, 'CLONE_FAILED');
+  return git(['write-tree'], cloneDir, 'CLONE_FAILED');
+}
+
+/**
  * Walk the clone (excluding `.git/`) and verify only regular files exist.
  * @param {string} cloneDir @returns {string[]} sorted repo-relative paths
  */
@@ -136,7 +164,7 @@ function computeSnapshotHash(cloneDir, files) {
  * @param {string} input.canonicalRoot - trusted, realpath'd source repo
  * @param {string} input.baseRevision - full commit SHA
  * @param {Array<{artifact_hash:string, content:string}>} [input.seedPatches] - hash-verified seed patches, applied in order before the snapshot (plan §6 step 6)
- * @returns {{cloneDir:string, snapshotHash:string, fileCount:number}}
+ * @returns {{cloneDir:string, snapshotHash:string, seededTreeHash:string, seedSetHash:string, fileCount:number}}
  */
 export function createIsolatedClone({ tasksDir, taskId, canonicalRoot, baseRevision, seedPatches = [] }) {
   const taskDir = resolve(tasksDir, taskId);
@@ -177,5 +205,27 @@ export function createIsolatedClone({ tasksDir, taskId, canonicalRoot, baseRevis
 
   const files = collectRegularFiles(cloneDir);
   const snapshotHash = computeSnapshotHash(cloneDir, files);
-  return { cloneDir, snapshotHash, fileCount: files.length };
+  // Seal the exact index tree after hash-bound seeds are applied. Staging is
+  // confined to the disposable clone and lets the later turn loop render a
+  // seeded→final delta without guessing which bytes belonged to the seed.
+  git(['add', '-A', '--', '.'], cloneDir, 'CLONE_FAILED');
+  const seededTreeHash = git(['write-tree'], cloneDir, 'CLONE_FAILED');
+  const seedArtifactHashes = seedPatches.map((seed) => seed.artifact_hash);
+  const seedSetHash = hashDomain(DOMAIN_TASK_SEED_SET, [...seedArtifactHashes].sort());
+  if (seedPatches.length > 0) {
+    mkdirSync(join(taskDir, 'artifacts'), { recursive: true });
+    writeFileSync(
+      join(taskDir, 'artifacts', 'seeded-baseline.json'),
+      JSON.stringify({
+        schema_version: 1,
+        base_revision: baseRevision,
+        seed_artifact_hashes: seedArtifactHashes,
+        seed_set_hash: seedSetHash,
+        seeded_tree_hash: seededTreeHash,
+        seeded_snapshot_hash: snapshotHash,
+      }, null, 2),
+      'utf8',
+    );
+  }
+  return { cloneDir, snapshotHash, seededTreeHash, seedSetHash, fileCount: files.length };
 }
