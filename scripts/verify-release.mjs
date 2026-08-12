@@ -43,7 +43,7 @@ function run(cmd, args, opts = {}) {
 }
 
 function npmRun(script) {
-  return run(process.execPath, ['--run', script], { env: process.env });
+  return run('npm', ['run', script], { env: process.env });
 }
 
 function hasBinary(name) {
