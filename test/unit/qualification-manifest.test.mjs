@@ -15,6 +15,7 @@ test('authoritative S0-S3 qualification manifests are valid and form an acyclic 
     assert.equal(validation.valid, true, `${manifest.stage_id}: ${validation.errors.join('; ')}`);
     assert.match(manifest_hash, /^sha256:[0-9a-f]{64}$/);
     assert.equal(manifest.required_checks.length > 0, true);
+    assert.deepEqual(manifest.policy.allowed_os, ['darwin', 'linux']);
   }
   const graph = validateQualificationGraph(loaded.map((item) => item.manifest));
   assert.equal(graph.valid, true, graph.errors.join('; '));

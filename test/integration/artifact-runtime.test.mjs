@@ -10,6 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { createQualifiedBundle } from '../helpers/qualification-bundle.mjs';
 import { expectedAdvertisedTools } from '../helpers/r2-tools.mjs';
+import { isTaskLedgerSupported } from '../../mcp/task-ledger.mjs';
 
 const execFileAsync = promisify(execFile);
 const here = dirname(fileURLToPath(import.meta.url));
@@ -37,7 +38,9 @@ async function withTimeout(promise, timeoutMs, message) {
 
 before(async () => {
   scratch = await mkdtemp(join(tmpdir(), 'codex-cc-artifact-runtime-'));
-  const { stdout } = await execFileAsync(process.execPath, ['scripts/package-plugin.mjs', '--pack'], {
+  const { stdout } = await execFileAsync(process.execPath, [
+    'scripts/package-plugin.mjs', '--pack', '--out-dir', join(scratch, 'plugin-dist'),
+  ], {
     cwd: projectRoot,
     encoding: 'utf8',
   });
@@ -290,7 +293,9 @@ test('fresh bindings and reports for the unpacked root enable a sealed consult',
   assert.equal(code, 0, `artifact server exited via ${signal}; stderr=${client.stderr()}`);
 });
 
-test('packaged server completes a managed task through result and decide without touching the source workspace', async (t) => {
+test('packaged server completes a managed task through result and decide without touching the source workspace', {
+  skip: isTaskLedgerSupported() ? false : 'node:sqlite unavailable on this runtime',
+}, async (t) => {
   const bindingModule = await import(`${pathToFileURL(join(extractedRoot, 'mcp', 'capability-bindings.mjs')).href}?artifact-task-bindings`);
   const writerModule = await import(`${pathToFileURL(join(extractedRoot, 'mcp', 'stage-report.mjs')).href}?artifact-task-writer`);
   const bindingResult = await bindingModule.deriveCurrentBindings({

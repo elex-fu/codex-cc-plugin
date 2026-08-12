@@ -275,7 +275,8 @@ This plugin implements **best-effort trusted workspace isolation** (`source-poli
 
 - Node.js ≥ 20
 - Node.js ≥ 22.5.0 is required for managed development tasks (`node:sqlite`); Node 20 remains sufficient for R1 consult.
-- POSIX platform with process-group support (macOS / darwin — the only qualified OS per S0/S3 manifests)
+- POSIX platform with process-group support (macOS/darwin and Linux are qualified for S0–S3;
+  registered command execution through `patch_test` remains macOS Seatbelt-only)
 - [Claude Code CLI](https://claude.ai/code) installed and authenticated for non-interactive use
 - Codex CLI (verified against 0.146.0-alpha.9.2; legacy surface tests cover 0.132.0) or Codex Desktop
 

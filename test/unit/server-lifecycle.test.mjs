@@ -13,6 +13,7 @@ import {
 import { resolve } from 'node:path';
 
 import { deriveCurrentBindings } from '../../mcp/capability-bindings.mjs';
+import { isTaskLedgerSupported } from '../../mcp/task-ledger.mjs';
 import { verifyProjectedToolResult } from '../../mcp/tool-result-projection.mjs';
 import { createQualifiedBundle } from '../helpers/qualification-bundle.mjs';
 import { expectedAdvertisedTools } from '../helpers/r2-tools.mjs';
@@ -150,13 +151,16 @@ function initialize(client) {
   });
 }
 
-async function waitForFile(path, timeoutMs = 3000) {
+async function waitForPidMarker(path, timeoutMs = 3000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (existsSync(path)) return;
+    try {
+      const marker = JSON.parse(readFileSync(path, 'utf8'));
+      if (Number.isSafeInteger(marker.pid) && marker.pid > 0) return marker.pid;
+    } catch { /* file is not present or its single write is not visible yet */ }
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
-  throw new Error(`timed out waiting for ${path}`);
+  throw new Error(`timed out waiting for a complete pid marker at ${path}`);
 }
 
 async function waitForPidGone(pid, timeoutMs = 3000) {
@@ -183,8 +187,11 @@ function waitForServerExit(proc, timeoutMs = 7000) {
 function forceCleanup(proc) {
   try { proc.kill('SIGKILL'); } catch {}
   if (existsSync(startedMarker)) {
-    const { pid } = JSON.parse(readFileSync(startedMarker, 'utf8'));
-    try { process.kill(-pid, 'SIGKILL'); } catch {}
+    try {
+      const { pid } = JSON.parse(readFileSync(startedMarker, 'utf8'));
+      if (Number.isSafeInteger(pid) && pid > 0) process.kill(-pid, 'SIGKILL');
+    } catch {}
+    rmSync(startedMarker, { force: true });
   }
 }
 
@@ -227,7 +234,7 @@ test('queue full and status bypass are visible while cancellation suppresses the
     call(12, 'overflow'),
     { jsonrpc: '2.0', id: 13, method: 'tools/call', params: { name: 'claude_bridge_status', arguments: {} } },
   ].map(JSON.stringify).join('\n') + '\n');
-  await waitForFile(startedMarker);
+  const pid = await waitForPidMarker(startedMarker);
 
   const overflow = await client.waitFor((message) => message.id === 12, 3000);
   assert.equal(overflow.result.isError, true);
@@ -244,7 +251,6 @@ test('queue full and status bypass are visible while cancellation suppresses the
   const queued = await client.waitFor((message) => message.id === 11, 5000);
   assert.equal(queued.result.structuredContent.status, 'completed');
   assert.equal(client.queued.some((message) => message.id === 10), false);
-  const { pid } = JSON.parse(readFileSync(startedMarker, 'utf8'));
   await waitForPidGone(pid);
 });
 
@@ -265,9 +271,8 @@ test('cancellation during capability probing reaps the probe child and suppresse
       name: 'claude_consult', arguments: { task: 'cancel-gate', workspace_root: workspace, sources: [] },
     },
   });
-  await waitForFile(probeStartedMarker);
+  const pid = await waitForPidMarker(probeStartedMarker);
   client.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 15 } });
-  const { pid } = JSON.parse(readFileSync(probeStartedMarker, 'utf8'));
   await waitForPidGone(pid);
   rmSync(slowProbeToggle, { force: true });
 
@@ -294,7 +299,7 @@ test('queued calls expire without starting Claude and expose retry guidance', as
     },
   });
   client.send(call(30, '[slow]'));
-  await waitForFile(startedMarker);
+  const pid = await waitForPidMarker(startedMarker);
   client.send(call(31, 'must-not-start'));
 
   const expired = await client.waitFor((message) => message.id === 31, 3000);
@@ -306,7 +311,6 @@ test('queued calls expire without starting Claude and expose retry guidance', as
   assert.equal(verifyProjectedToolResult(expired.result).valid, true);
 
   client.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 30 } });
-  const { pid } = JSON.parse(readFileSync(startedMarker, 'utf8'));
   await waitForPidGone(pid);
 });
 
@@ -321,14 +325,13 @@ test('duplicate active IDs are rejected without replacing or orphaning the origi
       name: 'claude_consult', arguments: { task: '[slow]', workspace_root: workspace, sources: [] },
     },
   });
-  await waitForFile(startedMarker);
+  const pid = await waitForPidMarker(startedMarker);
   client.send({ jsonrpc: '2.0', id: 40, method: 'ping' });
   const duplicate = await client.waitFor((message) => message.id === 40, 3000);
   assert.equal(duplicate.error.code, -32600);
   assert.match(duplicate.error.message, /Duplicate active request ID/);
 
   client.send({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 40 } });
-  const { pid } = JSON.parse(readFileSync(startedMarker, 'utf8'));
   await waitForPidGone(pid);
   client.send({ jsonrpc: '2.0', id: 41, method: 'ping' });
   assert.deepEqual(await client.waitFor((message) => message.id === 41), { jsonrpc: '2.0', id: 41, result: {} });
@@ -408,7 +411,7 @@ test('claude_setup projects a read-only project command-policy probe without gat
   assert.equal(readiness.project_command_policy.diagnostic_only, true);
   assert.match(readiness.project_command_policy.policy_hash, /^sha256:[a-f0-9]{64}$/);
   assert.deepEqual(readiness.project_command_policy.commands.map((command) => command.command_id), ['node']);
-  assert.equal(readiness.plan_only.available, true);
+  assert.equal(readiness.plan_only.available, isTaskLedgerSupported());
   assert.doesNotMatch(JSON.stringify(response), /claude-tasks\.json|--version|argv|realpath/);
   assert.doesNotMatch(JSON.stringify(response), new RegExp(workspace.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   assert.equal(verifyProjectedToolResult(response.result).valid, true);
@@ -436,8 +439,8 @@ test('full setup transaction publishes to the gate state root and unlocks consul
   assert.equal(setup.result.structuredContent.qualification_published, true);
   assert.equal(setup.result.structuredContent.model_invocations, 2);
   assert.match(setup.result.structuredContent.generation_hash, /^sha256:[a-f0-9]{64}$/);
-  assert.equal(setup.result.structuredContent.managed_development.plan_only.available, true);
-  assert.equal(setup.result.structuredContent.managed_development.patch_only.available, true);
+  assert.equal(setup.result.structuredContent.managed_development.plan_only.available, isTaskLedgerSupported());
+  assert.equal(setup.result.structuredContent.managed_development.patch_only.available, isTaskLedgerSupported());
   assert.equal(setup.result.structuredContent.managed_development.patch_test.available, false);
   assert.doesNotMatch(JSON.stringify(setup), /qualification-nonce|setup-state-home/);
 
@@ -490,8 +493,7 @@ test('stdin EOF drains a running child before the server exits', async (t) => {
       arguments: { task: '[slow]', workspace_root: workspace, sources: [] },
     },
   });
-  await waitForFile(startedMarker);
-  const { pid } = JSON.parse(readFileSync(startedMarker, 'utf8'));
+  const pid = await waitForPidMarker(startedMarker);
   proc.stdin.end();
   const exit = await waitForServerExit(proc);
   assert.deepEqual(exit, { code: 0, signal: null });
@@ -509,8 +511,7 @@ test('SIGTERM drains a running child before the server exits cleanly', async (t)
       name: 'claude_consult', arguments: { task: '[slow]', workspace_root: workspace, sources: [] },
     },
   });
-  await waitForFile(startedMarker);
-  const { pid } = JSON.parse(readFileSync(startedMarker, 'utf8'));
+  const pid = await waitForPidMarker(startedMarker);
   proc.kill('SIGTERM');
   const exit = await waitForServerExit(proc);
   assert.deepEqual(exit, { code: 0, signal: null });
@@ -528,8 +529,7 @@ test('stdout writer failure triggers fatal drain and reaps a running child', asy
       name: 'claude_consult', arguments: { task: '[slow]', workspace_root: workspace, sources: [] },
     },
   });
-  await waitForFile(startedMarker);
-  const { pid } = JSON.parse(readFileSync(startedMarker, 'utf8'));
+  const pid = await waitForPidMarker(startedMarker);
   proc.stdout.destroy();
   proc.stdin.write(`${JSON.stringify({
     jsonrpc: '2.0', id: 91, method: 'tools/call',

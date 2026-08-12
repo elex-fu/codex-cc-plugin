@@ -344,13 +344,20 @@ test('R2-F4-03: manifest must reject duplicate and traversing paths', () => {
 });
 
 test('R2-F4-04: two package builds from unchanged inputs must be byte-identical', async () => {
-  await execFileAsync(process.execPath, ['scripts/package-plugin.mjs', '--pack'], { cwd: projectRoot });
-  const tarballPath = join(projectRoot, '.tmp', 'plugin-dist', 'claude-delegator-0.1.0.tar.gz');
-  const first = await readFile(tarballPath);
-  await new Promise((resolveDelay) => setTimeout(resolveDelay, 1_100));
-  await execFileAsync(process.execPath, ['scripts/package-plugin.mjs', '--pack'], { cwd: projectRoot });
-  const second = await readFile(tarballPath);
-  assert.equal(sha256(first), sha256(second));
+  await withTempDir(async (outputRoot) => {
+    const firstRun = await execFileAsync(process.execPath, [
+      'scripts/package-plugin.mjs', '--pack', '--out-dir', outputRoot,
+    ], { cwd: projectRoot, encoding: 'utf8' });
+    const firstSummary = JSON.parse(firstRun.stdout);
+    const first = await readFile(firstSummary.tarball);
+    await new Promise((resolveDelay) => setTimeout(resolveDelay, 1_100));
+    const secondRun = await execFileAsync(process.execPath, [
+      'scripts/package-plugin.mjs', '--pack', '--out-dir', outputRoot,
+    ], { cwd: projectRoot, encoding: 'utf8' });
+    const secondSummary = JSON.parse(secondRun.stdout);
+    const second = await readFile(secondSummary.tarball);
+    assert.equal(sha256(first), sha256(second));
+  });
 });
 
 test('R2-F4-05: stage reports must not duplicate or pass unexecuted checks', async () => {

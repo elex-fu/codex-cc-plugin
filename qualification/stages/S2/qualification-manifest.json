@@ -18,7 +18,7 @@
   "policy": {
     "max_age_ms": 86400000,
     "clock_skew_ms": 300000,
-    "allowed_os": ["darwin"],
+    "allowed_os": ["darwin", "linux"],
     "allowed_arch": ["arm64", "x64"],
     "allowed_hosts": ["local", "codex_cli", "codex_desktop"],
     "allowed_runtime_profiles": ["stateless-r1"]
