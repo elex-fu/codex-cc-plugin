@@ -472,6 +472,7 @@ async function superviseSpawn(options, backend) {
   let stderrBytes = 0;
   let stdoutTruncated = false;
   let stderrTruncated = false;
+  const stdinHasPayload = typeof input === 'string' && input.length > 0;
   const stdoutStream = child.stdout;
   const stderrStream = child.stderr;
   /** @type {CloseObservation | null} */
@@ -492,6 +493,11 @@ async function superviseSpawn(options, backend) {
     claimTerminal('spawn_error');
   };
   const onStdinError = (/** @type {Error} */ error) => {
+    // A short-lived process can close its read side before an empty `.end()`
+    // reaches the pipe.  No input bytes were lost in that case, so let the
+    // child close event determine the outcome.  EPIPE while delivering a real
+    // payload remains fail-closed because the capsule may be incomplete.
+    if (!stdinHasPayload && errorCode(error) === 'EPIPE') return;
     spawnError = error;
     claimTerminal('spawn_error');
   };
@@ -564,10 +570,14 @@ async function superviseSpawn(options, backend) {
 
   try {
     try {
-      child.stdin.end(input ?? '', 'utf8');
+      if (stdinHasPayload) child.stdin.end(input, 'utf8');
+      else child.stdin.end();
     } catch (error) {
-      spawnError = error instanceof Error ? error : new Error('Failed to write process input');
-      claimTerminal('spawn_error');
+      const caught = error instanceof Error ? error : new Error('Failed to write process input');
+      if (stdinHasPayload || errorCode(caught) !== 'EPIPE') {
+        spawnError = caught;
+        claimTerminal('spawn_error');
+      }
     }
     const cause = await terminalPromise;
     const pid = child.pid;

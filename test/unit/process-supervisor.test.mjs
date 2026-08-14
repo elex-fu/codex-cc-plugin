@@ -4,7 +4,8 @@ import { mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { dirname } from 'node:path';
-import { getEventListeners } from 'node:events';
+import { EventEmitter, getEventListeners } from 'node:events';
+import { PassThrough } from 'node:stream';
 import {
   createProcessSupervisor,
   createTerminalCauseArbiter,
@@ -55,6 +56,23 @@ function processExists(pid) {
 function killGroupForTest(pgid) {
   if (!Number.isSafeInteger(pgid) || pgid <= 0) return;
   try { process.kill(-pgid, 'SIGKILL'); } catch {}
+}
+
+function syntheticStdinEpipeChild() {
+  const child = new EventEmitter();
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  Object.assign(child, { pid: 424242, stdin, stdout, stderr });
+  queueMicrotask(() => {
+    stdin.emit('error', Object.assign(new Error('broken pipe'), { code: 'EPIPE' }));
+    queueMicrotask(() => {
+      stdout.end('out-side');
+      stderr.end('err-side');
+      child.emit('close', 0, null);
+    });
+  });
+  return child;
 }
 
 test('terminal cause arbiter accepts exactly the first cause', () => {
@@ -135,6 +153,33 @@ test('spawnProcess forwards stderr separately', async () => {
   assert.equal(result.exitCode, 0);
   assert.equal(result.stdout, 'out-side');
   assert.equal(result.stderr, 'err-side');
+});
+
+test('empty-stdin EPIPE cannot outrank a clean child close', async () => {
+  const supervise = createProcessSupervisor({
+    platform: 'darwin',
+    spawnImpl: syntheticStdinEpipeChild,
+    killImpl: () => { throw Object.assign(new Error('absent'), { code: 'ESRCH' }); },
+  });
+  const result = await supervise({ executable: process.execPath, timeoutMs: 1000 });
+
+  assert.equal(result.terminalCause, 'natural_exit');
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.error, null);
+  assert.equal(result.stdout, 'out-side');
+  assert.equal(result.stderr, 'err-side');
+});
+
+test('payload EPIPE remains a fail-closed input delivery error', async () => {
+  const supervise = createProcessSupervisor({
+    platform: 'darwin',
+    spawnImpl: syntheticStdinEpipeChild,
+    killImpl: () => { throw Object.assign(new Error('absent'), { code: 'ESRCH' }); },
+  });
+  const result = await supervise({ executable: process.execPath, input: '{}', timeoutMs: 1000 });
+
+  assert.equal(result.terminalCause, 'spawn_error');
+  assert.equal(result.error?.code, 'EPIPE');
 });
 
 test('spawnProcess kills the process on timeout (TERM then KILL)', async () => {
