@@ -92,6 +92,45 @@ function resolveProjectFile(realRoot, relPath) {
   return candidate;
 }
 
+/**
+ * A packaged Skill is a directory contract, not just its SKILL.md entrypoint.
+ * Include references, scripts, and assets recursively while rejecting links
+ * and special files so the installed Skill cannot silently lose instructions
+ * or redirect packaging outside the project tree.
+ *
+ * @param {string} realRoot
+ * @param {string[]} explicitEntries
+ */
+function collectSkillResourcePaths(realRoot, explicitEntries) {
+  const skillRoots = [...new Set(explicitEntries
+    .map(toPosix)
+    .filter((path) => /^skills\/[^/]+\/SKILL\.md$/.test(path))
+    .map((path) => dirname(path)))];
+  const collected = [];
+
+  /** @param {string} directoryRel */
+  function walk(directoryRel) {
+    assertSafeRelativePath(directoryRel);
+    const directoryAbs = resolve(realRoot, ...directoryRel.split('/'));
+    assertNoSymlinkSegments(realRoot, directoryRel);
+    const directoryStat = lstatSync(directoryAbs);
+    if (!directoryStat.isDirectory()) throw new Error(`skill path is not a directory: ${directoryRel}`);
+
+    for (const entry of readdirSync(directoryAbs, { withFileTypes: true })) {
+      const rel = `${directoryRel}/${entry.name}`;
+      assertSafeRelativePath(rel);
+      const stat = lstatSync(resolve(directoryAbs, entry.name));
+      if (stat.isSymbolicLink()) throw new Error(`skill resource contains a symbolic link: ${rel}`);
+      if (stat.isDirectory()) walk(rel);
+      else if (stat.isFile()) collected.push(rel);
+      else throw new Error(`skill resource is not a regular file: ${rel}`);
+    }
+  }
+
+  for (const skillRoot of skillRoots) walk(skillRoot);
+  return collected;
+}
+
 function moduleSpecifiers(source, modulePath) {
   if (/\brequire\s*\(/.test(source) || /\bcreateRequire\b/.test(source)) {
     throw new Error(`unsupported runtime module loading mechanism in ${modulePath}`);
@@ -129,7 +168,10 @@ export function collectRuntimeFiles({
   const realRoot = realpathSync(projectRoot);
   const queuedModules = [...moduleEntries];
   const visitedModules = new Set();
-  const allPaths = new Set(explicitEntries);
+  const allPaths = new Set([
+    ...explicitEntries,
+    ...collectSkillResourcePaths(realRoot, explicitEntries),
+  ]);
 
   while (queuedModules.length > 0) {
     const relModule = toPosix(queuedModules.shift());

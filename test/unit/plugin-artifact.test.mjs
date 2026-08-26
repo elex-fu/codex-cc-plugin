@@ -29,14 +29,15 @@ function withTempDir(fn) {
   }
 }
 
-test('collectRuntimeFiles recursively includes every relative server dependency', () => {
+test('collectRuntimeFiles recursively includes server dependencies and complete Skill directories', () => {
   withTempDir((root) => {
     mkdirSync(join(root, 'mcp', 'schema'), { recursive: true });
     mkdirSync(join(root, '.codex-plugin'), { recursive: true });
-    mkdirSync(join(root, 'skills', 's'), { recursive: true });
+    mkdirSync(join(root, 'skills', 's', 'references'), { recursive: true });
     writeFileSync(join(root, '.codex-plugin', 'plugin.json'), '{}');
     writeFileSync(join(root, '.mcp.json'), '{}');
     writeFileSync(join(root, 'skills', 's', 'SKILL.md'), 'skill');
+    writeFileSync(join(root, 'skills', 's', 'references', 'mode.md'), 'mode instructions');
     writeFileSync(join(root, 'mcp', 'server.mjs'), "import './schema/a.mjs';\nexport { value } from './runtime.mjs';\n");
     writeFileSync(join(root, 'mcp', 'schema', 'a.mjs'), "import { value } from '../runtime.mjs';\n");
     writeFileSync(join(root, 'mcp', 'runtime.mjs'), 'export const value = 1;\n');
@@ -53,7 +54,28 @@ test('collectRuntimeFiles recursively includes every relative server dependency'
       'mcp/schema/a.mjs',
       'mcp/server.mjs',
       'skills/s/SKILL.md',
+      'skills/s/references/mode.md',
     ]);
+  });
+});
+
+test('collectRuntimeFiles rejects symbolic links inside a packaged Skill directory', () => {
+  withTempDir((root) => {
+    mkdirSync(join(root, 'mcp'), { recursive: true });
+    mkdirSync(join(root, 'skills', 's', 'references'), { recursive: true });
+    writeFileSync(join(root, 'mcp', 'server.mjs'), 'export const value = 1;\n');
+    writeFileSync(join(root, 'skills', 's', 'SKILL.md'), 'skill');
+    writeFileSync(join(root, 'outside.md'), 'outside');
+    symlinkSync(join(root, 'outside.md'), join(root, 'skills', 's', 'references', 'linked.md'));
+
+    assert.throws(
+      () => collectRuntimeFiles({
+        projectRoot: root,
+        explicitEntries: ['skills/s/SKILL.md'],
+        moduleEntries: ['mcp/server.mjs'],
+      }),
+      /skill resource contains a symbolic link/i,
+    );
   });
 });
 

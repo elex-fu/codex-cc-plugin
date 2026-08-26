@@ -1,7 +1,7 @@
 {
   "name": "claude-delegator",
-  "version": "0.1.0+codex.20260814101713",
-  "description": "Use a local Claude Code CLI for bounded analysis and Codex-coordinated managed development.",
+  "version": "0.1.0+codex.20260826164557",
+  "description": "Use a local Claude Code CLI for bounded analysis, restricted managed development, or default full-access execution.",
   "author": {
     "name": "Codex CC Plugin Contributors"
   },
@@ -14,14 +14,16 @@
     "development",
     "implementation",
     "patch",
-    "testing"
+    "testing",
+    "full-access",
+    "execution"
   ],
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "Claude Delegator",
-    "shortDescription": "Bounded Claude analysis and managed development",
-    "longDescription": "Let Codex delegate explicit analysis or bounded implementation tasks to a locally installed Claude Code CLI using sealed context, isolated clones, structured patches and evidence.",
+    "shortDescription": "Claude analysis, managed coding, or full access",
+    "longDescription": "Let Codex delegate analysis and coding to a local Claude Code CLI, using direct current-user full-access execution by default and matching sealed context or isolated managed clones when the user requests restrictions.",
     "developerName": "Codex CC Plugin Contributors",
     "category": "Engineering",
     "capabilities": [
@@ -30,6 +32,7 @@
     ],
     "defaultPrompt": [
       "Ask Claude for a bounded second opinion on selected files.",
+      "Use Claude to implement and verify this task directly in the workspace with full current-user permissions.",
       "Use Claude to implement a bounded task in an isolated clone, then have Codex review and verify the candidate patch."
     ]
   }

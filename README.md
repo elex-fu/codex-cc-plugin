@@ -1,16 +1,35 @@
 # claude-delegator (codex-cc-plugin)
 
-Use a locally installed Claude Code CLI from Codex for bounded analysis and managed development — sealed source context, isolated candidate patches, structured evidence, and fail-closed security.
+Use a locally installed Claude Code CLI from Codex for bounded analysis, restricted managed development, or direct full-access development by default.
 
-**Status:** R1 release-qualified. R2 managed development tasks (isolated clone, patch candidates, registered tests, resumable control points, repair and accept/abandon decisions) and R3 control hardening (seeded task deltas, read-only dependency/command probes, recovery and natural-host diagnostics) are implemented and capability-gated. The Codex-side development Skill is the supported orchestration entry point; final natural Host Skill-selection and `result → decide` evidence still require a live, healthy Codex session.
+**Status:** R1 sealed consultation is release-qualified. R2 managed development tasks (isolated clone, patch candidates, registered tests, resumable control points, repair and accept/abandon decisions) and R3 control hardening (seeded task deltas, read-only dependency/command probes, recovery and natural-host diagnostics) are implemented and capability-gated. A separate `claude_execute` path provides default full-access execution without those managed gates. The Codex-side development Skill is the supported constraint-matching entry point.
 
 ## What it does
 
-A stdio MCP server (JSON-RPC 2.0 / MCP 2025-06-18) that lets Codex ask Claude for a bounded second opinion over an explicit, user-approved set of sources. Claude runs as a **zero-tool subordinate reviewer**: no editing, no command execution, no web access, no session persistence.
+A stdio MCP server (JSON-RPC 2.0 / MCP 2025-06-18) that gives Codex three routes to a locally
+installed Claude Code CLI, selected by the constraints stated in the user's request:
 
-For implementation requests, Codex can use the `develop-with-claude` Skill and the managed task tools.
-Claude works in a task-specific isolated clone and returns a candidate patch; Codex remains responsible
-for review, integration into the current workspace, final verification, and any commit or push.
+| User request | Route |
+|---|---|
+| "Use Claude to implement / fix / test this" with no stated restriction | `claude_execute` — direct full-access execution (the default) |
+| Read-only analysis, review, design, or a second opinion | sealed `claude_consult` over an explicit, user-approved source set |
+| Explicit isolation, candidate-only patches, bounded paths, no network / no arbitrary commands, budget caps, checkpoints, or approval gates | managed `claude_task_*` workflow in an isolated clone |
+
+For implementation requests, Codex uses the `develop-with-claude` Skill. With no stated permission
+restriction, it calls `claude_execute`: Claude runs directly in the requested workspace as the current
+operating-system user, with default tools and permission checks bypassed. This path may modify the
+workspace and reach external systems; it is intentionally not an isolation boundary, and selecting it
+by default does not broaden the user's task objective.
+Its maximum authority is the effective authority of the current operating-system user.
+
+When the user asks for isolation, candidate-only output, bounded paths, network/command restrictions,
+budgets, checkpoints, or approval gates, the Skill instead uses the managed task tools. Claude then
+works in a task-specific isolated clone and returns a reviewable candidate patch. Read-only analysis
+or review is routed to sealed `claude_consult` with the approved source set, where Claude runs as a
+**zero-tool subordinate reviewer**: no editing, no command execution, no web access, no session
+persistence.
+
+Sealed consult path:
 
 ```
 Codex Host ──stdio/JSONL──▶ MCP server (mcp/server.mjs)
@@ -38,6 +57,7 @@ Codex Host ──stdio/JSONL──▶ MCP server (mcp/server.mjs)
 | `claude_setup` | Plan qualification without model use (`dry_run=true`), or run and atomically publish S0–S2 qualification (≤2 model calls). | — |
 | `claude_bridge_status` | Non-sensitive queue/lifecycle snapshot (running, queued, counters). | — |
 | `claude_consult` | One-shot sealed-context analysis. Profiles: `review` / `analyze` / `plan`. Models: `sonnet` / `opus` / `haiku`. Effort: `low` / `medium` / `high`. | qualification required, otherwise hidden from `tools/list` |
+| `claude_execute` | Direct Claude development with default tools, inherited environment/settings, and permission checks bypassed. `execution_mode` is optional and defaults to `"full_access"`. | default development path; no qualification gate |
 
 ### Example `claude_consult` call
 
@@ -55,6 +75,43 @@ Codex Host ──stdio/JSONL──▶ MCP server (mcp/server.mjs)
 
 Returns `{status, request_id, session{policy:"ephemeral"}, result{summary, findings, uncertainties, recommended_actions}, usage, limits, source_policy}` — critical/high findings must carry evidence citing a supplied `source_id` and line range, or the whole call fails as `INVALID_STRUCTURED_OUTPUT`.
 
+### Full-access execution (default Claude development path)
+
+`claude_execute` is the simple direct-execution choice. It does not call `claude_setup` and does not
+use an isolated clone, sealed sources, TaskSpec path limits, registered-command policy, sandbox/network
+denial, action budgets, or a dollar-budget cap. It starts Claude in `workspace_root`, loads
+user/project/local settings (including hooks and configured MCP servers), inherits the Bridge host
+environment, enables all default tools, and passes both `bypassPermissions` and Claude's dangerous
+permission-skip flag.
+
+The simplest call omits `execution_mode`; supplying `"full_access"` remains supported for compatibility.
+`model` defaults to `sonnet` (any alias or full model identifier ≤128 characters) and `effort` to
+`high`; `effort` also accepts `low`, `medium`, `xhigh`, and `max`.
+
+```json
+{
+  "task": "Implement the feature directly, run the relevant tests, and summarize the changes",
+  "workspace_root": "/Users/example/play/project",
+  "model": "opus",
+  "effort": "max"
+}
+```
+
+“Full access” means the credentials and effective permissions already available to the current
+operating-system user; it does not elevate to root or administrator. `workspace_root` is the starting
+directory, not a filesystem containment boundary. The Bridge retains queueing, MCP cancellation, the
+configured wall-time/output ceilings (`CODEX_CC_EXECUTE_TIMEOUT_MS`, default 1 hour / maximum
+2 hours; 8 MiB stdout, 1 MiB stderr), fixed argv without a shell wrapper, and POSIX process-group
+cleanup. These are lifecycle controls, not a sandbox: a task that needs production deployment,
+publishing, destructive operations, or another material external side effect still requires the
+user's explicit authorization for that action. Afterward, Codex must inspect the actual workspace
+diff and independently verify the result.
+
+The response carries an explicit `authority` record (`effective_identity: "current_os_user"`,
+`bridge_privilege_escalation: false`, no Bridge sandbox, path, command-allowlist, network, or
+dollar-budget gate) and `operational_limits` (timeout, output byte caps, cancellation, process-group
+supervision), so callers never have to infer what was or was not enforced.
+
 ### Managed development tasks (R2)
 
 When the corresponding capability is qualified, Codex can delegate bounded implementation
@@ -71,20 +128,24 @@ candidate artifact and records `accept` or `abandon`.
 | `claude_task_result` | Retrieve candidate patch and bound evidence |
 | `claude_task_decide` / `claude_task_cancel` | Record final verdict or cancel/reap |
 
+The `claude_task_*` tools appear in `tools/list` only when the `node:sqlite` task ledger is
+supported (Node ≥ 22.5); task model turns additionally require current S0–S2 qualification.
+
 The first R2 release surface is `plan_only + patch_only`; `patch_test` requires an
 independently qualified SandboxBackend and registered command policy.
 
-Use the Codex Skill when the user explicitly asks to use Claude for coding, fixing, refactoring,
-testing, or continuing a managed task. The Skill constructs a bounded TaskSpec, runs Claude through
-the task state machine, handles control points and feedback, reviews the actual candidate patch,
-and requires Codex-side verification before accepting the candidate. It does not modify the main
-workspace through the Bridge.
+Use the restricted managed path when the user's Claude development request asks for isolation,
+candidate-only changes, bounded paths, command/network controls, budgets, checkpoints, or approvals.
+The Skill constructs a bounded TaskSpec, runs Claude through the task state machine, handles control
+points and feedback, reviews the actual candidate patch, and requires Codex-side verification before
+accepting the candidate. It does not modify the main workspace through the Bridge.
 
 ### Managed development example
 
 An explicit request such as:
 
-> Use Claude to fix the login-cache race, add a regression test, and let Codex verify the result.
+> Use Claude in an isolated clone to fix the login-cache race and return a candidate patch; do not
+> write the current workspace or use the network, and let Codex verify the result.
 
 causes the `develop-with-claude` Skill to:
 
@@ -255,17 +316,26 @@ are allowed only when there is no path overlap. Never auto-stash, reset, commit,
 current dirty diff into an implicit seed patch. A changed `HEAD` or touched file before integration
 is `TARGET_DIVERGED` and requires a new decision rather than an automatic merge.
 
-## Security model (fail-closed, layered)
+## Security model
+
+The fail-closed layers below apply to sealed consultation and, where stated, managed development.
+They deliberately do **not** describe `claude_execute`. Full access is the default Claude-development
+trust mode when the user states no restriction: no Bridge filesystem sandbox, path scope, command allowlist, network restriction, secret filter,
+qualification report, or cost budget is asserted. The workspace authorization policy still validates
+the requested starting directory, but the Claude child has the same effective reach as the current OS
+user. Use it only for trusted workspaces and explicitly authorized tasks.
+
+### Sealed and managed modes (fail-closed, layered)
 
 1. **Skill trigger discipline** — delegates only when the user explicitly asks for Claude analysis or development and approves the bounded source/task context.
 2. **Workspace policy** — request-scoped mode (default) or admin-configured roots (`ALLOWED_WORKSPACE_ROOTS`); every call is narrowed to its own canonical root.
 3. **Source sealing** (`source-policy-v2`) — relative paths only; no absolute paths, `..`, symlinks, hard links, or cross-device reads; deny list (`.env*`, `*.pem`, `id_rsa`, `id_ed25519`, `*.key`, `*.p12`, `*.pfx`, `credentials.json`, `credentials.*`, `.git/objects`, `.git/config`, `.claude`, `.codex`, `.aws`, …); TOCTOU-verified bounded reads; UTF-8 text only; budgets ≤20 sources / ≤1 MB each / ≤3.5 MB total.
 4. **Secret canary** — content-level scan; one secret-like source denies the entire request.
 5. **Capability gate** — S0–S2 qualification reports verified through a hash chain (freshness, host/profile match) **plus live re-derived bindings** (source tree, lockfile, Claude executable identity, CLI surface, capsule schema, source policy). Re-evaluated immediately before every use; results are never cached as authorization tickets.
-6. **Sub-agent confinement** — Claude spawned with `--tools ''`, empty MCP config, hooks/memory/git instructions disabled, ephemeral `mkdtemp` cwd, env whitelist (`PATH/HOME/USER/TMPDIR/LANG/TERM`), `--max-budget-usd 0.5`, 180 s timeout, POSIX process-group supervision (SIGTERM → grace → SIGKILL, group-absence proof).
+6. **Sub-agent confinement** — Claude spawned with `--tools ''`, `--permission-mode dontAsk`, empty MCP config (`--strict-mcp-config`), hooks/memory/git instructions disabled, user-only setting sources, ephemeral `mkdtemp` cwd, env whitelist (`PATH/HOME/USER/TMPDIR/LANG/TERM`), `--max-budget-usd 0.5`, `--no-session-persistence`, the configured consult deadline (`CODEX_CC_CONSULT_TIMEOUT_MS`, default and maximum 1 hour), POSIX process-group supervision (SIGTERM → grace → SIGKILL, group-absence proof).
 7. **Stable error model** — every error code maps to exactly one `recommended_handler_action`; unknown codes fail closed to `do_not_retry`; only `QUEUE_FULL`/`QUEUE_TIMEOUT` are retryable.
 
-Session model: `stateless-r1` — ephemeral, one supervised process per consult, bounded FIFO queue (default concurrency 1, queue 8, 30 s queue timeout), cancellation via `notifications/cancelled`.
+Session model: `stateless-r1` — ephemeral, one supervised process per consult, bounded FIFO queue (default concurrency 1, queue 8, 30 s queue timeout), cancellation via `notifications/cancelled`. A separate control-lane scheduler keeps `claude_task_status` / `claude_task_list` / `claude_task_result` / `claude_task_cancel` / `claude_task_continue` (and `claude_bridge_status`) responsive while a long turn occupies the execution lane.
 
 ## Trust model
 
@@ -288,10 +358,10 @@ npm install
 
 # 1. Pack the plugin artifact and build a local marketplace
 node scripts/package-plugin.mjs --pack
-node scripts/build-local-marketplace.mjs
+node scripts/build-local-marketplace.mjs   # writes .tmp/local-marketplace/marketplace
 
 # 2. Register the marketplace and install (isolated per CODEX_HOME)
-codex plugin marketplace add <marketplace-root>
+codex plugin marketplace add .tmp/local-marketplace/marketplace
 codex plugin add claude-delegator@codex-cc-local
 
 # 3. Inside Codex, run qualification once (publishes S0–S2 reports)
@@ -314,6 +384,7 @@ stderr, and provider details are never returned, and no failed setup is treated 
 | `CODEX_CC_MAX_QUEUE` | `8` | Queued requests (0–64) |
 | `CODEX_CC_QUEUE_TIMEOUT_MS` | `30000` | Max time a request may wait in queue |
 | `CODEX_CC_CONSULT_TIMEOUT_MS` | `3600000` | Claude consult deadline; maximum `3600000` (1 hour) |
+| `CODEX_CC_EXECUTE_TIMEOUT_MS` | `3600000` | Full-access execution deadline; maximum `7200000` (2 hours) |
 | `CODEX_CC_SHUTDOWN_TIMEOUT_MS` | `15000` | Graceful shutdown deadline |
 | `CODEX_CC_MAX_FRAME_BYTES` | `33554432` | JSONL transport frame limit |
 | `CODEX_CC_REPORTS_ROOT` | *(auto)* | Direct S0/S1/S2 report directory override |
@@ -330,6 +401,7 @@ stderr, and provider details are never returned, and no failed setup is treated 
 | S2 | Ephemeral sealed consult (the runtime path above) | implemented |
 | S3 | Plugin distribution (artifact, marketplace, real CLI install lifecycle) | verification automated (not a live capability gate; `claude_setup` publishes S0–S2 only) |
 | R2 M0–M5 | Managed task ledger, isolated patch flow, registered tests, repair loop and real Codex trace | implemented internally; capability-gated rollout |
+| R3 | Skill-orchestrated routing, seeded task deltas, read-only dependency/command probes, natural Host-trigger trace harness | implemented; direct Host Skill-selection acceptance evidence remains `manual_required` |
 
 Host compatibility is tracked per-host in `docs/host-compat-matrix.md` — a capability qualified on one host is never inferred on another.
 
@@ -359,7 +431,8 @@ node scripts/canary-managed-task.mjs --scenario medium-project --segment-turns 4
 ```
 .codex-plugin/plugin.json   plugin descriptor
 .mcp.json                   MCP server registration (node mcp/server.mjs)
-mcp/                        MCP server implementation and Codex-side helpers (schema/)
+mcp/                        MCP server implementation and Codex-side helpers
+  schema/                   consult/result/error/task-protocol schemas (advertised = enforced SSOT)
   server.mjs                entry: lifecycle, dispatch, consult pipeline
   candidate-verifier.mjs    Codex-side independent candidate/apply and drift checks
   seeded-baseline.mjs       hash-bound seeded snapshot boundary for dirty-base follow-up
@@ -367,11 +440,13 @@ mcp/                        MCP server implementation and Codex-side helpers (sc
   project-command-probe.mjs bounded read-only command-policy/executable probe
   capability-gate.mjs       runtime authorization (fail-closed)
   sources.mjs               sealed source resolution boundary
-  runtime-adapter.mjs       one-shot Claude argv/env/cwd construction
+  runtime-adapter.mjs       one-shot sealed Claude argv/env/cwd construction
+  full-access-runtime.mjs   default direct Claude execution with permission bypass
   process-supervisor.mjs    POSIX process-group lifecycle
   request-scheduler.mjs     bounded FIFO queue + cancellation
-skills/delegate-to-claude/  skill definition (trigger discipline)
-skills/develop-with-claude/  Codex skill for bounded managed development orchestration
+skills/delegate-to-claude/   skill definition for sealed read-only consult (trigger discipline)
+skills/develop-with-claude/  Codex skill for Claude development orchestration (mode routing + managed flow)
+  references/full-access.md  full-access workflow details and postflight duties
 qualification/stages/       S0–S3 qualification manifests
 scripts/                    packaging, marketplace, verification CLIs
   trace-codex-natural-trigger.mjs  fail-closed natural Host Skill acceptance harness

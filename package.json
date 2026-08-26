@@ -1,7 +1,7 @@
 {
   "name": "claude-delegator",
   "version": "0.1.0",
-  "description": "Use a local Claude Code CLI for bounded analysis and Codex-coordinated managed development.",
+  "description": "Use a local Claude Code CLI for bounded analysis, restricted managed development, or default full-access execution.",
   "type": "module",
   "engines": {
     "node": ">=20"

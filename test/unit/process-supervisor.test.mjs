@@ -399,6 +399,33 @@ test('spawnProcess applies env selectively (allowlist style)', async () => {
   assert.equal(parsed.hasToken, false);
 });
 
+test('spawnProcess inherits the complete environment when inherit mode is selected', async () => {
+  const result = await spawnProcess({
+    executable: process.execPath,
+    args: [
+      '-e',
+      'process.stdout.write(JSON.stringify({ token: process.env.CODEX_CC_FULL_ACCESS_TEST_TOKEN }))',
+    ],
+    env: { CODEX_CC_FULL_ACCESS_TEST_TOKEN: 'inherited-for-full-access' },
+    environmentMode: 'inherit',
+    timeoutMs: 5000,
+  });
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(JSON.parse(result.stdout), {
+    token: 'inherited-for-full-access',
+  });
+});
+
+test('spawnProcess rejects unknown environment modes before spawning', async () => {
+  await assert.rejects(
+    spawnProcess({
+      executable: process.execPath,
+      environmentMode: /** @type {never} */ ('unbounded-by-typo'),
+    }),
+    /environmentMode must be minimal or inherit/,
+  );
+});
+
 test('spawnProcess uses cwd to write files in an isolated directory', async () => {
   const dir = tmpDir('cwd');
   await spawnProcess({

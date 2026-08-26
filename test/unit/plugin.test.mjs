@@ -65,8 +65,12 @@ test('skill file exists and references claude_consult', () => {
   assert.match(skill, /When NOT to use/);
 });
 
-test('development skill is packaged with the managed-task orchestration contract', () => {
+test('development skill packages default full-access and requested-restriction orchestration contracts', () => {
   const skill = readFileSync(resolve(projectRoot, 'skills', 'develop-with-claude', 'SKILL.md'), 'utf8');
+  const fullAccess = readFileSync(
+    resolve(projectRoot, 'skills', 'develop-with-claude', 'references', 'full-access.md'),
+    'utf8',
+  );
   assert.match(skill, /^---\nname: develop-with-claude\ndescription: .+\n---\n/);
   assert.match(skill, /claude_setup/);
   assert.match(skill, /claude_task_list/);
@@ -77,6 +81,14 @@ test('development skill is packaged with the managed-task orchestration contract
   assert.match(skill, /claude_task_continue/);
   assert.match(skill, /claude_task_decide/);
   assert.match(skill, /claude_task_cancel/);
+  assert.match(skill, /claude_execute/);
+  assert.match(skill, /references\/full-access\.md/);
+  assert.match(skill, /current operating-system user/);
+  assert.match(fullAccess, /optionally `execution_mode: "full_access"` for compatibility; omit it for the default/);
+  assert.match(skill, /Use `full_access` by default/);
+  assert.match(skill, /honor the stricter stated\s+restriction/);
+  assert.match(fullAccess, /not a containment boundary/);
+  assert.match(fullAccess, /Do not call `claude_setup` first/);
   assert.match(skill, /patch_test/);
   assert.match(skill, /patch_only/);
   assert.match(skill, /workspace_root/);
@@ -90,7 +102,7 @@ test('development skill is packaged with the managed-task orchestration contract
   assert.match(skill, /Do not trigger this skill for/);
 });
 
-test('README documents the managed-development safety and recovery contract', () => {
+test('README documents restricted managed development and default full-access contracts', () => {
   const readme = readFileSync(resolve(projectRoot, 'README.md'), 'utf8');
   for (const marker of [
     'develop-with-claude',
@@ -101,6 +113,10 @@ test('README documents the managed-development safety and recovery contract', ()
     'TARGET_DIVERGED',
     'git apply --check',
     'Bridge never writes the main workspace',
+    'claude_execute',
+    'execution_mode',
+    'full_access',
+    'current operating-system user',
   ]) {
     assert.match(readme, new RegExp(marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), `README is missing ${marker}`);
   }

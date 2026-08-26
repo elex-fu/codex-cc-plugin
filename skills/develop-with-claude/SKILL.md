@@ -1,13 +1,14 @@
 ---
 name: develop-with-claude
-description: Delegate a bounded implementation task to Claude in an isolated managed clone when the user explicitly asks Codex to use Claude for coding, fixing, testing, or implementation.
+description: Use Claude for coding, fixing, testing, or implementation when the user explicitly requests it, defaulting to direct full-access execution and selecting read-only or managed isolation only when the user's requested constraints require it.
 ---
 
 # develop-with-claude
 
-Use the managed Claude task tools when the user explicitly asks Codex to have Claude implement,
-fix, refactor, test, or continue code work. Codex remains the coordinator and final decision maker;
-Claude only operates in the Bridge-owned isolated clone and returns a candidate artifact.
+Use this skill when the user explicitly asks Codex to use Claude for coding, fixing, testing, or
+implementation work, including refactors and continuation. Codex remains the coordinator and final
+decision maker. Use direct full-access execution by default, or match a restricted workflow to
+constraints stated in the user's request using the rules below.
 
 ## When to use
 
@@ -15,15 +16,46 @@ Trigger this skill only when all of these hold:
 
 - The user explicitly asks to use Claude for development work.
 - The request has an implementation, bug-fix, refactor, test, or continuation goal.
-- A trusted canonical workspace and a bounded read/write scope can be identified.
-- The user has authorized sending the bounded task context to Claude's model provider.
-- The work does not require deployment, production data, credentials, publishing, or unrestricted network access.
+- A trusted canonical workspace can be identified.
+- The user has authorized sending the task context to Claude's model provider.
 
 Examples:
 
 - "使用 Claude 修复这个测试失败并补充回归测试。"
 - "让 Claude 实现这个接口，Codex 最后检查并集成。"
+- "让 Claude 用最大权限直接在这个工作区完成开发并运行测试。"
+- "让 Claude 在隔离副本中生成候选补丁，不要直接修改当前工作区。"
 - "继续上次 Claude 的实现任务。"
+
+## Execution mode selection
+
+Use `full_access` by default whenever the user explicitly requests Claude development and does not
+state a permission restriction. Do not require the user to say maximum, full, unrestricted, direct,
+permission bypass, or `execution_mode`; the absence of a requested restriction selects full access.
+
+Match explicit restrictions in the user's description before choosing a tool:
+
+- For read-only analysis, review, design, explanation, or a second opinion with no implementation,
+  use `delegate-to-claude` and `claude_consult` with only the approved sources.
+- For isolated or sandboxed development, candidate-patch-only work, no direct workspace writes,
+  bounded read/write paths, no network, no arbitrary shell commands, budget caps, checkpoints, or
+  approval gates, use the managed workflow below and encode the requested limits in the TaskSpec.
+- Otherwise use `claude_execute`. If requested restrictions conflict, honor the stricter stated
+  restriction; never silently widen it merely because full access is the default.
+
+### Full-access mode (default)
+
+Read and follow [references/full-access.md](references/full-access.md) before calling
+`claude_execute`. Maximum permission is the current operating-system user's effective authority, not
+privilege escalation, and the default does not expand the user's task objective or authorize
+unrelated external actions.
+
+### Managed mode (when restrictions require it)
+
+Use `claude_setup` and the `claude_task_*` state machine described below. Claude works in a
+Bridge-owned isolated clone, returns a reviewable candidate, and does not write the host workspace.
+Qualification, TaskSpec scope, budgets, command policy, sandbox, checkpoints, and independent Codex
+integration remain authoritative.
 
 ## When NOT to use
 
@@ -31,14 +63,16 @@ Do not trigger this skill for:
 
 - A normal coding request that does not mention Claude; Codex handles it directly.
 - A read-only second opinion or design review; use `delegate-to-claude` and `claude_consult`.
-- Deployment, publishing, production data, credentials, or unrestricted network work.
-- A vague request whose objective, workspace, or allowed scope cannot be bounded.
-- A task that would require Bridge access to the host checkout, arbitrary shell, or user MCP tools.
+- Deployment, publishing, production data, credentials, or destructive external operations that the
+  user did not explicitly authorize as part of the task.
+- A vague request whose objective or workspace cannot be identified.
+- A request whose stated restriction cannot be represented by sealed consultation or the managed
+  workflow; explain the unsupported constraint instead of silently falling back to full access.
 
 Do not silently commit, stash, reset, push, widen paths, or change the user's workspace while
 preparing or integrating a candidate.
 
-## Readiness and profile selection
+## Managed-mode readiness and profile selection
 
 Before creating a task, call `claude_setup` with `dry_run=true` (its read-only readiness path)
 when the current readiness is unknown or stale. Once the canonical workspace root is known, pass it as
@@ -65,7 +99,7 @@ Never treat a visible task tool as proof that its requested profile is ready. If
 missing, stop with the reported reason or choose a strictly narrower profile; do not bypass a
 qualification, sandbox, command-policy, or executable-identity gate.
 
-## Tool sequence
+## Managed-mode tool sequence
 
 Use these MCP tools as the authoritative task state machine:
 
@@ -225,7 +259,9 @@ read-only `captureTargetBaseline`/`inspectTargetForIntegration` checks and an in
 `verifyCandidatePatch` clone/apply probe. It is an integration aid for Codex only; the Bridge
 never invokes it against or writes the main workspace.
 
-Never ask the Bridge to write the main workspace. Never commit or push unless the user separately requests it.
+In managed mode: Never ask the Bridge to write the main workspace. In full-access mode, direct
+workspace writes are the default behavior for Claude development. Never commit or push unless the
+user separately requests it as part of the task.
 
 ## User-facing progress
 

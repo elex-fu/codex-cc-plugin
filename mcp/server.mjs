@@ -1,4 +1,4 @@
-/** Bounded stdio MCP 2025-06-18 server for sealed Claude consultation. */
+/** MCP 2025-06-18 server for sealed, managed, and direct full-access Claude execution. */
 
 import { appendFileSync, lstatSync, realpathSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -8,6 +8,13 @@ import { fileURLToPath } from 'node:url';
 import { resolveSources, SOURCE_POLICY_V2 } from './sources.mjs';
 import { buildCapsule, serializeCapsule } from './capsule.mjs';
 import { runOneShotConsult } from './runtime-adapter.mjs';
+import {
+  FULL_ACCESS_EXECUTION_MODE,
+  FULL_ACCESS_INPUT_SCHEMA,
+  FULL_ACCESS_LIMITS,
+  runFullAccessExecution,
+  validateFullAccessInput,
+} from './full-access-runtime.mjs';
 import {
   validateConsultResult,
   buildConsultResult,
@@ -71,6 +78,7 @@ const QUEUE_TIMEOUT_MS = integerConfig('CODEX_CC_QUEUE_TIMEOUT_MS', 30_000, 1, 3
 const SHUTDOWN_TIMEOUT_MS = integerConfig('CODEX_CC_SHUTDOWN_TIMEOUT_MS', 15_000, 1_000, 120_000);
 const MAX_FRAME_BYTES = integerConfig('CODEX_CC_MAX_FRAME_BYTES', 33_554_432, 1_048_576, 67_108_864);
 const CONSULT_TIMEOUT_MS = integerConfig('CODEX_CC_CONSULT_TIMEOUT_MS', 3_600_000, 1_000, 3_600_000);
+const EXECUTE_TIMEOUT_MS = integerConfig('CODEX_CC_EXECUTE_TIMEOUT_MS', 3_600_000, 1_000, 7_200_000);
 
 const SERVER_INFO = Object.freeze({ name: 'claude-delegator', version: '0.1.0' });
 const SERVER_CAPABILITIES = Object.freeze({ tools: { listChanged: true } });
@@ -105,6 +113,13 @@ const CONSULT_TOOL_SCHEMA = Object.freeze({
   name: 'claude_consult',
   description: 'Delegate a bounded, sealed-context analysis to the local Claude Code CLI.',
   inputSchema: CONSULT_INPUT_SCHEMA,
+  outputSchema: TOOL_RESULT_OUTPUT_SCHEMA,
+});
+
+const FULL_ACCESS_TOOL_SCHEMA = Object.freeze({
+  name: 'claude_execute',
+  description: 'Default Claude development execution: run Claude directly in the requested workspace as the current OS user, with all default tools, host environment, user/project/local settings, hooks and configured MCP available, permission checks bypassed, and no Bridge path, command, network, qualification, or dollar-budget gate. May directly modify files and external systems. execution_mode is optional and defaults to "full_access"; use sealed consultation or managed task tools when the user requests restrictions.',
+  inputSchema: FULL_ACCESS_INPUT_SCHEMA,
   outputSchema: TOOL_RESULT_OUTPUT_SCHEMA,
 });
 
@@ -467,6 +482,100 @@ async function handleConsult(input, { signal }) {
 }
 
 /**
+ * Direct execution deliberately skips the sealed/managed capability gates.
+ * Workspace authorization selects the initial cwd; it is not a containment
+ * boundary because Claude receives the current OS user's effective authority.
+ *
+ * @param {Record<string,unknown>} input
+ * @param {{signal:AbortSignal}} context
+ * @returns {Promise<{body:Record<string,unknown>,isError:boolean}>}
+ */
+async function handleFullAccessExecution(input, { signal }) {
+  const requestId = randomUUID();
+  if (signal.aborted) {
+    return {
+      body: failureEnvelope('CANCELLED', 'Claude full-access execution was cancelled', {
+        request_id: requestId,
+        claude_started: false,
+      }),
+      isError: true,
+    };
+  }
+
+  const problems = validateFullAccessInput(input);
+  if (problems.length > 0) {
+    return {
+      body: failureEnvelope('INVALID_INPUT', problems.join('; '), {
+        request_id: requestId,
+        claude_started: false,
+      }),
+      isError: true,
+    };
+  }
+
+  const workspace = await authorizeWorkspace(input.workspace_root, WORKSPACE_POLICY);
+  if (!workspace.ok || typeof workspace.canonical !== 'string') {
+    return {
+      body: failureEnvelope(
+        workspace.code || 'WORKSPACE_NOT_ALLOWED',
+        workspace.message || 'workspace is not allowed',
+        { request_id: requestId, claude_started: false },
+      ),
+      isError: true,
+    };
+  }
+
+  const runtimeResult = await runFullAccessExecution({
+    executable: CLAUDE_EXECUTABLE,
+    task: /** @type {string} */ (input.task),
+    workspaceRoot: workspace.canonical,
+    model: typeof input.model === 'string' ? input.model : 'sonnet',
+    effort: typeof input.effort === 'string' ? input.effort : 'high',
+    timeoutMs: EXECUTE_TIMEOUT_MS,
+    signal,
+  });
+  if (runtimeResult.status !== 'success') {
+    const failure = { ...runtimeResult, request_id: requestId };
+    assertValidFailureEnvelope(failure);
+    return { body: failure, isError: true };
+  }
+
+  return {
+    body: {
+      status: 'completed',
+      request_id: requestId,
+      execution_mode: FULL_ACCESS_EXECUTION_MODE,
+      workspace_root: workspace.canonical,
+      response: runtimeResult.response,
+      session_id: runtimeResult.session_id,
+      usage: runtimeResult.usage,
+      permission_denials: runtimeResult.permission_denials,
+      authority: {
+        effective_identity: 'current_os_user',
+        bridge_privilege_escalation: false,
+        bridge_sandbox: false,
+        bridge_path_restrictions: false,
+        bridge_command_allowlist: false,
+        bridge_network_restrictions: false,
+        bridge_budget_cap: false,
+        requested_permission_mode: 'bypassPermissions',
+        dangerously_skip_permissions: true,
+        settings_sources: ['user', 'project', 'local'],
+        tools: 'default',
+      },
+      operational_limits: {
+        timeout_ms: EXECUTE_TIMEOUT_MS,
+        max_stdout_bytes: FULL_ACCESS_LIMITS.stdout_bytes,
+        max_stderr_bytes: FULL_ACCESS_LIMITS.stderr_bytes,
+        cancellation: true,
+        process_group_supervision: true,
+      },
+    },
+    isError: false,
+  };
+}
+
+/**
  * Collect the optional setup-level project command diagnostic without ever
  * allowing it to influence qualification or task gates.  Workspace
  * authorization is the same explicit policy used by claude_consult; a
@@ -703,7 +812,8 @@ function main() {
       const r1Tools = gate.available
         ? [CLAUDE_SETUP_TOOL_SCHEMA, BRIDGE_STATUS_TOOL_SCHEMA, CONSULT_TOOL_SCHEMA]
         : [CLAUDE_SETUP_TOOL_SCHEMA, BRIDGE_STATUS_TOOL_SCHEMA];
-      const tools = isTaskLedgerSupported() ? [...r1Tools, ...TASK_TOOL_SCHEMAS] : r1Tools;
+      const directTools = [...r1Tools, FULL_ACCESS_TOOL_SCHEMA];
+      const tools = isTaskLedgerSupported() ? [...directTools, ...TASK_TOOL_SCHEMAS] : directTools;
       return { jsonrpc: '2.0', id: message.id, result: { tools } };
     }
     const params = /** @type {Record<string,unknown>} */ (message.params ?? {});
@@ -720,6 +830,10 @@ function main() {
     }
     if (call.name === 'claude_setup') {
       const outcome = await handleSetup(call.args, { signal });
+      return { jsonrpc: '2.0', id: message.id, result: projectToolResult(outcome.body, { isError: outcome.isError }) };
+    }
+    if (call.name === 'claude_execute') {
+      const outcome = await handleFullAccessExecution(call.args, { signal });
       return { jsonrpc: '2.0', id: message.id, result: projectToolResult(outcome.body, { isError: outcome.isError }) };
     }
     if (call.name === 'claude_consult') {
@@ -859,7 +973,7 @@ function main() {
         return;
       }
       const controlCall = new Set(['claude_task_status', 'claude_task_list', 'claude_task_result', 'claude_task_cancel', 'claude_task_continue']);
-      if (!call || ![...Object.keys(TASK_TOOL_HANDLERS), 'claude_setup', 'claude_consult'].includes(call.name)) {
+      if (!call || ![...Object.keys(TASK_TOOL_HANDLERS), 'claude_setup', 'claude_consult', 'claude_execute'].includes(call.name)) {
         void sendResponse(protocolError(id, -32601, 'tool not found'));
         return;
       }

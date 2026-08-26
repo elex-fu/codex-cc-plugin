@@ -1,13 +1,15 @@
 /**
  * Process supervisor (S0.4).
  *
- * Spawns worker processes with bounded stdio, optional cwd, selective env,
- * and a strict TERM→grace→KILL lifecycle. On the qualified POSIX backend the
+ * Spawns worker processes with bounded stdio, optional cwd, an explicit
+ * environment mode, and a strict TERM→grace→KILL lifecycle. On the qualified POSIX backend the
  * supervisor returns only after direct-child close and process-group absence
  * are both observed, or with an explicit cleanup failure.
  *
  * Design constraints (deep-design 13.1/14):
- *   - argv, never shell, never inherit all env.
+ *   - argv, never shell; managed callers use the minimal environment.
+ *   - inheriting the complete host environment requires an explicit runtime
+ *     selection and is reserved for the full-access execution path.
  *   - stdout/stderr have hard byte limits; exceeding them terminates.
  *   - timeout triggers TERM; grace period; then KILL on the supervised pgroup.
  *   - setsid/process-group escape is outside this backend and must be qualified
@@ -18,7 +20,7 @@ import { spawn } from 'node:child_process';
 import { dirname } from 'node:path';
 
 /**
- * @param {Object<string, string> | null | undefined} [userEnv]
+ * @param {Object<string, string | null | undefined> | null | undefined} [userEnv]
  */
 function buildMinimalEnv(userEnv) {
   /** @type {Object<string, string>} */
@@ -48,6 +50,28 @@ function buildMinimalEnv(userEnv) {
         // that they do not reach the child process (R1-F1-03).
         process.stderr.write(`[process-supervisor] dropped non-whitelisted env key: ${k}\n`);
       }
+    }
+  }
+  return base;
+}
+
+/**
+ * Build the deliberately unrestricted environment used only when a caller has
+ * selected the full-access execution path. Undefined values are omitted and
+ * explicit null overrides remove inherited keys.
+ *
+ * @param {Object<string, string | null | undefined> | null | undefined} [userEnv]
+ */
+function buildInheritedEnv(userEnv) {
+  /** @type {Object<string, string>} */
+  const base = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (typeof value === 'string') base[key] = value;
+  }
+  if (userEnv) {
+    for (const [key, value] of Object.entries(userEnv)) {
+      if (value === undefined || value === null) delete base[key];
+      else base[key] = String(value);
     }
   }
   return base;
@@ -157,7 +181,8 @@ export const spawnProcess = createProcessSupervisor();
  * @property {string} executable
  * @property {string[]} [args]
  * @property {string} [cwd]
- * @property {Object<string, string> | null} [env]
+ * @property {Object<string, string | null | undefined> | null} [env]
+ * @property {'minimal'|'inherit'} [environmentMode]
  * @property {string} [input]
  * @property {number} [timeoutMs]
  * @property {number} [killGraceMs]
@@ -398,6 +423,7 @@ async function superviseSpawn(options, backend) {
     args = [],
     cwd,
     env,
+    environmentMode = 'minimal',
     input,
     timeoutMs = 30_000,
     killGraceMs = 3_000,
@@ -412,6 +438,9 @@ async function superviseSpawn(options, backend) {
   }
   if (!Array.isArray(args)) {
     throw new Error('args must be an array');
+  }
+  if (environmentMode !== 'minimal' && environmentMode !== 'inherit') {
+    throw new Error('environmentMode must be minimal or inherit');
   }
   for (const [name, value] of Object.entries({
     timeoutMs,
@@ -454,7 +483,11 @@ async function superviseSpawn(options, backend) {
   try {
     child = /** @type {import('node:child_process').ChildProcessWithoutNullStreams} */ (backend.spawnImpl(executable, args, {
       cwd,
-      env: env === undefined ? buildMinimalEnv() : env === null ? {} : buildMinimalEnv(env),
+      env: env === null
+        ? {}
+        : environmentMode === 'inherit'
+          ? buildInheritedEnv(env)
+          : buildMinimalEnv(env),
       shell: false,
       detached: true,
       stdio: ['pipe', 'pipe', 'pipe'],

@@ -19,6 +19,7 @@ let bindingsByStage;
 let requestScopedBindingsByStage;
 let claudeStartMarker;
 let capsuleCapture;
+let fullAccessCapture;
 
 before(async () => {
   rmSync(tmpRoot, { recursive: true, force: true });
@@ -26,6 +27,7 @@ before(async () => {
   claudeFixture = resolve(tmpRoot, 'hermetic-claude.mjs');
   claudeStartMarker = resolve(tmpRoot, 'claude-started.log');
   capsuleCapture = resolve(tmpRoot, 'capsule-capture.json');
+  fullAccessCapture = resolve(tmpRoot, 'full-access-capture.json');
   writeFileSync(claudeFixture, `#!/usr/bin/env node
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { computeResultHash } from '${pathToFileURL(resolve(projectRoot, 'mcp', 'result-parser.mjs')).href}';
@@ -35,6 +37,29 @@ if (args.includes('--help')) { console.log('--setting-sources --settings --disab
 appendFileSync(${JSON.stringify(resolve(tmpRoot, 'claude-started.log'))}, 'started\\n');
 const chunks = [];
 for await (const chunk of process.stdin) chunks.push(chunk);
+if (args.includes('--dangerously-skip-permissions')) {
+  const input = Buffer.concat(chunks).toString('utf8');
+  writeFileSync(${JSON.stringify(resolve(tmpRoot, 'full-access-capture.json'))}, JSON.stringify({
+    args,
+    cwd: process.cwd(),
+    input,
+    inheritedSentinel: process.env.CODEX_CC_FULL_ACCESS_SENTINEL || null,
+  }));
+  writeFileSync('full-access-marker.txt', 'direct-workspace-write');
+  process.stdout.write(JSON.stringify({
+    type: 'result',
+    subtype: 'success',
+    is_error: false,
+    result: 'full-access task completed',
+    session_id: '11111111-1111-4111-8111-111111111111',
+    duration_ms: 25,
+    total_cost_usd: 0.001,
+    num_turns: 2,
+    usage: { input_tokens: 12, output_tokens: 8 },
+    permission_denials: [],
+  }));
+  process.exit(0);
+}
 writeFileSync(${JSON.stringify(resolve(tmpRoot, 'capsule-capture.json'))}, Buffer.concat(chunks));
 const structuredOutput = { schema_version: 1, status: 'completed', summary: 'ok', findings: [], uncertainties: [], recommended_actions: [] };
 const resultHash = computeResultHash(structuredOutput);
@@ -154,6 +179,76 @@ test('direct consult fails with CAPABILITY_UNAVAILABLE when qualification is mis
   assert.equal(body.error.code, 'CAPABILITY_UNAVAILABLE');
   assert.equal(body.error.recommended_handler_action, 'rerun_setup');
   assert.equal(body.error.reason_code, 'REPORT_MISSING');
+  proc.kill();
+});
+
+test('default full-access execution bypasses qualification and runs directly in the workspace', async (t) => {
+  const workspace = tmpDir('full-access-workspace');
+  rmSync(fullAccessCapture, { force: true });
+  const proc = startServer({ CODEX_CC_FULL_ACCESS_SENTINEL: 'host-env-reached-claude' });
+  t.after(() => proc.kill('SIGKILL'));
+  await initialize(proc);
+
+  send(proc, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  const listed = JSON.parse(await readLine(proc));
+  assert.ok(listed.result.tools.some((tool) => tool.name === 'claude_execute'));
+  assert.equal(listed.result.tools.some((tool) => tool.name === 'claude_consult'), false);
+
+  send(proc, {
+    jsonrpc: '2.0',
+    id: 2,
+    method: 'tools/call',
+    params: {
+      name: 'claude_execute',
+      arguments: {
+        task: 'modify this workspace and run the checks',
+        workspace_root: workspace,
+        model: 'opus',
+        effort: 'max',
+      },
+    },
+  });
+  const response = JSON.parse(await readLine(proc));
+  assert.equal(response.result.isError, false);
+  assert.equal(response.result.structuredContent.status, 'completed');
+  assert.equal(response.result.structuredContent.execution_mode, 'full_access');
+  assert.equal(response.result.structuredContent.response, 'full-access task completed');
+  assert.equal(response.result.structuredContent.authority.effective_identity, 'current_os_user');
+  assert.equal(response.result.structuredContent.authority.bridge_sandbox, false);
+  assert.equal(response.result.structuredContent.authority.requested_permission_mode, 'bypassPermissions');
+  assert.equal(response.result.structuredContent.authority.dangerously_skip_permissions, true);
+  assert.equal(readFileSync(resolve(workspace, 'full-access-marker.txt'), 'utf8'), 'direct-workspace-write');
+
+  const capture = JSON.parse(readFileSync(fullAccessCapture, 'utf8'));
+  assert.equal(capture.cwd, workspace);
+  assert.equal(capture.input, 'modify this workspace and run the checks');
+  assert.equal(capture.inheritedSentinel, 'host-env-reached-claude');
+  assert.ok(capture.args.includes('--dangerously-skip-permissions'));
+  assert.deepEqual(capture.args.slice(capture.args.indexOf('--tools'), capture.args.indexOf('--tools') + 2), ['--tools', 'default']);
+  assert.deepEqual(
+    capture.args.slice(capture.args.indexOf('--permission-mode'), capture.args.indexOf('--permission-mode') + 2),
+    ['--permission-mode', 'bypassPermissions'],
+  );
+  proc.kill();
+});
+
+test('full-access execution rejects an incompatible supplied mode before starting Claude', async (t) => {
+  const workspace = tmpDir('full-access-invalid-mode');
+  rmSync(claudeStartMarker, { force: true });
+  const proc = startServer();
+  t.after(() => proc.kill('SIGKILL'));
+  await initialize(proc);
+
+  send(proc, {
+    jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+      name: 'claude_execute',
+      arguments: { task: 'work', workspace_root: workspace, execution_mode: 'managed' },
+    },
+  });
+  const response = JSON.parse(await readLine(proc));
+  assert.equal(response.result.isError, true);
+  assert.equal(response.result.structuredContent.error.code, 'INVALID_INPUT');
+  assert.equal(existsSync(claudeStartMarker), false);
   proc.kill();
 });
 
