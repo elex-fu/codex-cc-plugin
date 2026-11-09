@@ -8,13 +8,9 @@ import { fileURLToPath } from 'node:url';
 import { resolveSources, SOURCE_POLICY_V2 } from './sources.mjs';
 import { buildCapsule, serializeCapsule } from './capsule.mjs';
 import { runOneShotConsult } from './runtime-adapter.mjs';
-import {
-  FULL_ACCESS_EXECUTION_MODE,
-  FULL_ACCESS_INPUT_SCHEMA,
-  FULL_ACCESS_LIMITS,
-  runFullAccessExecution,
-  validateFullAccessInput,
-} from './full-access-runtime.mjs';
+import { FULL_ACCESS_INPUT_SCHEMA } from './full-access-runtime.mjs';
+import { fullAccessWorkspaceIdentity, listFullAccessSessions } from './full-access-session-store.mjs';
+import { createFullAccessRunHandlers, FULL_ACCESS_RUN_TOOL_SCHEMAS } from './full-access-tools.mjs';
 import {
   validateConsultResult,
   buildConsultResult,
@@ -79,6 +75,12 @@ const SHUTDOWN_TIMEOUT_MS = integerConfig('CODEX_CC_SHUTDOWN_TIMEOUT_MS', 15_000
 const MAX_FRAME_BYTES = integerConfig('CODEX_CC_MAX_FRAME_BYTES', 33_554_432, 1_048_576, 67_108_864);
 const CONSULT_TIMEOUT_MS = integerConfig('CODEX_CC_CONSULT_TIMEOUT_MS', 3_600_000, 1_000, 3_600_000);
 const EXECUTE_TIMEOUT_MS = integerConfig('CODEX_CC_EXECUTE_TIMEOUT_MS', 3_600_000, 1_000, 7_200_000);
+const FULL_ACCESS_HANDLERS = createFullAccessRunHandlers({
+  stateRoot: RUNTIME_STATE.state_root,
+  executable: CLAUDE_EXECUTABLE,
+  timeoutMs: EXECUTE_TIMEOUT_MS,
+  workspacePolicy: WORKSPACE_POLICY,
+});
 
 const SERVER_INFO = Object.freeze({ name: 'claude-delegator', version: '0.1.0' });
 const SERVER_CAPABILITIES = Object.freeze({ tools: { listChanged: true } });
@@ -118,8 +120,33 @@ const CONSULT_TOOL_SCHEMA = Object.freeze({
 
 const FULL_ACCESS_TOOL_SCHEMA = Object.freeze({
   name: 'claude_execute',
-  description: 'Default Claude development execution: run Claude directly in the requested workspace as the current OS user, with all default tools, host environment, user/project/local settings, hooks and configured MCP available, permission checks bypassed, and no Bridge path, command, network, qualification, or dollar-budget gate. May directly modify files and external systems. execution_mode is optional and defaults to "full_access"; use sealed consultation or managed task tools when the user requests restrictions.',
+  description: 'Default Claude development execution: run or resume Claude directly in the requested workspace as the current OS user, with all default tools, host environment, user/project/local settings, hooks and configured MCP available, permission checks bypassed, and no Bridge path, command, network, qualification, or default dollar-budget gate. May directly modify files and external systems. execution_mode is optional and defaults to "full_access"; use sealed consultation or managed task tools when the user requests restrictions.',
   inputSchema: FULL_ACCESS_INPUT_SCHEMA,
+  outputSchema: TOOL_RESULT_OUTPUT_SCHEMA,
+});
+
+const FULL_ACCESS_SESSION_LIST_TOOL_SCHEMA = Object.freeze({
+  name: 'claude_execute_session_list',
+  description: 'List resumable Claude full-access sessions bound to one authorized canonical workspace. The session index contains metadata and aggregate usage only.',
+  inputSchema: {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      workspace_root: {
+        type: 'string',
+        minLength: 1,
+        maxLength: 4096,
+        description: 'Absolute workspace directory whose resumable sessions should be listed.',
+      },
+      limit: {
+        type: 'integer',
+        minimum: 1,
+        maximum: 100,
+        default: 20,
+      },
+    },
+    required: ['workspace_root'],
+  },
   outputSchema: TOOL_RESULT_OUTPUT_SCHEMA,
 });
 
@@ -482,37 +509,40 @@ async function handleConsult(input, { signal }) {
 }
 
 /**
- * Direct execution deliberately skips the sealed/managed capability gates.
- * Workspace authorization selects the initial cwd; it is not a containment
- * boundary because Claude receives the current OS user's effective authority.
- *
  * @param {Record<string,unknown>} input
  * @param {{signal:AbortSignal}} context
  * @returns {Promise<{body:Record<string,unknown>,isError:boolean}>}
  */
-async function handleFullAccessExecution(input, { signal }) {
+async function handleFullAccessSessionList(input, { signal }) {
   const requestId = randomUUID();
+  const suppliedLimit = input.limit;
+  const validLimit = suppliedLimit === undefined
+    || (typeof suppliedLimit === 'number'
+      && Number.isSafeInteger(suppliedLimit)
+      && suppliedLimit >= 1
+      && suppliedLimit <= 100);
+  if (Object.keys(input).some((key) => !['workspace_root', 'limit'].includes(key))
+    || typeof input.workspace_root !== 'string'
+    || input.workspace_root.length < 1
+    || input.workspace_root.length > 4096
+    || !validLimit) {
+    return {
+      body: failureEnvelope('INVALID_INPUT', 'session list input is invalid', {
+        request_id: requestId,
+        claude_started: false,
+      }),
+      isError: true,
+    };
+  }
   if (signal.aborted) {
     return {
-      body: failureEnvelope('CANCELLED', 'Claude full-access execution was cancelled', {
+      body: failureEnvelope('CANCELLED', 'session listing was cancelled', {
         request_id: requestId,
         claude_started: false,
       }),
       isError: true,
     };
   }
-
-  const problems = validateFullAccessInput(input);
-  if (problems.length > 0) {
-    return {
-      body: failureEnvelope('INVALID_INPUT', problems.join('; '), {
-        request_id: requestId,
-        claude_started: false,
-      }),
-      isError: true,
-    };
-  }
-
   const workspace = await authorizeWorkspace(input.workspace_root, WORKSPACE_POLICY);
   if (!workspace.ok || typeof workspace.canonical !== 'string') {
     return {
@@ -524,55 +554,36 @@ async function handleFullAccessExecution(input, { signal }) {
       isError: true,
     };
   }
-
-  const runtimeResult = await runFullAccessExecution({
-    executable: CLAUDE_EXECUTABLE,
-    task: /** @type {string} */ (input.task),
-    workspaceRoot: workspace.canonical,
-    model: typeof input.model === 'string' ? input.model : 'sonnet',
-    effort: typeof input.effort === 'string' ? input.effort : 'high',
-    timeoutMs: EXECUTE_TIMEOUT_MS,
-    signal,
-  });
-  if (runtimeResult.status !== 'success') {
-    const failure = { ...runtimeResult, request_id: requestId };
-    assertValidFailureEnvelope(failure);
-    return { body: failure, isError: true };
+  try {
+    const result = listFullAccessSessions({
+      stateRoot: RUNTIME_STATE.state_root,
+      workspaceIdentity: fullAccessWorkspaceIdentity(workspace.canonical),
+      limit: typeof input.limit === 'number' ? input.limit : 20,
+    });
+    return {
+      body: {
+        status: 'completed',
+        request_id: requestId,
+        workspace_root: workspace.canonical,
+        sessions: result.sessions,
+        invalid_record_count: result.invalid_record_count,
+        privacy: {
+          task_text_stored: false,
+          response_text_stored: false,
+          workspace_path_stored_in_session_record: false,
+        },
+      },
+      isError: false,
+    };
+  } catch {
+    return {
+      body: failureEnvelope('SESSION_VERSION_MISMATCH', 'Claude session metadata could not be listed safely', {
+        request_id: requestId,
+        claude_started: false,
+      }),
+      isError: true,
+    };
   }
-
-  return {
-    body: {
-      status: 'completed',
-      request_id: requestId,
-      execution_mode: FULL_ACCESS_EXECUTION_MODE,
-      workspace_root: workspace.canonical,
-      response: runtimeResult.response,
-      session_id: runtimeResult.session_id,
-      usage: runtimeResult.usage,
-      permission_denials: runtimeResult.permission_denials,
-      authority: {
-        effective_identity: 'current_os_user',
-        bridge_privilege_escalation: false,
-        bridge_sandbox: false,
-        bridge_path_restrictions: false,
-        bridge_command_allowlist: false,
-        bridge_network_restrictions: false,
-        bridge_budget_cap: false,
-        requested_permission_mode: 'bypassPermissions',
-        dangerously_skip_permissions: true,
-        settings_sources: ['user', 'project', 'local'],
-        tools: 'default',
-      },
-      operational_limits: {
-        timeout_ms: EXECUTE_TIMEOUT_MS,
-        max_stdout_bytes: FULL_ACCESS_LIMITS.stdout_bytes,
-        max_stderr_bytes: FULL_ACCESS_LIMITS.stderr_bytes,
-        cancellation: true,
-        process_group_supervision: true,
-      },
-    },
-    isError: false,
-  };
 }
 
 /**
@@ -812,7 +823,12 @@ function main() {
       const r1Tools = gate.available
         ? [CLAUDE_SETUP_TOOL_SCHEMA, BRIDGE_STATUS_TOOL_SCHEMA, CONSULT_TOOL_SCHEMA]
         : [CLAUDE_SETUP_TOOL_SCHEMA, BRIDGE_STATUS_TOOL_SCHEMA];
-      const directTools = [...r1Tools, FULL_ACCESS_TOOL_SCHEMA];
+      const directTools = [
+        ...r1Tools,
+        FULL_ACCESS_TOOL_SCHEMA,
+        FULL_ACCESS_SESSION_LIST_TOOL_SCHEMA,
+        ...FULL_ACCESS_RUN_TOOL_SCHEMAS,
+      ];
       const tools = isTaskLedgerSupported() ? [...directTools, ...TASK_TOOL_SCHEMAS] : directTools;
       return { jsonrpc: '2.0', id: message.id, result: { tools } };
     }
@@ -832,8 +848,13 @@ function main() {
       const outcome = await handleSetup(call.args, { signal });
       return { jsonrpc: '2.0', id: message.id, result: projectToolResult(outcome.body, { isError: outcome.isError }) };
     }
-    if (call.name === 'claude_execute') {
-      const outcome = await handleFullAccessExecution(call.args, { signal });
+    const fullAccessHandler = FULL_ACCESS_HANDLERS.get(call.name);
+    if (fullAccessHandler) {
+      const outcome = await fullAccessHandler(call.args, { signal });
+      return { jsonrpc: '2.0', id: message.id, result: projectToolResult(outcome.body, { isError: outcome.isError }) };
+    }
+    if (call.name === 'claude_execute_session_list') {
+      const outcome = await handleFullAccessSessionList(call.args, { signal });
       return { jsonrpc: '2.0', id: message.id, result: projectToolResult(outcome.body, { isError: outcome.isError }) };
     }
     if (call.name === 'claude_consult') {
@@ -972,8 +993,21 @@ function main() {
         void sendResponse({ jsonrpc: '2.0', id, result }, key);
         return;
       }
-      const controlCall = new Set(['claude_task_status', 'claude_task_list', 'claude_task_result', 'claude_task_cancel', 'claude_task_continue']);
-      if (!call || ![...Object.keys(TASK_TOOL_HANDLERS), 'claude_setup', 'claude_consult', 'claude_execute'].includes(call.name)) {
+      const controlCall = new Set([
+        'claude_execute_session_list',
+        ...FULL_ACCESS_RUN_TOOL_SCHEMAS.map((tool) => tool.name),
+        'claude_task_status',
+        'claude_task_list',
+        'claude_task_result',
+        'claude_task_cancel',
+        'claude_task_continue',
+      ]);
+      if (!call || (!FULL_ACCESS_HANDLERS.has(call.name) && ![
+        ...Object.keys(TASK_TOOL_HANDLERS),
+        'claude_setup',
+        'claude_consult',
+        'claude_execute_session_list',
+      ].includes(call.name))) {
         void sendResponse(protocolError(id, -32601, 'tool not found'));
         return;
       }

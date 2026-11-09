@@ -39,6 +39,8 @@ const chunks = [];
 for await (const chunk of process.stdin) chunks.push(chunk);
 if (args.includes('--dangerously-skip-permissions')) {
   const input = Buffer.concat(chunks).toString('utf8');
+  const sessionFlag = args.includes('--resume') ? '--resume' : '--session-id';
+  const sessionId = args[args.indexOf(sessionFlag) + 1];
   writeFileSync(${JSON.stringify(resolve(tmpRoot, 'full-access-capture.json'))}, JSON.stringify({
     args,
     cwd: process.cwd(),
@@ -46,12 +48,26 @@ if (args.includes('--dangerously-skip-permissions')) {
     inheritedSentinel: process.env.CODEX_CC_FULL_ACCESS_SENTINEL || null,
   }));
   writeFileSync('full-access-marker.txt', 'direct-workspace-write');
+  if (input === 'hit the budget') {
+    process.stdout.write(JSON.stringify({
+      type: 'result',
+      subtype: 'error_max_budget_usd',
+      is_error: true,
+      session_id: sessionId,
+      duration_ms: 10,
+      total_cost_usd: 0.01,
+      num_turns: 1,
+      usage: { input_tokens: 5, output_tokens: 3 },
+      permission_denials: [],
+    }));
+    process.exit(1);
+  }
   process.stdout.write(JSON.stringify({
     type: 'result',
     subtype: 'success',
     is_error: false,
     result: 'full-access task completed',
-    session_id: '11111111-1111-4111-8111-111111111111',
+    session_id: sessionId,
     duration_ms: 25,
     total_cost_usd: 0.001,
     num_turns: 2,
@@ -229,6 +245,115 @@ test('default full-access execution bypasses qualification and runs directly in 
     capture.args.slice(capture.args.indexOf('--permission-mode'), capture.args.indexOf('--permission-mode') + 2),
     ['--permission-mode', 'bypassPermissions'],
   );
+  proc.kill();
+});
+
+test('full-access sessions can be listed and resumed only in their bound workspace', async (t) => {
+  const state = tmpDir('full-access-session-state');
+  const workspace = tmpDir('full-access-session-workspace');
+  const otherWorkspace = tmpDir('full-access-session-other-workspace');
+  const proc = startServer({ CODEX_CC_REPORTS_ROOT: resolve(state, 'reports') });
+  t.after(() => proc.kill('SIGKILL'));
+  await initialize(proc);
+
+  send(proc, {
+    jsonrpc: '2.0', id: 1, method: 'tools/call', params: {
+      name: 'claude_execute',
+      arguments: { task: 'start the implementation', workspace_root: workspace, model: 'opus' },
+    },
+  });
+  const created = JSON.parse(await readLine(proc));
+  assert.equal(created.result.isError, false);
+  assert.equal(created.result.structuredContent.session.operation, 'created');
+  assert.equal(created.result.structuredContent.session.resumable, true);
+  assert.equal(created.result.structuredContent.session.metadata_status, 'recorded');
+  const sessionId = created.result.structuredContent.session_id;
+  assert.match(sessionId, /^[0-9a-f-]{36}$/);
+
+  send(proc, {
+    jsonrpc: '2.0', id: 2, method: 'tools/call', params: {
+      name: 'claude_execute_session_list',
+      arguments: { workspace_root: workspace },
+    },
+  });
+  const firstList = JSON.parse(await readLine(proc));
+  assert.equal(firstList.result.isError, false);
+  assert.equal(firstList.result.structuredContent.sessions.length, 1);
+  assert.equal(firstList.result.structuredContent.sessions[0].session_id, sessionId);
+  assert.equal(firstList.result.structuredContent.sessions[0].invocation_count, 1);
+  assert.equal(firstList.result.structuredContent.privacy.task_text_stored, false);
+
+  send(proc, {
+    jsonrpc: '2.0', id: 3, method: 'tools/call', params: {
+      name: 'claude_execute',
+      arguments: {
+        task: 'continue the implementation',
+        workspace_root: workspace,
+        resume_session_id: sessionId,
+        max_budget_usd: 0.25,
+      },
+    },
+  });
+  const resumed = JSON.parse(await readLine(proc));
+  assert.equal(resumed.result.isError, false);
+  assert.equal(resumed.result.structuredContent.session.operation, 'resumed');
+  assert.equal(resumed.result.structuredContent.authority.claude_budget_cap_usd, 0.25);
+  const capture = JSON.parse(readFileSync(fullAccessCapture, 'utf8'));
+  assert.deepEqual(capture.args.slice(-4), ['--resume', sessionId, '--max-budget-usd', '0.25']);
+
+  send(proc, {
+    jsonrpc: '2.0', id: 4, method: 'tools/call', params: {
+      name: 'claude_execute_session_list',
+      arguments: { workspace_root: workspace },
+    },
+  });
+  const secondList = JSON.parse(await readLine(proc));
+  assert.equal(secondList.result.structuredContent.sessions[0].invocation_count, 2);
+  assert.equal(secondList.result.structuredContent.sessions[0].model, 'opus');
+  assert.equal(secondList.result.structuredContent.sessions[0].cumulative_usage.cost_usd, 0.002);
+
+  send(proc, {
+    jsonrpc: '2.0', id: 5, method: 'tools/call', params: {
+      name: 'claude_execute',
+      arguments: {
+        task: 'hit the budget',
+        workspace_root: workspace,
+        resume_session_id: sessionId,
+        max_budget_usd: 0.01,
+      },
+    },
+  });
+  const budgetStopped = JSON.parse(await readLine(proc));
+  assert.equal(budgetStopped.result.isError, true);
+  assert.equal(budgetStopped.result.structuredContent.error.code, 'BUDGET_EXCEEDED');
+  assert.equal(budgetStopped.result.structuredContent.error.reason_code, 'CLAUDE_MAX_BUDGET_USD');
+  assert.equal(budgetStopped.result.structuredContent.error.partial_result_available, true);
+
+  send(proc, {
+    jsonrpc: '2.0', id: 6, method: 'tools/call', params: {
+      name: 'claude_execute_session_list',
+      arguments: { workspace_root: workspace },
+    },
+  });
+  const budgetList = JSON.parse(await readLine(proc));
+  assert.equal(budgetList.result.structuredContent.sessions[0].invocation_count, 3);
+  assert.equal(budgetList.result.structuredContent.sessions[0].cumulative_usage.cost_usd, 0.012);
+
+  rmSync(claudeStartMarker, { force: true });
+  send(proc, {
+    jsonrpc: '2.0', id: 7, method: 'tools/call', params: {
+      name: 'claude_execute',
+      arguments: {
+        task: 'continue elsewhere',
+        workspace_root: otherWorkspace,
+        resume_session_id: sessionId,
+      },
+    },
+  });
+  const rejected = JSON.parse(await readLine(proc));
+  assert.equal(rejected.result.isError, true);
+  assert.equal(rejected.result.structuredContent.error.code, 'SESSION_SCOPE_MISMATCH');
+  assert.equal(existsSync(claudeStartMarker), false);
   proc.kill();
 });
 

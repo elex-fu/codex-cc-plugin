@@ -40,6 +40,7 @@ export const DEFAULT_EXPLICIT_ENTRIES = Object.freeze([
 
 export const DEFAULT_MODULE_ENTRIES = Object.freeze([
   'mcp/server.mjs',
+  'mcp/full-access-worker.mjs',
 ]);
 
 const STATIC_SPECIFIER = /\b(?:import|export)\s+(?:[^'";]*?\s+from\s+)?(['"])([^'"\n]+)\1/g;

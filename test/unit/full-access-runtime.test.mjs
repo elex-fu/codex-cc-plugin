@@ -59,6 +59,23 @@ test('full-access input rejects unknown properties and invalid effort', () => {
   assert.ok(problems.includes('effort must be one of low, medium, high, xhigh, max'));
 });
 
+test('full-access input validates resumable session identity and optional budget', () => {
+  assert.deepEqual(validateFullAccessInput({
+    task: 'continue implementation',
+    workspace_root: '/workspace',
+    resume_session_id: '11111111-1111-4111-8111-111111111111',
+    max_budget_usd: 0.25,
+  }), []);
+  const problems = validateFullAccessInput({
+    task: 'continue implementation',
+    workspace_root: '/workspace',
+    resume_session_id: '../another-workspace',
+    max_budget_usd: 0,
+  });
+  assert.ok(problems.includes('resume_session_id must be a canonical UUID'));
+  assert.ok(problems.includes('max_budget_usd must be between 0.01 and 1000'));
+});
+
 test('full-access execution uses direct workspace, inherited env, default tools, and bypassed permissions', async () => {
   let observed;
   const result = await runFullAccessExecution({
@@ -122,6 +139,94 @@ test('full-access parser preserves the plain-text Claude result', () => {
   assert.equal(parsed?.result, 'plain text\nwith details');
   assert.equal(parseFullAccessEnvelope('{"type":"result","subtype":"error"}'), null);
   assert.equal(parseFullAccessEnvelope('not-json'), null);
+});
+
+test('full-access execution resumes the bound Claude session with an optional budget ceiling', async () => {
+  let observed;
+  const sessionId = '11111111-1111-4111-8111-111111111111';
+  const result = await runFullAccessExecution({
+    executable: '/fake/claude',
+    task: 'continue the implementation',
+    workspaceRoot: '/trusted/workspace',
+    resumeSessionId: sessionId.toUpperCase(),
+    maxBudgetUsd: 0.25,
+    timeoutMs: 1000,
+    spawn: async (options) => {
+      observed = options;
+      return {
+        exitCode: 0,
+        stdout: successEnvelope({ session_id: sessionId }),
+        stderr: '',
+        stdoutBytes: 256,
+        stderrBytes: 0,
+        timedOut: false,
+        error: null,
+      };
+    },
+  });
+  assert.equal(result.status, 'success');
+  assert.deepEqual(observed.args.slice(-4), ['--resume', sessionId, '--max-budget-usd', '0.25']);
+});
+
+test('full-access execution fails closed when Claude changes a resumed session identity', async () => {
+  const result = await runFullAccessExecution({
+    executable: '/fake/claude',
+    task: 'continue the implementation',
+    workspaceRoot: '/trusted/workspace',
+    resumeSessionId: '11111111-1111-4111-8111-111111111111',
+    timeoutMs: 1000,
+    spawn: async () => ({
+      exitCode: 0,
+      stdout: successEnvelope({ session_id: '22222222-2222-4222-8222-222222222222' }),
+      stderr: '',
+      stdoutBytes: 256,
+      stderrBytes: 0,
+      timedOut: false,
+      error: null,
+    }),
+  });
+  assert.equal(result.status, 'failed');
+  assert.equal(result.error.code, 'SESSION_VERSION_MISMATCH');
+});
+
+test('full-access execution recognizes a budget stop and preserves resumable metadata', async () => {
+  const sessionId = '11111111-1111-4111-8111-111111111111';
+  const result = await runFullAccessExecution({
+    executable: '/fake/claude',
+    task: 'bounded work',
+    workspaceRoot: '/trusted/workspace',
+    resumeSessionId: sessionId,
+    maxBudgetUsd: 0.01,
+    timeoutMs: 1000,
+    spawn: async () => ({
+      exitCode: 1,
+      stdout: JSON.stringify({
+        type: 'result',
+        subtype: 'error_max_budget_usd',
+        is_error: true,
+        session_id: sessionId,
+        duration_ms: 500,
+        total_cost_usd: 0.01,
+        num_turns: 1,
+        usage: { input_tokens: 10, output_tokens: 4 },
+        permission_denials: [],
+      }),
+      stderr: '',
+      stdoutBytes: 200,
+      stderrBytes: 0,
+      timedOut: false,
+      error: null,
+    }),
+  });
+  assert.equal(result.status, 'budget_exceeded');
+  assert.equal(result.session_id, sessionId);
+  assert.deepEqual(result.usage, {
+    duration_ms: 500,
+    cost_usd: 0.01,
+    input_tokens: 10,
+    output_tokens: 4,
+    turns: 1,
+  });
 });
 
 test('full-access execution maps auth and output failures to stable errors', async () => {

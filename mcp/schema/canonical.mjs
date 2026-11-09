@@ -57,6 +57,8 @@ export const DOMAIN_HOST_IDENTITY = 'host-identity';
 export const DOMAIN_S3_AUTOMATION_EVIDENCE = 's3-automation-evidence';
 export const DOMAIN_PROBE_RECEIPT = 'probe-receipt';
 export const DOMAIN_CONSULT_RESULT = 'consult-result';
+export const DOMAIN_FULL_ACCESS_WORKSPACE = 'full-access-workspace';
+export const DOMAIN_FULL_ACCESS_SESSION_RECORD = 'full-access-session-record';
 
 /** Back-compat map (kept loose-typed). @type {Record<string,string>} */
 export const DOMAINS = {
@@ -86,6 +88,8 @@ export const DOMAINS = {
   hostIdentity: DOMAIN_HOST_IDENTITY,
   s3AutomationEvidence: DOMAIN_S3_AUTOMATION_EVIDENCE,
   probeReceipt: DOMAIN_PROBE_RECEIPT,
+  fullAccessWorkspace: DOMAIN_FULL_ACCESS_WORKSPACE,
+  fullAccessSessionRecord: DOMAIN_FULL_ACCESS_SESSION_RECORD,
 };
 
 /**

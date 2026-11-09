@@ -2,7 +2,7 @@
 
 Use a locally installed Claude Code CLI from Codex for bounded analysis, restricted managed development, or direct full-access development by default.
 
-**Status:** R1 sealed consultation is release-qualified. R2 managed development tasks (isolated clone, patch candidates, registered tests, resumable control points, repair and accept/abandon decisions) and R3 control hardening (seeded task deltas, read-only dependency/command probes, recovery and natural-host diagnostics) are implemented and capability-gated. A separate `claude_execute` path provides default full-access execution without those managed gates. The Codex-side development Skill is the supported constraint-matching entry point.
+**Status:** R1 sealed consultation is release-qualified. R2 managed development tasks (isolated clone, patch candidates, registered tests, resumable control points, repair and accept/abandon decisions) and R3 control hardening (seeded task deltas, read-only dependency/command probes, recovery and natural-host diagnostics) are implemented and capability-gated. A separate `claude_execute` path provides default full-access execution without those managed gates, with workspace-bound session continuation and an optional per-invocation cost ceiling. The Codex-side development Skill is the supported constraint-matching entry point.
 
 ## What it does
 
@@ -11,19 +11,21 @@ installed Claude Code CLI, selected by the constraints stated in the user's requ
 
 | User request | Route |
 |---|---|
-| "Use Claude to implement / fix / test this" with no stated restriction | `claude_execute` — direct full-access execution (the default) |
+| "Use Claude to implement / fix / test this" with no stated restriction | Direct full access through `claude_execute` or `claude_execute_start` |
 | Read-only analysis, review, design, or a second opinion | sealed `claude_consult` over an explicit, user-approved source set |
-| Explicit isolation, candidate-only patches, bounded paths, no network / no arbitrary commands, budget caps, checkpoints, or approval gates | managed `claude_task_*` workflow in an isolated clone |
+| Explicit isolation, candidate-only patches, bounded paths, no network / no arbitrary commands, managed turn/action budgets, checkpoints, or approval gates | managed `claude_task_*` workflow in an isolated clone |
 
 For implementation requests, Codex uses the `develop-with-claude` Skill. With no stated permission
-restriction, it calls `claude_execute`: Claude runs directly in the requested workspace as the current
-operating-system user, with default tools and permission checks bypassed. This path may modify the
+restriction, it uses `claude_execute` for short work and `claude_execute_start` for long work or
+reconnection. Claude runs directly in the requested workspace as the current operating-system user,
+with default tools and permission checks bypassed. This path may modify the
 workspace and reach external systems; it is intentionally not an isolation boundary, and selecting it
 by default does not broaden the user's task objective.
 Its maximum authority is the effective authority of the current operating-system user.
 
 When the user asks for isolation, candidate-only output, bounded paths, network/command restrictions,
-budgets, checkpoints, or approval gates, the Skill instead uses the managed task tools. Claude then
+turn/action budgets, checkpoints, or approval gates, the Skill instead uses the managed task tools. An
+explicit full-access request may still add a per-invocation dollar ceiling. In managed mode Claude
 works in a task-specific isolated clone and returns a reviewable candidate patch. Read-only analysis
 or review is routed to sealed `claude_consult` with the approved source set, where Claude runs as a
 **zero-tool subordinate reviewer**: no editing, no command execution, no web access, no session
@@ -57,7 +59,10 @@ Codex Host ──stdio/JSONL──▶ MCP server (mcp/server.mjs)
 | `claude_setup` | Plan qualification without model use (`dry_run=true`), or run and atomically publish S0–S2 qualification (≤2 model calls). | — |
 | `claude_bridge_status` | Non-sensitive queue/lifecycle snapshot (running, queued, counters). | — |
 | `claude_consult` | One-shot sealed-context analysis. Profiles: `review` / `analyze` / `plan`. Models: `sonnet` / `opus` / `haiku`. Effort: `low` / `medium` / `high`. | qualification required, otherwise hidden from `tools/list` |
-| `claude_execute` | Direct Claude development with default tools, inherited environment/settings, and permission checks bypassed. `execution_mode` is optional and defaults to `"full_access"`. | default development path; no qualification gate |
+| `claude_execute` | Run or resume direct Claude development synchronously with default tools, inherited settings, and permission checks bypassed. | no qualification gate |
+| `claude_execute_start` | Admit a durable background run with an idempotency key and return its run ID. | workspace authorization required |
+| `claude_execute_list` / `claude_execute_status` / `claude_execute_cancel` / `claude_execute_result` | Discover, monitor, cancel, or retrieve a direct run in its bound workspace. | workspace authorization required |
+| `claude_execute_session_list` | Recover resumable full-access session metadata for one authorized canonical workspace. | no qualification gate; workspace authorization required |
 
 ### Example `claude_consult` call
 
@@ -79,14 +84,15 @@ Returns `{status, request_id, session{policy:"ephemeral"}, result{summary, findi
 
 `claude_execute` is the simple direct-execution choice. It does not call `claude_setup` and does not
 use an isolated clone, sealed sources, TaskSpec path limits, registered-command policy, sandbox/network
-denial, action budgets, or a dollar-budget cap. It starts Claude in `workspace_root`, loads
+denial, action budgets, or a default dollar-budget cap. It starts Claude in `workspace_root`, loads
 user/project/local settings (including hooks and configured MCP servers), inherits the Bridge host
 environment, enables all default tools, and passes both `bypassPermissions` and Claude's dangerous
 permission-skip flag.
 
 The simplest call omits `execution_mode`; supplying `"full_access"` remains supported for compatibility.
 `model` defaults to `sonnet` (any alias or full model identifier ≤128 characters) and `effort` to
-`high`; `effort` also accepts `low`, `medium`, `xhigh`, and `max`.
+`high`; `effort` also accepts `low`, `medium`, `xhigh`, and `max`. `max_budget_usd` optionally sets a
+Claude CLI ceiling for that invocation (`0.01–1000` USD); omitting it preserves uncapped behavior.
 
 ```json
 {
@@ -96,6 +102,30 @@ The simplest call omits `execution_mode`; supplying `"full_access"` remains supp
   "effort": "max"
 }
 ```
+
+Successful calls register the returned Claude UUID against a domain-separated hash of the canonical
+workspace. Continue the same project with the same workspace and `resume_session_id`:
+
+```json
+{
+  "task": "Continue from the previous implementation, address the remaining test failure, and re-run the checks",
+  "workspace_root": "/Users/example/play/project",
+  "resume_session_id": "11111111-1111-4111-8111-111111111111",
+  "max_budget_usd": 2
+}
+```
+
+If Codex loses the ID after restart or context compaction, it calls
+`claude_execute_session_list` with that exact `workspace_root`. The recovery index contains only the
+session ID, model, timestamps, invocation count, and aggregate usage. It stores neither task/response
+text nor the raw workspace path. An unregistered ID or a session bound to another workspace is
+rejected before Claude starts. This binding protects continuation selection; it does not make the
+full-access child a filesystem sandbox. If multiple listed sessions are plausible, Codex asks the user
+to choose instead of selecting solely by recency.
+
+If the ceiling stops Claude, the call returns `BUDGET_EXCEEDED` and records the error-result session
+metadata when available. Codex must inspect the possibly modified workspace and use the session-list
+tool before proposing a continuation; it never raises the ceiling automatically.
 
 “Full access” means the credentials and effective permissions already available to the current
 operating-system user; it does not elevate to root or administrator. `workspace_root` is the starting
@@ -107,10 +137,32 @@ publishing, destructive operations, or another material external side effect sti
 user's explicit authorization for that action. Afterward, Codex must inspect the actual workspace
 diff and independently verify the result.
 
-The response carries an explicit `authority` record (`effective_identity: "current_os_user"`,
-`bridge_privilege_escalation: false`, no Bridge sandbox, path, command-allowlist, network, or
-dollar-budget gate) and `operational_limits` (timeout, output byte caps, cancellation, process-group
-supervision), so callers never have to infer what was or was not enforced.
+The response carries an explicit `session` record (`operation`, `resumable`, `metadata_status`) and
+an `authority` record (`effective_identity: "current_os_user"`, `bridge_privilege_escalation: false`,
+no Bridge sandbox, path, command-allowlist, network, or dollar-budget gate, plus the optional
+Claude-side ceiling). `operational_limits` reports the timeout, selected cost ceiling, output byte
+caps, cancellation, and process-group supervision, so callers never have to infer what was or was
+not enforced.
+
+### Background execution and recovery
+
+Use `claude_execute_start` with the usual full-access inputs and an `idempotency_key` when work
+must survive a client disconnect. Keep the returned `run.run_id` with the canonical workspace.
+Replaying identical arguments and the key returns the original run. A new continuation uses a
+new key. Synchronous calls can opt into the same replay behavior.
+
+The Bridge persists a run, its reserved Claude session, and the Git HEAD when available before
+starting work. Bridges sharing the plugin data directory admit one active direct run per canonical
+workspace. After reconnecting, use `claude_execute_list` or `claude_execute_status` to recover
+state, `claude_execute_cancel` to request cancellation, and `claude_execute_result` to retrieve
+the outcome. Wait for `run.terminal` and inspect Git status and diff before continuing a failed,
+cancelled, or interrupted run. When `session_may_exist` is true, the reserved ID can be passed as
+`resume_session_id` in this workspace. Claude may require a fresh session if it exited before
+saving history.
+
+Run records in `full-access-runs/` include bounded final responses for background and keyed
+synchronous calls. The session registry continues to contain metadata only. Prompts travel over
+stdin and the detached worker uses the configured Claude Code CLI and its existing settings.
 
 ### Managed development tasks (R2)
 
@@ -321,7 +373,8 @@ is `TARGET_DIVERGED` and requires a new decision rather than an automatic merge.
 The fail-closed layers below apply to sealed consultation and, where stated, managed development.
 They deliberately do **not** describe `claude_execute`. Full access is the default Claude-development
 trust mode when the user states no restriction: no Bridge filesystem sandbox, path scope, command allowlist, network restriction, secret filter,
-qualification report, or cost budget is asserted. The workspace authorization policy still validates
+qualification report, or default cost budget is asserted. A caller may opt into a Claude CLI
+per-invocation ceiling, but it is not a cumulative project budget or isolation boundary. The workspace authorization policy still validates
 the requested starting directory, but the Claude child has the same effective reach as the current OS
 user. Use it only for trusted workspaces and explicitly authorized tasks.
 
@@ -335,7 +388,13 @@ user. Use it only for trusted workspaces and explicitly authorized tasks.
 6. **Sub-agent confinement** — Claude spawned with `--tools ''`, `--permission-mode dontAsk`, empty MCP config (`--strict-mcp-config`), hooks/memory/git instructions disabled, user-only setting sources, ephemeral `mkdtemp` cwd, env whitelist (`PATH/HOME/USER/TMPDIR/LANG/TERM`), `--max-budget-usd 0.5`, `--no-session-persistence`, the configured consult deadline (`CODEX_CC_CONSULT_TIMEOUT_MS`, default and maximum 1 hour), POSIX process-group supervision (SIGTERM → grace → SIGKILL, group-absence proof).
 7. **Stable error model** — every error code maps to exactly one `recommended_handler_action`; unknown codes fail closed to `do_not_retry`; only `QUEUE_FULL`/`QUEUE_TIMEOUT` are retryable.
 
-Session model: `stateless-r1` — ephemeral, one supervised process per consult, bounded FIFO queue (default concurrency 1, queue 8, 30 s queue timeout), cancellation via `notifications/cancelled`. A separate control-lane scheduler keeps `claude_task_status` / `claude_task_list` / `claude_task_result` / `claude_task_cancel` / `claude_task_continue` (and `claude_bridge_status`) responsive while a long turn occupies the execution lane.
+Sealed consultation remains `stateless-r1`. Full-access execution keeps session metadata and
+durable run state and launches one supervised Claude process per invocation.
+Requests use a bounded FIFO queue (default concurrency 1, queue 8, 30 s queue timeout) with
+cancellation via `notifications/cancelled`. A separate control-lane scheduler keeps
+`claude_execute_session_list`, background run controls, `claude_task_status` / `claude_task_list` / `claude_task_result` /
+`claude_task_cancel` / `claude_task_continue` (and `claude_bridge_status`) responsive while a long
+turn occupies the execution lane.
 
 ## Trust model
 
@@ -402,6 +461,8 @@ stderr, and provider details are never returned, and no failed setup is treated 
 | S3 | Plugin distribution (artifact, marketplace, real CLI install lifecycle) | verification automated (not a live capability gate; `claude_setup` publishes S0–S2 only) |
 | R2 M0–M5 | Managed task ledger, isolated patch flow, registered tests, repair loop and real Codex trace | implemented internally; capability-gated rollout |
 | R3 | Skill-orchestrated routing, seeded task deltas, read-only dependency/command probes, natural Host-trigger trace harness | implemented; direct Host Skill-selection acceptance evidence remains `manual_required` |
+| R4 M0 | Workspace-bound full-access session discovery/continuation and optional invocation budget | implemented; real Desktop continuation acceptance remains pending |
+| R4 M2 | Durable direct runs, cross-process admission, idempotent start and background controls | implemented |
 
 Host compatibility is tracked per-host in `docs/host-compat-matrix.md` — a capability qualified on one host is never inferred on another.
 
@@ -442,6 +503,7 @@ mcp/                        MCP server implementation and Codex-side helpers
   sources.mjs               sealed source resolution boundary
   runtime-adapter.mjs       one-shot sealed Claude argv/env/cwd construction
   full-access-runtime.mjs   default direct Claude execution with permission bypass
+  full-access-session-store.mjs privacy-minimal workspace-bound continuation registry
   process-supervisor.mjs    POSIX process-group lifecycle
   request-scheduler.mjs     bounded FIFO queue + cancellation
 skills/delegate-to-claude/   skill definition for sealed read-only consult (trigger discipline)

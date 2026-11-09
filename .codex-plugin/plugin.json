@@ -1,6 +1,6 @@
 {
   "name": "claude-delegator",
-  "version": "0.1.0+codex.20260826164557",
+  "version": "0.1.0+codex.20261109153356",
   "description": "Use a local Claude Code CLI for bounded analysis, restricted managed development, or default full-access execution.",
   "author": {
     "name": "Codex CC Plugin Contributors"

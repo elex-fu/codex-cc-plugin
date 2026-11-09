@@ -11,12 +11,16 @@
 
 import { spawnProcess } from './process-supervisor.mjs';
 import { failureEnvelope } from './schema/error-envelope.mjs';
+import { normalizeFullAccessSessionId } from './full-access-session-store.mjs';
 
 export const FULL_ACCESS_EXECUTION_MODE = 'full_access';
+export const IDEMPOTENCY_KEY_PATTERN = '^[A-Za-z0-9._:-]{1,128}$';
 
 export const FULL_ACCESS_LIMITS = Object.freeze({
   task_characters: 262_144,
   model_characters: 128,
+  minimum_budget_usd: 0.01,
+  maximum_budget_usd: 1_000,
   stdout_bytes: 8_388_608,
   stderr_bytes: 1_048_576,
 });
@@ -55,6 +59,22 @@ export const FULL_ACCESS_INPUT_SCHEMA = Object.freeze({
       enum: ['low', 'medium', 'high', 'xhigh', 'max'],
       default: 'high',
     },
+    resume_session_id: {
+      type: 'string',
+      pattern: '^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$',
+      description: 'Claude session to resume. The Bridge requires an existing binding to the same canonical workspace.',
+    },
+    max_budget_usd: {
+      type: 'number',
+      minimum: FULL_ACCESS_LIMITS.minimum_budget_usd,
+      maximum: FULL_ACCESS_LIMITS.maximum_budget_usd,
+      description: 'Optional Claude CLI spend ceiling for this invocation. Omit for the existing uncapped behavior.',
+    },
+    idempotency_key: {
+      type: 'string',
+      pattern: IDEMPOTENCY_KEY_PATTERN,
+      description: 'Caller-generated key for one logical invocation in this workspace. Reuse the same key and arguments only to recover the original run.',
+    },
   },
   required: ['task', 'workspace_root'],
 });
@@ -74,7 +94,16 @@ export function validateFullAccessInput(value) {
     return ['input must be an object'];
   }
   const input = /** @type {Record<string, unknown>} */ (value);
-  const allowed = new Set(['task', 'workspace_root', 'execution_mode', 'model', 'effort']);
+  const allowed = new Set([
+    'task',
+    'workspace_root',
+    'execution_mode',
+    'model',
+    'effort',
+    'resume_session_id',
+    'max_budget_usd',
+    'idempotency_key',
+  ]);
   const problems = [];
   for (const key of Object.keys(input)) {
     if (!allowed.has(key)) problems.push(`unknown property: ${key}`);
@@ -103,6 +132,21 @@ export function validateFullAccessInput(value) {
   if (input.effort !== undefined
     && !['low', 'medium', 'high', 'xhigh', 'max'].includes(/** @type {string} */ (input.effort))) {
     problems.push('effort must be one of low, medium, high, xhigh, max');
+  }
+  if (input.resume_session_id !== undefined
+    && normalizeFullAccessSessionId(input.resume_session_id) === null) {
+    problems.push('resume_session_id must be a canonical UUID');
+  }
+  if (input.max_budget_usd !== undefined
+    && (typeof input.max_budget_usd !== 'number'
+      || !Number.isFinite(input.max_budget_usd)
+      || input.max_budget_usd < FULL_ACCESS_LIMITS.minimum_budget_usd
+      || input.max_budget_usd > FULL_ACCESS_LIMITS.maximum_budget_usd)) {
+    problems.push(`max_budget_usd must be between ${FULL_ACCESS_LIMITS.minimum_budget_usd} and ${FULL_ACCESS_LIMITS.maximum_budget_usd}`);
+  }
+  if (input.idempotency_key !== undefined
+    && (typeof input.idempotency_key !== 'string' || !new RegExp(IDEMPOTENCY_KEY_PATTERN).test(input.idempotency_key))) {
+    problems.push('idempotency_key must be a 1–128 character identifier');
   }
   return problems;
 }
@@ -134,6 +178,18 @@ function extractUsage(envelope) {
  * @param {string} stdout
  */
 export function parseFullAccessEnvelope(stdout) {
+  const envelope = parseResultEnvelope(stdout);
+  if (!envelope) return null;
+  if (envelope.subtype !== 'success'
+    || envelope.is_error === true
+    || typeof envelope.result !== 'string') {
+    return null;
+  }
+  return envelope;
+}
+
+/** @param {string} stdout */
+function parseResultEnvelope(stdout) {
   const trimmed = (stdout || '').trim();
   if (!trimmed) return null;
   let envelope;
@@ -143,12 +199,7 @@ export function parseFullAccessEnvelope(stdout) {
     return null;
   }
   if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)) return null;
-  if (envelope.type !== 'result'
-    || envelope.subtype !== 'success'
-    || envelope.is_error === true
-    || typeof envelope.result !== 'string') {
-    return null;
-  }
+  if (envelope.type !== 'result' || typeof envelope.subtype !== 'string') return null;
   return /** @type {Record<string, unknown>} */ (envelope);
 }
 
@@ -182,7 +233,8 @@ export function parseFullAccessEnvelope(stdout) {
 /**
  * Run one direct Claude coding turn with explicit maximum host-user authority.
  * No qualification report, clone, source sealing, TaskSpec, command policy,
- * network policy, or dollar budget is consulted here.
+ * network policy, or default dollar budget is consulted here. A caller may
+ * opt into a per-invocation Claude CLI budget ceiling.
  *
  * @param {object} options
  * @param {string} options.executable
@@ -190,6 +242,9 @@ export function parseFullAccessEnvelope(stdout) {
  * @param {string} options.workspaceRoot
  * @param {string} [options.model]
  * @param {string} [options.effort]
+ * @param {string} [options.resumeSessionId]
+ * @param {string} [options.newSessionId]
+ * @param {number} [options.maxBudgetUsd]
  * @param {number} options.timeoutMs
  * @param {AbortSignal} [options.signal]
  * @param {(options:FullAccessSpawnOptions)=>Promise<FullAccessSpawnResult>} [options.spawn]
@@ -200,6 +255,9 @@ export async function runFullAccessExecution({
   workspaceRoot,
   model = 'sonnet',
   effort = 'high',
+  resumeSessionId,
+  newSessionId,
+  maxBudgetUsd,
   timeoutMs,
   signal,
   spawn = /** @type {(options:FullAccessSpawnOptions)=>Promise<FullAccessSpawnResult>} */ (spawnProcess),
@@ -224,6 +282,24 @@ export async function runFullAccessExecution({
     '--effort',
     effort,
   ];
+  const normalizedResumeSessionId = normalizeFullAccessSessionId(resumeSessionId);
+  if (resumeSessionId !== undefined && !normalizedResumeSessionId) {
+    return failureEnvelope('INVALID_INPUT', 'resume session id is invalid', { claude_started: false });
+  }
+  const normalizedNewSessionId = normalizeFullAccessSessionId(newSessionId);
+  if (newSessionId !== undefined && (!normalizedNewSessionId || normalizedResumeSessionId)) {
+    return failureEnvelope('INVALID_INPUT', 'new session id is invalid', { claude_started: false });
+  }
+  if (maxBudgetUsd !== undefined
+    && (!Number.isFinite(maxBudgetUsd)
+      || maxBudgetUsd < FULL_ACCESS_LIMITS.minimum_budget_usd
+      || maxBudgetUsd > FULL_ACCESS_LIMITS.maximum_budget_usd)) {
+    return failureEnvelope('INVALID_INPUT', 'full-access budget is invalid', { claude_started: false });
+  }
+  if (normalizedResumeSessionId) args.push('--resume', normalizedResumeSessionId);
+  if (normalizedNewSessionId) args.push('--session-id', normalizedNewSessionId);
+  if (maxBudgetUsd !== undefined) args.push('--max-budget-usd', String(maxBudgetUsd));
+  const expectedSessionId = normalizedResumeSessionId ?? normalizedNewSessionId;
 
   /** @type {FullAccessSpawnResult} */
   let result;
@@ -270,6 +346,27 @@ export async function runFullAccessExecution({
   if (result.error) {
     return failureEnvelope('CLAUDE_PROCESS_FAILED', 'Claude process failed under supervision', { claude_started: true });
   }
+  const resultEnvelope = parseResultEnvelope(result.stdout);
+  if (resultEnvelope?.subtype === 'error_max_budget_usd') {
+    const sessionId = normalizeFullAccessSessionId(resultEnvelope.session_id);
+    if (expectedSessionId && sessionId !== expectedSessionId) {
+      return failureEnvelope(
+        'SESSION_VERSION_MISMATCH',
+        'Claude returned a different session identity while stopping at the budget ceiling',
+        { claude_started: true },
+      );
+    }
+    return {
+      status: /** @type {const} */ ('budget_exceeded'),
+      session_id: sessionId,
+      usage: extractUsage(resultEnvelope),
+      permission_denials: Array.isArray(resultEnvelope.permission_denials)
+        ? resultEnvelope.permission_denials.length
+        : null,
+      stdout_bytes: result.stdoutBytes,
+      stderr_bytes: result.stderrBytes,
+    };
+  }
   if (result.exitCode !== 0) {
     if (/not authenticated|not logged in|authentication required|please login/i.test(result.stderr ?? '')) {
       return failureEnvelope('CLAUDE_AUTH_REQUIRED', 'Claude is not authenticated for non-interactive use', { claude_started: true });
@@ -285,15 +382,20 @@ export async function runFullAccessExecution({
   if (!envelope) {
     return failureEnvelope('INVALID_CLAUDE_ENVELOPE', 'Claude stdout was not a recognized full-access result envelope', { claude_started: true });
   }
-  const sessionId = typeof envelope.session_id === 'string' && envelope.session_id.length <= 256
-    ? envelope.session_id
-    : null;
+  const sessionId = normalizeFullAccessSessionId(envelope.session_id);
+  if (expectedSessionId && sessionId !== expectedSessionId) {
+    return failureEnvelope(
+      'SESSION_VERSION_MISMATCH',
+      'Claude returned a different session identity from the one requested',
+      { claude_started: true },
+    );
+  }
   const permissionDenials = Array.isArray(envelope.permission_denials)
     ? envelope.permission_denials.length
     : null;
 
   return {
-    status: 'success',
+    status: /** @type {const} */ ('success'),
     response: envelope.result,
     session_id: sessionId,
     usage: extractUsage(envelope),

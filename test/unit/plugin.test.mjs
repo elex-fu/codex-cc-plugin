@@ -82,6 +82,8 @@ test('development skill packages default full-access and requested-restriction o
   assert.match(skill, /claude_task_decide/);
   assert.match(skill, /claude_task_cancel/);
   assert.match(skill, /claude_execute/);
+  assert.match(fullAccess, /claude_execute_session_list/);
+  assert.match(fullAccess, /resume_session_id/);
   assert.match(skill, /references\/full-access\.md/);
   assert.match(skill, /current operating-system user/);
   assert.match(fullAccess, /optionally `execution_mode: "full_access"` for compatibility; omit it for the default/);
@@ -89,6 +91,7 @@ test('development skill packages default full-access and requested-restriction o
   assert.match(skill, /honor the stricter stated\s+restriction/);
   assert.match(fullAccess, /not a containment boundary/);
   assert.match(fullAccess, /Do not call `claude_setup` first/);
+  assert.match(fullAccess, /max_budget_usd/);
   assert.match(skill, /patch_test/);
   assert.match(skill, /patch_only/);
   assert.match(skill, /workspace_root/);
@@ -114,6 +117,9 @@ test('README documents restricted managed development and default full-access co
     'git apply --check',
     'Bridge never writes the main workspace',
     'claude_execute',
+    'claude_execute_session_list',
+    'resume_session_id',
+    'max_budget_usd',
     'execution_mode',
     'full_access',
     'current operating-system user',

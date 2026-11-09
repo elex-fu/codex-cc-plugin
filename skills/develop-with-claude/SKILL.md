@@ -1,6 +1,6 @@
 ---
 name: develop-with-claude
-description: Use Claude for coding, fixing, testing, or implementation when the user explicitly requests it, defaulting to direct full-access execution and selecting read-only or managed isolation only when the user's requested constraints require it.
+description: Use Claude for explicitly requested development and manage existing Claude development runs. Default to direct full-access execution, with read-only or managed isolation when the user's constraints require it.
 ---
 
 # develop-with-claude
@@ -14,8 +14,8 @@ constraints stated in the user's request using the rules below.
 
 Trigger this skill only when all of these hold:
 
-- The user explicitly asks to use Claude for development work.
-- The request has an implementation, bug-fix, refactor, test, or continuation goal.
+- The user explicitly asks for Claude development or to manage an existing authorized Claude run.
+- The request has an implementation, bug-fix, refactor, test, or continuation goal, or refers to an existing Claude development run to monitor or cancel.
 - A trusted canonical workspace can be identified.
 - The user has authorized sending the task context to Claude's model provider.
 
@@ -38,15 +38,18 @@ Match explicit restrictions in the user's description before choosing a tool:
 - For read-only analysis, review, design, explanation, or a second opinion with no implementation,
   use `delegate-to-claude` and `claude_consult` with only the approved sources.
 - For isolated or sandboxed development, candidate-patch-only work, no direct workspace writes,
-  bounded read/write paths, no network, no arbitrary shell commands, budget caps, checkpoints, or
-  approval gates, use the managed workflow below and encode the requested limits in the TaskSpec.
-- Otherwise use `claude_execute`. If requested restrictions conflict, honor the stricter stated
+  bounded read/write paths, no network, no arbitrary shell commands, turn/action budgets,
+  checkpoints, or approval gates, use the managed workflow below and encode the requested limits in
+  the TaskSpec. An explicitly requested full-access run may use `max_budget_usd` as a per-invocation
+  dollar ceiling without becoming managed or isolated.
+- Otherwise use the full-access workflow. If requested restrictions conflict, honor the stricter stated
   restriction; never silently widen it merely because full access is the default.
 
 ### Full-access mode (default)
 
-Read and follow [references/full-access.md](references/full-access.md) before calling
-`claude_execute`. Maximum permission is the current operating-system user's effective authority, not
+Read [references/full-access.md](references/full-access.md) for synchronous execution, background
+monitoring, cancellation, and recovery. Use `claude_execute_start` for long tasks or work that must
+survive a disconnect. Maximum permission is the current operating-system user's effective authority, not
 privilege escalation, and the default does not expand the user's task objective or authorize
 unrelated external actions.
 
@@ -262,6 +265,9 @@ never invokes it against or writes the main workspace.
 In managed mode: Never ask the Bridge to write the main workspace. In full-access mode, direct
 workspace writes are the default behavior for Claude development. Never commit or push unless the
 user separately requests it as part of the task.
+
+For a full-access follow-up, recover the active run and inspect the workspace using
+[references/full-access.md](references/full-access.md).
 
 ## User-facing progress
 

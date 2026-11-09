@@ -1,5 +1,8 @@
 # R3：Codex 开发 Skill 调度 Claude 完成代码任务实施方案
 
+> 2026-09-05 补充：本文继续描述隔离 managed 路线。默认全权限路线的会话续接、费用边界和后续
+> Host 验收计划见 `docs/r4-full-access-project-continuity-plan-2026-09-05.md`。
+
 > 日期：2026-08-05（持续实施记录）
 > 状态：In progress（执行内核和控制面约完成 85%，按最终产品 DoD 约完成 70%；M0–M1 已完成，M3 的 canary/recovery 已完成，M2 仍缺真实自然 Host 的完整 `Skill → task → result → integration → decide` 证据；M4 仅保留已验证的 seeded-delta、诊断快照和 macOS sandbox 能力，inline dirty seed 仍是在制品，完整依赖 projection 与跨平台 sandbox backend 延后）
 > 基线：`main@09582cc` 之后的 R2 Managed Development Task 实现
